@@ -139,7 +139,7 @@ if(process.env.RSS_PROGRESS_UI){
  });
  await page.locator('#issue').getByText('检查 115 目录').click();
  await click('核对两个目录');
- await page.locator('#panel').getByText(/已补建暂存目录/).waitFor();
+ await page.locator('#panel').getByText(/已恢复暂存目录/).waitFor();
  assert(!(await page.textContent('#issue')).includes('115 校验失败'));
  await page.locator('#panelClose').click();
  await page.locator('#runProgress').waitFor({state:'hidden'});
@@ -219,7 +219,9 @@ if(process.env.RSS_RECOVERY_UI){
   }
  });
  await page.locator('#sendNow').click();
- await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('移交目录已移动'));
+ await page.waitForFunction(()=>document.querySelector('#issue').textContent.includes('移交目录已移动'));
+ assert.strictEqual(await page.getByRole('button',{name:'检查 115 目录'}).count(),1);
+ assert(!(await page.textContent('#activity')).includes('移交目录已移动'));
  await click('追番日历');await click('全部追番');await page.getByText(/远期新番/).waitFor();
  await click('运行记录');await click('查看明细');await page.getByLabel('筛选明细').fill('无结果');
  await page.getByText('没有匹配的明细').waitFor();await click('关闭面板');
@@ -264,6 +266,25 @@ if(process.env.RSS_STOCK_UI){
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
  assert(await page.evaluate(()=>order.includes('verify_stock')&&order.indexOf('verify_stock')<order.indexOf('scan')));
  await page.evaluate(()=>{
+  const s=window.demo;
+  Object.assign(s.cards[0],{skip:'已追平'});
+  Object.assign(s.wall[0],{tracking:'已追平',feeds:['example']});
+  const call=window.TTD.call;
+  window.TTD.call=async(a,p)=>{if(a==='scan')window.forced=p.forceSearch;return call(a,p)}
+ });
+ await page.locator('#all').click();
+ await page.locator('#activity').getByText(/已追平 1 部.*无需检索/).waitFor();
+ await page.locator('.art .dot[data-color=blue]').waitFor();
+ const stockCalls=await page.evaluate(()=>window.verified);
+ await page.locator('#sendNow').click();
+ await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('本轮无需检索')&&!document.querySelector('#sendNow').disabled);
+ assert(await page.evaluate(n=>window.verified===n&&!order.includes('submit_scan'),stockCalls));
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='scan').length),1);
+ await page.locator('.cardMore summary').first().click();
+ await click('强制重新检索');
+ await page.waitForFunction(()=>window.forced&&document.querySelector('#activity').textContent.includes('未提交下载'));
+ await page.evaluate(()=>{delete window.demo.cards[0].skip;delete window.demo.wall[0].tracking});
+ await page.evaluate(()=>{
   const gaps=Array.from({length:11},(_,i)=>i+1);
   Object.assign(window.demo.wall[0],{name:'FX战士久留美',latest:12,verified:true,stockRequired:true,library:[12],inventory:[12],stockGaps:gaps,gaps,available:[],sent:[],confirmed:[12],feeds:['example']});
   document.querySelector('#refresh').onclick()
@@ -286,8 +307,9 @@ if(process.env.RSS_STOCK_UI){
  await page.evaluate(()=>{delete window.demo.wall[0].summaryMissing;delete window.demo.wall[0].previousStock;Object.assign(window.demo.wall[0],{available:[2],latest:5,verified:true,stockRequired:true,library:[1,3],inventory:[1,3],stockGaps:[2,4,5],gaps:[2,4,5],feeds:['example'],confirmed:[1,3],synced:Date.now()/1000});document.querySelector('#refresh').onclick()});
  await page.locator('.cover').click();
  await page.getByText(/中间缺集 2/).first().waitFor();
+ const beforeVerify=await page.evaluate(()=>window.verified);
  await page.locator('#panel').getByRole('button',{name:'核对库存',exact:true}).click();
- await page.waitForFunction(()=>window.verified===2);
+ await page.waitForFunction(v=>window.verified===v+1,beforeVerify);
  await click('补全已播缺集');
  await page.getByRole('button',{name:'确认检索并转存 3 集'}).waitFor();
  await click('取消');

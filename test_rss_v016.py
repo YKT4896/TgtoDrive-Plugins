@@ -525,6 +525,46 @@ class Verification(unittest.TestCase):
         self.assertTrue(follow.verified(self.show))
         self.assertEqual(self.state["stock_due"],now+21600)
 
+    def test_stock_air_window(self):
+        self.stock()
+        x=self.show
+        x.update(total=12,inventory=[1,2,3,4],stock_missing=[],stock_reason="",independent=True,bgm="42")
+        rows=[dict(sort=i,subject_id=42,type=0,airdate="2020-01-01" if i<5 else "2099-01-01") for i in range(1,13)]
+        with patch.object(p,"request",return_value=json.dumps(dict(data=rows,total=len(rows))).encode()) as req:
+            for _ in range(2):p.update_schedule(x,{"_proxy":""},time.monotonic()+6)
+            self.assertEqual(req.call_count,1)
+        self.assertEqual(x["next_air"],["2099-01-01",5])
+        self.assertEqual(p.tracking_state(x),"已追平")
+        self.assertFalse(series.progress(x,set())["stopped"])
+        self.assertEqual(p.stock_plan(x,{},set(),set()),set())
+        x.update(upgrade_checked=time.time())
+        self.assertEqual(p.stock_plan(x,{}, {2},set()),set())
+        x["upgrade_checked"]-=86401
+        self.assertEqual(p.stock_plan(x,{}, {2},set()),{2})
+        x.update(saved_quality={"2":2160})
+        self.assertEqual(p.stock_plan(x,{}, {2},set()),set())
+        x["next_air"][0]="2020-01-01"
+        self.assertIsNone(p.stock_plan(x,{},set(),set()))
+        x.pop("next_air")
+        x["inventory"]=list(range(1,13))
+        self.assertEqual(p.tracking_state(x),"已收齐")
+        x.update(stock_missing=[3],inventory=[n for n in x["inventory"] if n!=3])
+        self.assertEqual(p.tracking_state(x),"待补集")
+        self.assertIn(3,p.stock_plan(x,{},set(),set()))
+        x["synced"]-=21601
+        self.assertIsNone(p.stock_plan(x,{},set(),set()))
+
+    def test_stock_calendar_uncertain(self):
+        x=dict(bgm="42",latest=0,season=1)
+        with patch.object(p,"request",return_value=b'{"data":[],"total":5}'):
+            p.update_schedule(x,{"_proxy":""},time.monotonic()+6)
+        self.assertIsNone(p.stock_plan(x,{},set(),set()))
+        x["next_air"]=["2099-01-01",1]
+        self.assertEqual(p.tracking_state(x),"未开播")
+        self.assertEqual(p.stock_plan(x,{},set(),set()),set())
+        x.update(total=3,latest=3,inventory=[1,2,3],next_air=["2099-01-01",4])
+        self.assertFalse(series.progress(x,set())["stopped"])
+
     def test_stock_plan_exclusions(self):
         self.stock()
         self.show.update(stock_reason="",stock_missing=[2,4,5],stock_start=5,total=6)

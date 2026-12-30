@@ -164,7 +164,8 @@ def progress(show, sent):
     if show.get("ended"):
         end = total or end
     gaps = sorted(set(range(1,end+1))-have-set(show.get("ignored",[])))
-    complete = bool(total and set(range(1,total+1)) <= have)
+    complete = bool(total and max(show["latest"],show.get("aired",0))<=total
+                    and not show.get("next_air") and set(range(1,total+1)) <= have)
     stopped = show.get("stop",False) or show.get("unfollowed",False) or (show.get("auto",True) and show.get("auto_stop",True) and complete)
     return dict(gaps=gaps, sent=sorted(sent), confirmed=sorted(have), complete=complete, stopped=stopped)
 

@@ -226,9 +226,43 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.c.items["100"][0],target["id"])
         self.assertEqual(len(self.c.downloads),1)
 
+    def test_stage_unique_rebind(self):
+        self.remove_directory("stage")
+        self.c.items["90"][1]="番剧中转"
+        with patch.object(self.c,"fs_mkdir") as mkdir:
+            out=p.handle_page_action("stage_verify",{},self.ctx)
+            self.assertEqual(out["stage"]["stage"]["id"],"90")
+            self.assertEqual(p.load_state(self.ctx)["stage"]["stage"]["id"],"90")
+            mkdir.assert_not_called()
+        self.assertEqual(self.submit(),1)
+        self.assertEqual(self.c.items[self.c.downloads[0]["wp_path_id"]][0],"90")
+
+    def test_stage_rebind_wakes_queued(self):
+        args=dict(id=p.uid(self.feed),confirmed=True)
+        with patch.object(self.c,"fs_files",side_effect=TimeoutError()):
+            blocked=p.handle_page_action("submit_scan",args,self.ctx)
+        self.assertEqual((blocked["queued"],blocked["accepted"]),(1,0))
+        self.remove_directory("stage")
+        self.c.items["90"][1]="番剧中转"
+        self.assertTrue(p.handle_page_action("stage_verify",{},self.ctx)["resume"])
+        self.assertNotIn("stage_error",p.load_state(self.ctx))
+        self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],1)
+        self.assertEqual(self.submit(),0)
+        self.assertEqual(len(self.c.downloads),1)
+
+    def test_stage_changed_id_lookup(self):
+        self.remove_directory("stage")
+        self.c.items["90"][1]="番剧中转"
+        self.c.fs_file_skim=lambda fid,**kw:dict(state=True,data=[])
+        self.c.fs_dir_getid=lambda path,**kw:dict(state=True,id=90)
+        out=p.handle_page_action("stage_verify",{},self.ctx)
+        self.assertEqual(out["stage"]["stage"]["id"],"90")
+        self.assertFalse(self.c.downloads)
+
     def test_stage_rebuild_conflict(self):
         self.remove_directory("stage")
         self.c.items["90"][1]="番剧中转"
+        self.c.items["91"]=["0","番剧中转",False]
         with patch.object(self.c,"fs_mkdir") as mkdir:
             self.assertIn("同名",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
             self.c.items["90"][1]="其它"

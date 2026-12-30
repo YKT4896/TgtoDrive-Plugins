@@ -140,10 +140,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.16", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.17", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.16 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.17 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -604,8 +604,69 @@ def auto_fill(show,cfg,ep=None):
     return bool(holes) if ep is None else ep in holes
 
 
+def schedule_due(show):
+    if not animehub.number(show.get("bgm")) or show.get("ended") or long_hold(show):return False
+    return time.time()>=show.get("calendar_retry",0)
+
+
+def update_schedule(show,cfg,deadline):
+    """只接受同一条目的连续正片日期。缺资料或更新失败时保留常规探测。"""
+    if not cfg.get("metadata",True) or not schedule_due(show) or time.monotonic()+3>=deadline:return
+    now=time.time()
+    bid=str(show["bgm"])
+    show["calendar_retry"]=now+3600
+    try:
+        data=json.loads(request(animehub.API+"/v0/episodes?subject_id="+bid+"&type=0&limit=100",checked_proxy(cfg),timeout=2))
+        rows=data["data"]
+        if not rows or len(rows)!=data.get("total"):return
+        days={}
+        for row in rows:
+            if str(row["subject_id"])!=bid or row["type"]!=0:return
+            n=int(row["sort"])
+            if n!=row["sort"] or n in days or not 1<=n<=999:return
+            days[n]=datetime.strptime(row["airdate"],"%Y-%m-%d").date().isoformat()
+        if sorted(days)!=list(range(1,len(days)+1)):return
+        dates=[days[n] for n in sorted(days)]
+        if dates!=sorted(dates):return
+    except (RuntimeError,ValueError,TypeError,KeyError,OverflowError,AttributeError):
+        return
+    today=time.strftime("%Y-%m-%d",time.gmtime(now+28800))
+    aired=sum(d<=today for d in dates)
+    show.update(aired=aired,calendar_retry=now+STOCK_INTERVAL)
+    if not show.get("manual_total") and show.get("total") and len(days)>show["total"]:
+        show["total"]=len(days)
+    if aired<len(days):
+        show["next_air"]=[days[aired+1],aired+1]
+        show["calendar_retry"]=min(show["calendar_retry"],datetime.fromisoformat(days[aired+1]+"T00:00:00+08:00").timestamp())
+    else:
+        show.pop("next_air",None)
+
+
+def tracking_state(show):
+    nxt=show.get("next_air")
+    future=nxt and future_episode(show,nxt[1])
+    if future and nxt[1]==1 and not show.get("latest") and not show.get("inventory") and not follow.stock_gaps(show):return "未开播"
+    if not follow.verified(show) or show.get("stock_reason")=="缺号字段待核实":return "待核实"
+    if follow.stock_gaps(show):return "待补集"
+    have=set(show.get("inventory",[]))|set(show.get("owned",[]))
+    total=show.get("total",0)
+    if future:
+        end=nxt[1]-1
+        if max(show.get("latest",0),show.get("aired",0))>end:return "追更中"
+        if end and set(range(1,end+1))<=have:return "已追平"
+    elif total and not nxt and max(show.get("latest",0),show.get("aired",0))<=total and set(range(1,total+1))<=have:
+        return "已收齐"
+    return "追更中"
+
+
+def upgrade_due(show,cfg,ep):
+    if not show.get("independent") or not follow.verified(show) or cfg.get("_force_search"):return True
+    return (int(show.get("saved_quality",{}).get(str(ep),0))<2160 and
+            time.time()-show.get("upgrade_checked",0)>=86400)
+
+
 def allow_upgrade(show,cfg,ep,sent):
-    return (show.get("upgrade",cfg.get("upgrade",True)) and ep in sent
+    return (show.get("upgrade",cfg.get("upgrade",True)) and ep in sent and upgrade_due(show,cfg,ep)
             and ep not in show.get("owned",[]) and not any(show.get(k) for k in ("stop","unfollowed","stock_block"))
             and not future_episode(show,ep))
 
@@ -854,13 +915,18 @@ def check_inventory(get,state,deadline,force=False,priority=()):
 
 def stock_plan(show,cfg,sent,waiting):
     """None 表示缺乏可靠播出边界，仍需探测新集。空集合表示无需访问资源站。"""
+    status=tracking_state(show)
+    if status=="未开播":return set()
     if not follow.verified(show) or show.get("stock_reason")=="缺号字段待核实":return None
+    if show.get("next_air") and not future_episode(show,show["next_air"][1]):return None
     have=set(show.get("inventory",[]))
     excluded=set(show.get("ignored",[]))|set(show.get("owned",[]))|waiting
     gaps=follow.missing(show)-have-excluded-sent
     targets={ep for ep in gaps if auto_fill(show,cfg,ep)}
     targets.update(ep for ep in sent & have if allow_upgrade(show,cfg,ep,sent))
+    if status in ("已追平","已收齐"):return {ep for ep in targets-excluded if allowed_episode(show,ep)}
     end=show.get("total") or show.get("last_ep")
+    if end and max(show.get("latest",0),show.get("aired",0))>end and not show.get("last_ep"):return None
     nxt=show.get("next_air")
     if nxt and future_episode(show,nxt[1]):
         end=min(end or 999,nxt[1]-1)
@@ -916,7 +982,7 @@ def execute(params, context, state):
     feeds = combined(cfg, state)
     single = cfg.get("_only")
     preview_rows={}
-    if single and cfg.get("_prechecked"):
+    if single and cfg.get("_prechecked") and not (active and cfg.get("_force_search")):
         cfg["_search_db"]=Path(context["data_dir"])/"manual-search.sqlite3"
     if single:
         state["checks"].get(single,{}).pop("preview",None)
@@ -1017,6 +1083,8 @@ def execute(params, context, state):
             records.pop(0)
             records.append([clean(title),reason])
     stage_error=""
+    checked_upgrades=set()
+    skipped=[]
     scanned = matched = accepted = baseline = fills = 0
     path = Path(context["data_dir"]) / "mikan.sqlite3"
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
@@ -1080,11 +1148,16 @@ def execute(params, context, state):
                 else:
                     key_sid=independent["sid"]
                     x=shows[key_sid]
-                    if (cfg["inventory"] and not backfill and not focused and not retry
+                    if cfg["inventory"] and (follow.verified(x) or not x.get("latest")) and not x.get("stop"):
+                        update_schedule(x,cfg,deadline)
+                    queued_here=any(db.execute("SELECT 1 FROM jobs WHERE scope=? AND status='queue' LIMIT 1",(sc,)).fetchone() for sc,_ in routes.values())
+                    if (cfg["inventory"] and not backfill and not focused and not retry and not cfg.get("_force_search") and not queued_here
                             and key_sid not in repairs and not picks.get(key_sid) and len(disks)==1):
                         waiting_eps={ep for k,ep in blocked|cfg["_inflight"] if k==key_sid}
                         plan=stock_plan(x,cfg,done.get(key_sid,set()),waiting_eps)
-                        if plan==set() and (not single or (active and cfg.get("_prechecked"))):
+                        if plan==set() and (not single or cfg.get("_prechecked")):
+                            status=tracking_state(x)
+                            skipped.append(status if status in ("已收齐","已追平","未开播") else "无需检索")
                             log(x["name"],"库存已核对，当前无需检索")
                             if "known_sites" not in independent:
                                 independent.setdefault("deferred_start",stock_start(x))
@@ -1103,6 +1176,9 @@ def execute(params, context, state):
                         else:independent["map_after"]=time.time()+86400
                     items=read_independent(independent,shows[independent["sid"]],cfg,state,
                                            min(deadline,time.monotonic()+7),log,dates,sizes)
+                    if active and follow.verified(x) and not independent.get("failed_sites") and not cfg.get("_force_search"):
+                        if any(allow_upgrade(x,cfg,ep,done.get(key_sid,set())) for ep in x.get("inventory",[])):
+                            checked_upgrades.add(key_sid)
                     items=list(bind_series(items,independent,shows))
                     if x.pop("stock_new",False) and cfg["inventory"]:
                         x["stock_start"]=max([stock_start(x),*[part[3] for title,_,_ in items if (part:=series.parse(clean(title)))]])
@@ -1546,6 +1622,8 @@ def execute(params, context, state):
                     db.execute("UPDATE jobs SET status='done',link='',ticket=NULL WHERE id=?", (jid,))
                 if parsed and sid in shows:
                     shows[sid].get("retry_episodes",{}).pop(str(ep),None)
+                    if shows[sid].get("independent"):
+                        shows[sid].setdefault("saved_quality",{})[str(ep)]=int(follow.specs(title)["quality"] or 0)
                 accepted += 1
                 if category=="fill":
                     fills+=1
@@ -1567,7 +1645,10 @@ def execute(params, context, state):
                 state["repair"]=[sid for sid in wanted if sid in outstanding or (focused and focused!=sid) or
                                  not any(sid in state["checks"].get(uid(f),{}).get("episodes",{}) for f in feeds)]
         holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
+    if checked_upgrades and not errors and not waiting and not control.blocked(context):
+        for sid in checked_upgrades:shows[sid]["upgrade_checked"]=time.time()
     summary = f"扫描 {scanned} 条 · 匹配 {matched} 个链接 · 已受理 {accepted} · 队列 {waiting} · 待核对 {len(holds)}" if active else f"只读预览 · 扫描 {scanned} 条 · 匹配 {matched} 个链接 · 未提交"
+    if skipped:summary+=" · 跳过 "+str(len(skipped))+" 部（"+"、".join(dict.fromkeys(skipped))+"）"
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
         state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds, reasons=reasons))
     partial=cfg.get("_batch_ids") and any(not state["checks"].get(k,{}).get("error") for k in context["_processed"])
@@ -1590,10 +1671,10 @@ def execute(params, context, state):
         ui.append({"type": "table", "label": "本轮已受理", "headers": ["标题", "类型", "目标"], "rows": submitted[:100]})
     if rows:
         ui.append({"type": "table", "label": "提交前快照 · 最多 100 条", "headers": ["源", "标题", "类型", "处理方式"], "rows": rows})
-    else:
+    elif not skipped:
         ui.append({"type": "text", "text": "未匹配到资源，请检查订阅内容和关键词。"})
     reason=""
-    if active and not accepted:
+    if active and not accepted and not (skipped and not scanned):
         if holds:
             reason="有待核对的任务，请先查看运行记录"
         elif baseline:
@@ -1603,7 +1684,7 @@ def execute(params, context, state):
         else:
             reasons=list(dict.fromkeys(r for _,r in records if r not in ("待提交","首次跳过")))
             reason="、".join(reasons[:2]) or ("没有新资源，旧集可手动选择" if scanned else "订阅暂时没有资源")
-    return {"ui": ui, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
+    return {"ui": ui, "skipped":skipped, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
             "episodes":[part[3] for title,_,_ in submitted[-3:] if (part:=series.parse(title))], "stageBlocked":bool(stage_error), "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
 
 
@@ -2403,7 +2484,12 @@ def run_cycle(params,context):
         if show.get("stop") or show.get("unfollowed"):
             if fid in queue:queue.remove(fid)
             continue
-        if now>=src.get("retry_at",src["polled"]+cadence(show,hours,now) if "polled" in src else 0):due.append(fid)
+        when=src.get("retry_at",src["polled"]+cadence(show,hours,now) if "polled" in src else 0)
+        if show.get("next_air") and not src.get("retry_at"):
+            with suppress(ValueError,TypeError):
+                air=datetime.fromisoformat(show["next_air"][0]+"T00:00:00+08:00").timestamp()
+                if src.get("polled",0)<air:when=min(when,air)
+        if now>=when:due.append(fid)
     today="星期"+"一二三四五六日"[time.gmtime(now+28800).tm_wday]
     due.sort(key=lambda fid:state.get("series",{}).get(state["sources"].get(fid,{}).get("sid"),{}).get("weekday")!=today)
     queue=list(dict.fromkeys(queue+due))
@@ -2518,6 +2604,42 @@ def full_run(params, context):
             save_state(state, context)
 
 
+def mark_skips(cards,items,state,params,context):
+    """仅对库存刚核实、无待办的单番订阅省去侧栏请求。共享 RSS 仍需读取。"""
+    if not params.get("inventory",True) or params.get("backfill") or params.get("retry"):return
+    if state.get("stock_requested") or state.get("inventory_cache",{}).get("pending"):return
+    queued=set()
+    path=reconcile.jobs_path(context)
+    if path.exists():
+        with closing(sqlite3.connect(path,timeout=1)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
+                queued={scope for scope, in db.execute("SELECT DISTINCT scope FROM jobs WHERE status IN ('queue','hold')")}
+    by_id={x["id"]:x for x in items}
+    for card in cards:
+        key=card["id"]
+        src=state["sources"].get(key,{})
+        x=by_id.get(src.get("sid"))
+        if key in state.get("stage_retry",{}).get("feeds",[]):card["resumeQueue"]=True
+        if not src.get("mid") or not x or x["tracking"] not in ("已追平","已收齐","未开播"):continue
+        if (card["error"] or card.get("pending") or card["failedSites"] or x.get("repair") or x.get("retry_episodes")
+                or x.get("issues") or x.get("processing") or x.get("pending_check") or x.get("downloaded")
+                or state.get("picks",{}).get(x["id"]) or key in state.get("stage_retry",{}).get("feeds",[])):continue
+        if params.get("metadata",True) and schedule_due(x):continue
+        if queued:
+            cfg=dict(defaults(),**params)
+            targets=card["rule"].get("targets") or cfg.get("_targets") or [state.get("auto_disk") if cfg.get("_auto") else cfg.get("target")]
+            if any(t not in DRIVES for t in targets):continue
+            if any(scope_id(src["url"],*scope_filters(cfg),t,cfg["shares"]) in queued for t in targets):continue
+        sent=set(x["sent"])
+        if any(allow_upgrade(x,params,ep,sent) for ep in x.get("inventory",[])):continue
+        until=min(time.time()+55,(x.get("synced") or time.time())+STOCK_INTERVAL)
+        if x.get("next_air"):
+            with suppress(ValueError,TypeError):
+                until=min(until,datetime.fromisoformat(x["next_air"][0]+"T00:00:00+08:00").timestamp())
+        card.update(skip=x["tracking"],skipUntil=until)
+        card["preview"]=None
+
+
 def dashboard(params, state, context, page=0, query="", mode=None):
     if mode is None:mode=state.get("view",{}).get("mode","all")
     sources = dict(state["sources"])
@@ -2541,6 +2663,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
                 card["failedHistory"]=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(card["id"],)).fetchone()[0]
     ledger=reconcile.tasks(context)
     items=wall(state,params,context,ledger)
+    mark_skips(cards,items,state,params,context)
     totalShows=len(items)
     wall_items=items
     alerts=[]
@@ -2758,7 +2881,7 @@ def _handle(action,payload,context):
             if not isinstance(payload.get("ids"),list) or not isinstance(payload.get("episodes",[]),list):
                 raise ValueError("请选择订阅")
             plan=dict(ids=[k for k in payload.get("ids",[])[:100] if isinstance(k,str) and re.fullmatch("[a-f0-9]{24}",k)],
-                      season=str(payload.get("season") or "")[:64],send=payload.get("send") is True,stockOnly=payload.get("stockOnly") is True,
+                      forceSearch=payload.get("forceSearch") is True,season=str(payload.get("season") or "")[:64],send=payload.get("send") is True,stockOnly=payload.get("stockOnly") is True,
                       episodes=[n for n in payload.get("episodes",[])[:999] if type(n)==int and 0<n<=999])
         if op in ("finish","resume","stop","pause"):plan=payload.get("run")
         return control.status(context,None if op=="status" else op,plan)
@@ -2784,7 +2907,10 @@ def _handle(action,payload,context):
         queued=result.get("queued",0)
         done=action!="verify_stock" and not (accepted and queued) and not any(
             result.get(k) for k in ("problem","stageBlocked","batchError"))
-        control.status(context,"receipt",dict(run=run,accepted=accepted,queued=queued,done=done))
+        omitted=[]
+        if action=="verify_stock" and not result.get("stockPending") and not any((signal.get("plan") or {}).get(k) for k in ("forceSearch","season")):
+            omitted=[c["id"] for c in result.get("cards",[]) if c.get("skip")]
+        control.status(context,"receipt",dict(run=run,accepted=accepted,queued=queued,done=done,omitted=omitted))
         return result
 
 
@@ -2989,11 +3115,11 @@ def page_action(action,payload,context):
         selected=payload.get("episodes",[])
         if not isinstance(selected,list) or (selected and not focused) or any(type(i)!=int or not 1<=i<=999 for i in selected):
             raise ValueError("请重新选择剧集")
-        cfg=dict(context["params"],active=True,diagnose=False,_only=fid,_quick_batch=payload.get("quickBatch") is True,_season=focused,_episodes=selected,_stock_only=payload.get("stockOnly") is True,_prechecked=payload.get("prechecked") is True)
+        cfg=dict(context["params"],active=True,diagnose=False,_only=fid,_force_search=payload.get("forceSearch") is True,_quick_batch=payload.get("quickBatch") is True,_season=focused,_episodes=selected,_stock_only=payload.get("stockOnly") is True,_prechecked=payload.get("prechecked") is True)
         _page_deadline=time.monotonic()+11
         try:
             result=run_cycle(cfg,context)
-            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","stageBlocked","batchError","episodes","scanned") if k in result}
+            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","skipped","stageBlocked","batchError","episodes","scanned") if k in result}
         finally:
             _page_deadline=None
     if action=="discover":
@@ -3768,6 +3894,7 @@ def wall(state,params,context,known=None):
         if show["verified"] and follow.missing(show)-set(show.get("owned",[])):show["auto_stop"]=False
         progress=series.progress(show,done.get(k,set()))
         if show.get("source_off"):progress["stopped"]=True
+        progress["tracking"]=tracking_state(show) if show["stockRequired"] else ""
         progress["issues"]={str(ep):phase for ep,phase in issues.get(k,{}).items() if ep not in progress["confirmed"]}
         progress["library"]=sorted(library)
         progress["organized"]=sorted(organized)
@@ -3921,12 +4048,12 @@ def manage(action,payload,context,state,params):
             return dict(changedRules=ids,rule=rule) if payload.get("brief") else dashboard(params,state,context)
         else:
             try:
-                execute(dict(params,active=False,_only=key,_prechecked=payload.get("prechecked") is True),context,state)
+                result=execute(dict(params,active=False,_only=key,_force_search=payload.get("forceSearch") is True,_prechecked=payload.get("prechecked") is True),context,state)
                 if payload.get("brief") is True:
                     with closing(catalog(context)) as db:
                         pending=sum(1 for _ in due_lanes(db,key,book))+sum(1 for _ in pending_mikan_titles(state,key))
                         failed=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(key,)).fetchone()[0]
-                    return dict(cards=[dict(id=key,pending=pending,failedHistory=failed)])
+                    return dict(cards=[dict(id=key,pending=pending,failedHistory=failed)],skipped=result.get("skipped",[]))
             finally:
                 save_state(state,context)
     else:

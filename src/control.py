@@ -45,6 +45,8 @@ def status(context,op=None,plan=None):
                         if i!=progress.get("index"):progress.update(here=0,queued=0)
                         progress["index"]=i
                 else:
+                    if plan.get("omitted") and state.get("plan"):
+                        state["plan"]["ids"]=[k for k in ids if k not in plan["omitted"]]
                     progress["accepted"]=progress.get("accepted",0)+plan["accepted"]
                     progress["here"]=progress.get("here",0)+plan["accepted"]
                     progress.update(queued=plan["queued"],done=plan["done"])

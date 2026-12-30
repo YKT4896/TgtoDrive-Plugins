@@ -144,7 +144,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.16")
+        self.assertEqual(manifest["version"],"0.1.17")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -723,6 +723,36 @@ class Test(unittest.TestCase):
                 self.assertEqual(view["stockServer"],"示例库")
                 self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True,season=self.sid,episodes=[2],stockOnly=True)["accepted"],0)
                 self.assertEqual(seen,["库存"])
+
+    def test_inventory_caught_up(self):
+        with self.independent("星海 - 01 1080P","星海 - 02 1080P","星海 - 03 1080P") as site:
+            self.ctx["params"].update(inventory=True,upgrade=False)
+            state=m.load_state(self.ctx)
+            x=state["series"][self.sid]
+            x.update(total=12,next_air=["2099-01-01",3],latest=2)
+            m.save_state(state,self.ctx)
+            now=m.time.time()
+            def get(path):
+                if path.endswith("/servers"):return [dict(id=5,name="示例库",last_sync_at=now)]
+                if "/works?" in path:return dict(items=[dict(key="tv:42",tmdb_id=42,title="星海")],inventory_token=[1])
+                if "/gaps?" in path:return dict(present=[1,2],missing=[])
+                return {}
+            with patch.object(m,"media_get",return_value=get):
+                stock=self.act("verify_stock",reuse=True)
+                self.assertEqual(stock["wall"][0]["tracking"],"已追平")
+                self.assertEqual(stock["cards"][0]["skip"],"已追平")
+                self.assertEqual(self.act("scan",id=self.key,brief=True,prechecked=True)["skipped"],["已追平"])
+                self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True,prechecked=True)["accepted"],0)
+                site.assert_not_called()
+                self.act("scan",id=self.key,prechecked=True,forceSearch=True)
+                self.assertEqual(site.call_count,1)
+                self.assertFalse(self.srv.calls)
+                state=m.load_state(self.ctx)
+                state["series"][self.sid]["next_air"]=["2020-01-01",3]
+                m.save_state(state,self.ctx)
+                self.assertNotIn("skip",self.act("status")["cards"][0])
+                self.act("scan",id=self.key,prechecked=True)
+                self.assertEqual(site.call_count,2)
 
     def test_independent_scheduler(self):
         with self.independent("[A] 星海 - 01 1080P") as calls:

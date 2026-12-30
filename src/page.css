@@ -393,3 +393,5 @@ main #panel.subscribe::backdrop{background:#08132699}
 main .cover small.stockLine{white-space:normal;overflow:visible;line-height:1.45}
 #activity button{flex:none}
 #activity:has(button){flex-wrap:wrap}
+
+[data-color=yellow]{--dot:#e6c229}

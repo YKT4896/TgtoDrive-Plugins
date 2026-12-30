@@ -213,15 +213,34 @@ def deleted(c,cid):
             and str(rows[0].get("area_id",rows[0].get("aid"))) in ("7","120"))
 
 
-def rebuild(c,loc,label):
+def recover_location(c,loc,label,removed,lookup):
     parent=str(loc["parent"])
     prefix,sep,name=loc["path"].rpartition("/")
     if (not sep or not name.strip() or name in (".","..") or not loc["path"].startswith("/")
             or (location(c,parent)["path"] if parent!="0" else "")!=prefix):
         raise StageError("115 "+label+"父目录已变化，未补建")
-    for key,n,_ in listing(c,parent):
-        if key==str(loc["id"]) or n.casefold()==name.casefold():
-            raise StageError("115 "+label+"位置已有同名项目或原编号仍存在，请重新核对")
+    matches=[]
+    for key,n,file in listing(c,parent):
+        if key==str(loc["id"]) and n!=name:
+            raise StageError("115 "+label+"目录已改名，请重新选择")
+        if n.casefold()==name.casefold():
+            matches.append((key,n,file))
+    if matches:
+        if len(matches)!=1 or matches[0][1:]!=(name,False):
+            raise StageError("115 "+label+"位置存在同名冲突，请重新选择")
+        key=matches[0][0]
+        if lookup and key!=lookup:
+            raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
+        if key==str(loc["id"]):
+            if removed:raise StageError("115 "+label+"目录删除状态冲突，稍后再试")
+            return loc
+        new=location(c,key)
+        if new["parent"]!=parent or new["path"]!=loc["path"]:
+            raise StageError("115 "+label+"目录与原父目录不符，请重新选择")
+        new["replaces"]=[loc["id"],*loc.get("replaces",[])][:16]
+        return new
+    if not removed:
+        raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
     try:
         new=location(c,create(c,parent,name))
     except Exception:
@@ -249,18 +268,28 @@ def validate(c,settings,repair=None):
             try:
                 path=location(c,loc["id"])["path"]
             except MissingPath:
-                # 列表回到根目录也可能是权限问题。只有原编号已删除才允许按原路径补建。
-                if repair and deleted(c,loc["id"]):
-                    settings[key]=rebuild(c,loc,label)
+                path=loc["path"]
+                if not path.startswith("/") or not path.strip("/"):
+                    raise StageError("115 "+label+"目录未返回完整路径，请重新核对")
+                removed=deleted(c,loc["id"]) if repair else False
+                lookup=None
+                if not removed and hasattr(c,"fs_dir_getid"):
+                    result=c.fs_dir_getid(path,timeout=2)
+                    if result.get("state") in (True,1):
+                        lookup=str(result.get("id") or result.get("cid") or "").lstrip("0") or None
+                        if lookup==ident(loc["id"]):continue
+                    elif str(result.get("errno") or result.get("errNo")) not in MISSING_CODES:
+                        checked(result)
+                if not repair:
+                    raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
+                try:new=recover_location(c,loc,label,removed,lookup)
+                except RuntimeError as exc:
+                    if isinstance(exc,StageError):raise
+                    raise StageError("115 "+label+"目录路径与原编号不符，父目录未能核实") from None
+                if new is not loc:
+                    settings[key]=new
                     repaired.append(label)
                     repair()
-                    continue
-                path=loc["path"]
-                if not path.startswith("/") or not path.strip("/") or not hasattr(c,"fs_dir_getid"):
-                    raise StageError("115 "+label+"目录未返回完整路径，请重新核对")
-                result=checked(c.fs_dir_getid(path,timeout=2))
-                if str(result.get("id"))!=ident(loc["id"]):
-                    raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
         except StageError:raise
         except (TimeoutError,ConnectionError):
             raise StageError("115 "+label+"目录连接超时或中断，请稍后重试") from None
