@@ -1,0 +1,18 @@
+<main>
+<header><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="7" cy="25" r="3" fill="white"/><path d="M5 14a13 13 0 0 1 13 13M5 5a22 22 0 0 1 22 22" fill="none" stroke="white" stroke-width="3.6" stroke-linecap="round"/></svg></div><div><h1>RSS 追更</h1><div id="summary" class="muted">正在读取订阅…</div></div>
+<button id="settings">转存设置</button><button id="plus" class="primary">＋ 添加订阅</button></header>
+<section id="guide"><b id="tip"></b><p id="hint"></p><button id="help">查看设置步骤</button></section>
+<details id="manual"><summary>新手指南</summary>
+<ol><li>复制网站提供的 RSS 或 Atom 地址。蜜柑也可直接复制单部番剧的网址。普通网站首页和单条磁链不能持续追更。</li>
+<li>点「添加订阅」预览后确认。默认每 5 分钟检查更新。资讯类订阅可以直接在这里查看最新标题。</li>
+<li>要转存资源，请先登录网盘，核对「影视探索」保存目录。在「实用工具 → OpenAPI」获取令牌。</li>
+<li>在 TgtoDrive 容器的环境变量中添加 <code>TGTO_OPENAPI_BASE_URL</code>（本体地址）和 <code>TGTO_OPENAPI_TOKEN</code>（令牌），应用设置后重启容器。不要向他人发送令牌。</li>
+<li>点「转存设置」，选网盘，点「只看预览」。确认筛选结果后，开启自动转存并保存。也可用宿主的运行按钮立即检查。</li></ol>
+</details>
+<nav><button id="subs" aria-pressed="true">我的订阅</button><button id="logs" aria-pressed="false">追更记录</button><button id="refresh" title="重新读取已保存的状态">刷新状态</button></nav>
+<p role="alert" id="error"></p><div id="list"></div>
+<dialog aria-labelledby="dialogtitle"><form><div class="bar"><h2 id="dialogtitle">添加订阅</h2><button type="button" id="close" aria-label="关闭">✕</button></div>
+<label for="url">订阅链接</label><input id="url" type="url" placeholder="粘贴 RSS、Atom 或蜜柑单番网址" required autocomplete="off">
+<p class="muted">每次添加一个地址。私有链接会保存在插件数据目录，请勿分享。</p>
+<p id="warning" role="alert"></p><div id="sample"></div><button class="primary" id="confirm">预览内容</button></form></dialog>
+</main>

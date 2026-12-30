@@ -1,0 +1,487 @@
+"""RSS 追更 · TgtoDrive 插件。Python 3.13 标准库。
+导入后粘贴个人 RSS 或单番链接，预览后核对影视探索保存目录，选网盘并开启自动转存。
+主程序容器需设置 TGTO_OPENAPI_BASE_URL 和 TGTO_OPENAPI_TOKEN，重启生效。
+每五分钟按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
+待处理资源含原链接，请保护持久卷。不会删除网盘文件，不下载种子，不回调插件运行接口。
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+import xml.etree.ElementTree as ET
+from contextlib import closing
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlsplit, parse_qs
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Request
+
+MIKAN = {"mikanani.me", "www.mikanani.me", "mikanime.tv"}
+DRIVES = {"115", "123", "guangya"}
+LINK = re.compile(r"""(?:magnet:\?|ed2k://|https?://)[^\s<>"'，。；【】]+""", re.I)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def address(url):
+    try:
+        u = urlsplit(url)
+        if u.scheme in ("https", "http") and u.hostname and u.username is None and u.port != 0 and not re.search(r"[\s\\]", url):
+            return u
+    except ValueError:
+        pass
+    raise ValueError("地址无效，请填写完整的 HTTP(S) 地址，不要带账号密码")
+
+
+def feed_url(url):
+    if url.lower().startswith("magnet:"):
+        raise ValueError("这是单集磁链。请粘贴蜜柑单番网址或 RSS 地址，才能持续追更。")
+    u = address(url)
+    if u.hostname in MIKAN:
+        root = "https://" + u.hostname
+        mid = re.fullmatch(r"/Home/Bangumi/(\d+)/?", u.path, re.I)
+        if u.path.lower().rstrip("/") == "/home/mybangumi":
+            raise ValueError("这是我的订阅页面。请登录后复制页面中的 RSS 链接，或直接粘贴单部番剧的网址。")
+        if mid:
+            return root + "/RSS/Bangumi?bangumiId=" + mid[1]
+        if not u.path.strip("/"):
+            return root + "/RSS/Classic"
+        if not u.path.lower().startswith("/rss"):
+            raise ValueError("请复制蜜柑 RSS 地址或单番页面链接")
+        return u._replace(scheme="https", fragment="").geturl()
+    return u._replace(fragment="").geturl()
+
+
+def request(url, proxy="", token="", body=None):
+    proxies = {"http": proxy, "https": proxy} if proxy else {}
+    opener = build_opener(ProxyHandler(proxies), NoRedirect())
+    headers = {"User-Agent": "RSSFollow/0.0.1", "Accept-Encoding": "identity"}
+    if token:
+        headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        req = Request(url, None if body is None else json.dumps(body).encode(), headers)
+        with opener.open(req, timeout=30 if token else 12) as res:
+            data = res.read(4194305)
+            mime = res.headers.get_content_type()
+    except HTTPError as exc:
+        exc.close()
+        raise RuntimeError(f"HTTP {exc.code}，请检查地址、权限及服务状态") from None
+    except Exception:
+        raise RuntimeError("连接失败或超时，请检查容器网络、代理和证书") from None
+    if len(data) > 4194304:
+        raise RuntimeError("响应超过 4 MiB")
+    if not token:
+        return data
+    try:
+        if mime == "application/json" or mime.endswith("+json"):
+            result = json.loads(data)
+            if isinstance(result, dict) and result.get("success") is True and not result.get("error"):
+                inner = result.get("data")
+                if isinstance(inner, dict) and (inner.get("success") is False or inner.get("error")):
+                    raise RuntimeError("接口返回失败，请检查本体的任务记录")
+                return result.get("data")
+    except (ValueError, RecursionError):
+        pass
+    raise RuntimeError("接口未确认成功，请检查本体日志、网盘授权与保存目录")
+
+
+def identify(link):
+    low = link.lower()
+    if low.startswith("magnet:?"):
+        for xt in parse_qs(link[8:]).get("xt", []):
+            match = re.fullmatch(r"urn:btih:([a-f0-9]{40}|[a-z2-7]{32})", xt, re.I)
+            if match:
+                h = match[1].lower()
+                if len(h) == 32:
+                    h = base64.b32decode(h.upper()).hex()
+                return "磁力", h, link if len(link) <= 3000 else "magnet:?xt=urn:btih:" + h
+    elif low.startswith("ed2k://"):
+        m = re.fullmatch(r"ed2k://\|file\|[^|]+\|\d+\|([a-f0-9]{32})\|/", link, re.I)
+        if m and len(link) <= 3000:
+            return "ED2K", m[1].lower(), link
+    else:
+        try:
+            u = address(link)
+        except ValueError:
+            return
+        if u.hostname in MIKAN:
+            m = re.fullmatch(r"/(?:Home/Episode/|Download/(?:\d+/)?)([a-f0-9]{40})(?:\.torrent)?", u.path, re.I)
+            if m:
+                h = m[1].lower()
+                return "磁力", h, "magnet:?xt=urn:btih:" + h
+        elif re.match(r"^/(?:s|share)/[^/]+", u.path, re.I) and len(link) <= 3000:
+            return "分享", u.hostname + u.path.rstrip("/"), link
+
+
+def entries(data, details=False):
+    if b"<!DOCTYPE" in data.upper().replace(b"\0", b""):
+        raise RuntimeError("订阅含 DTD 或返回了网页，请检查 RSS 地址")
+    try:
+        root = ET.fromstring(data)
+    except (ET.ParseError, ValueError, LookupError):
+        raise RuntimeError("无法解析 XML，请检查 RSS 地址或登录状态") from None
+    tag = lambda e: e.tag.split("}")[-1].lower()
+    if tag(root) not in ("rss", "feed", "rdf") or (tag(root) == "rss" and not any(tag(e) == "channel" for e in root)):
+        raise RuntimeError("返回内容不是 RSS 或 Atom")
+    for item in root.iter():
+        if tag(item) not in ("item", "entry"):
+            continue
+        title = next(("".join(e.itertext()).strip() for e in item if tag(e) == "title"), "") or "未命名"
+        parts = [v for e in item.iter() for v in (e.text, e.get("href"), e.get("url"), e.get("magnetURI"), e.tail) if v]
+        content = "\n".join(parts)
+        found = {}
+        for match in LINK.finditer(content):
+            url = match[0].replace("&amp;", "&").rstrip(").,;）")
+            rec = identify(url)
+            if rec:
+                kind, ident, link = rec
+                key = hashlib.sha256((kind + ident).encode()).hexdigest()
+                if key not in found or url.lower().startswith("magnet:"):
+                    found[key] = (kind, link)
+        identity = next((e.text for e in item if tag(e) in ("guid","id") and e.text), None)
+        identity = identity or next((e.get("href") or e.text for e in item if tag(e)=="link"), None)
+        yield (title, found, uid(identity or title)) if details else (title, found)
+
+
+def api_config():
+    base = os.getenv("TGTO_OPENAPI_BASE_URL", "").strip().rstrip("/")
+    token = os.getenv("TGTO_OPENAPI_TOKEN", "").strip()
+    if not base or not token:
+        raise ValueError("请在容器中配置 TGTO_OPENAPI_BASE_URL 和 TGTO_OPENAPI_TOKEN 后重启")
+    if address(base).query or address(base).fragment:
+        raise ValueError("主程序地址不能含查询参数或片段")
+
+    def call(action, body):
+        return request(base + "/api/media/resources/" + action, token=token, body=body)
+    return call
+
+
+def prepare(call, title, kind, link, target, shares):
+    item = {"title": title[:500]}
+    if kind == "分享":
+        item["url"] = link
+    else:
+        item.update(link_type="offline", link=link)
+    data = call("preview", {"items": [item]})
+    rows = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("本体预览返回格式异常")
+    if not rows:
+        if kind == "分享":
+            return None
+        raise RuntimeError("本体未识别离线链接")
+    row = rows[0]
+    url = row.get("share_url")
+    if row.get("link_type") in ("page", "resolve"):
+        return None
+    if not isinstance(url, str) or not url:
+        raise RuntimeError("预览缺少 share_url")
+    payload = {"source": "plugin:mikan-rss:rss"}
+    if kind == "分享":
+        provider = row.get("provider")
+        if provider not in shares:
+            return None
+        payload.update(provider=provider, share_url=url)
+        return "transfer", payload
+    allowed = row.get("supported_targets")
+    if allowed is not None and target not in allowed:
+        raise RuntimeError("本体不支持所选离线目标，请检查网盘配置")
+    payload.update(provider=target, link=url)
+    return "offline", payload
+
+
+def clean(title):
+    title = LINK.sub("[链接]", title)
+    return re.sub(r"(?i)(?:token|passkey|password|提取码|访问码|密码)\s*[:：=]?\s*\S+", "[隐藏]", title)[:140]
+
+
+def execute(params, context, state):
+    cfg = {i["name"]: i.get("default", "") for i in manifest()["inputs"]}
+    cfg.update(params)
+    active, backfill, limit = cfg["active"], cfg["backfill"], cfg["limit"]
+    target, shares = cfg["target"], cfg["shares"]
+    if type(active) != bool or type(backfill) != bool or type(limit) not in (int, float) or not 1 <= limit <= 50 or int(limit) != limit:
+        raise ValueError("请检查开关及每轮上限（1–50 的整数）")
+    if target not in DRIVES | {"none"} or not isinstance(shares, list) or not set(shares) <= DRIVES:
+        raise ValueError("请选择有效网盘")
+    feeds = combined(cfg, state)
+    if not feeds and active and not state["sources"]:
+        raise ValueError("请先添加 RSS 或 Atom 订阅")
+    if not feeds:
+        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「RSS 追更」添加或恢复订阅。"}], "accepted": 0}
+    if len(feeds) > 20:
+        raise ValueError("请填写 1–20 个 RSS 或蜜柑单番地址")
+    proxy = cfg["proxy"].strip()
+    if proxy:
+        p = address(proxy)
+        if p.scheme != "http" or not p.port or p.path.strip("/") or p.query or p.fragment:
+            raise ValueError("代理格式为 http://主机:端口")
+    include = [[w.strip() for w in line.split("+") if w.strip()] for line in cfg["include"].casefold().splitlines()]
+    include = [group for group in include if group]
+    exclude = [w.strip() for w in re.split("[,，\n]", cfg["exclude"].casefold()) if w.strip()]
+    if active and not include and any(urlsplit(f).hostname in MIKAN and urlsplit(f).path.lower().rstrip("/") == "/rss/classic" for f in feeds):
+        raise ValueError("全站订阅请先填写片名筛选，以免转存全部更新")
+    if active and target == "none" and not shares:
+        raise ValueError("请先选择离线目标或分享网盘")
+    call = api_config() if active else None
+    retry = cfg["retry"].strip()
+    if retry and not re.fullmatch("[0-9a-f]{12}", retry):
+        raise ValueError("请填写完整的 12 位待核对编号")
+    deadline = time.monotonic() + 235
+    rows, errors, scopes = [], [], []
+    scanned = matched = accepted = baseline = 0
+    path = Path(context["data_dir"]) / "mikan.sqlite3"
+    with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS jobs(
+                id TEXT PRIMARY KEY, scope TEXT, title TEXT, kind TEXT, link TEXT, status TEXT, ticket TEXT);
+        """)
+        for n, feed in enumerate(feeds, 1):
+            scope = hashlib.sha256(json.dumps([feed, include, exclude, target, sorted(shares)]).encode()).hexdigest()
+            scopes.append(scope)
+            first = not db.execute("SELECT 1 FROM sources WHERE id=?", (scope,)).fetchone()
+            if time.monotonic() >= deadline:
+                errors.append("检查超时，请减少订阅源")
+                break
+            try:
+                raw = request(feed, proxy)
+                items = list(entries(raw, True))
+                info = state["checks"].setdefault(uid(feed), {})
+                seen = set(info.get("seen", []))
+                new = [clean(t) for t, _, k in items if seen and k not in seen]
+                info.update(name=channel(raw), count=len(items), checked=stamp(), error="", matched=0,
+                            latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
+                            seen=[k for _,_,k in items], new=len(new))
+                if new:
+                    state["history"].insert(0, dict(time=stamp(), text=f"{info['name']} · 更新 {len(new)} 条", sent=[[t] for t in new[:10]], errors=[]))
+            except RuntimeError as exc:
+                state["checks"].setdefault(uid(feed), {}).update(error=str(exc), checked=stamp())
+                errors.append(f"订阅 {n} · {exc}")
+                continue
+            scanned += len(items)
+            with db:
+                for title, links, _ in items:
+                    text = title.casefold()
+                    if any(w in text for w in exclude) or (include and not any(all(w in text for w in group) for group in include)):
+                        continue
+                    if not links and len(rows) < 100:
+                        rows.append([str(n), clean(title), "资讯", "仅阅读"])
+                    for key, (kind, link) in links.items():
+                        matched += 1
+                        info["matched"] += 1
+                        if not info["latest"]:
+                            info["latest"] = clean(title)
+                        dest = ",".join(sorted(shares)) if kind == "分享" else target
+                        enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
+                        jid = key + ":" + ("share" if kind == "分享" else dest)
+                        old = db.execute("SELECT status,scope FROM jobs WHERE id=?", (jid,)).fetchone()
+                        if old and old[0] == "skip" and old[1] != scope:
+                            old = None
+                        status = old[0] if old else ("old" if first and not backfill else "queue")
+                        if status == "old" and backfill:
+                            status = "queue"
+                        label = {"old": "首次跳过", "queue": "待提交", "done": "已提交", "skip": "未匹配网盘", "hold": "待核对"}[status]
+                        if not enabled:
+                            label = "未选目标或不支持"
+                        if len(rows) < 100:
+                            rows.append([str(n), clean(title), kind, label])
+                        if not active or not enabled or status not in ("old", "queue") or (old and status == "old"):
+                            continue
+                        if status == "old":
+                            baseline += 1
+                        db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)
+                                   ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,link=excluded.link,status=excluded.status""",
+                                   (jid, scope, clean(title), kind, link if status == "queue" else "", status))
+                if active:
+                    db.execute("INSERT OR IGNORE INTO sources VALUES(?)", (scope,))
+        marks = ",".join("?" for _ in scopes)
+        pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
+        submitted = []
+        if active:
+            if retry:
+                with db:
+                    db.execute(f"UPDATE jobs SET status='queue',ticket=NULL WHERE status='hold' AND ticket=? AND scope IN ({marks})", [retry, *scopes])
+            jobs = db.execute("SELECT id,title,kind,link " + pending + " ORDER BY rowid LIMIT ?", [*scopes, int(limit)+20]).fetchall()
+            for jid, title, kind, link in jobs:
+                if accepted >= limit or time.monotonic() >= deadline:
+                    break
+                try:
+                    task = prepare(call, title, kind, link, target, shares)
+                except RuntimeError as exc:
+                    errors.append(f"预览校验失败 · {exc}")
+                    break
+                if not task:
+                    with db:
+                        db.execute("UPDATE jobs SET status='skip',link='' WHERE id=?", (jid,))
+                    continue
+                if time.monotonic() >= deadline:
+                    break
+                ticket = os.urandom(6).hex()
+                with db:
+                    db.execute("UPDATE jobs SET status='hold',ticket=? WHERE id=?", (ticket, jid))
+                try:
+                    call(*task)
+                except RuntimeError as exc:
+                    errors.append(f"提交未确认 · {exc}。先核对网盘，确未收到再填重试编号 {ticket}")
+                    break
+                with db:
+                    db.execute("UPDATE jobs SET status='done',link='',ticket=NULL WHERE id=?", (jid,))
+                accepted += 1
+                submitted.append([title, kind, task[1]["provider"]])
+        waiting = db.execute("SELECT count(*) " + pending, scopes).fetchone()[0]
+        holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
+    summary = f"扫描 {scanned} 条 · 匹配 {matched} 个链接 · 已受理 {accepted} · 队列 {waiting} · 待核对 {len(holds)}" if active else f"只读预览 · 扫描 {scanned} 条 · 匹配 {matched} 个链接 · 未提交"
+    if errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
+        state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted, errors=errors[:4]))
+    if errors:
+        print(summary, flush=True)
+        raise RuntimeError(" / ".join(errors[-4:]))
+    ui = [{"type": "heading", "text": summary}]
+    if not active:
+        hint = "预览不会下载。确认列表后，选择网盘并开启自动转存，再保存设置。"
+        if not connected():
+            hint = "预览不会下载。自动转存还需要配置本体连接，请查看「连接与帮助」。"
+        ui.append({"type":"text","text":hint})
+    elif baseline:
+        ui.append({"type":"text","text":f"已记下 {baseline} 个历史资源，之后只追新。需要旧集可到「筛选与补存」开启补存。"})
+    if holds:
+        ui.append({"type": "table", "label": "先查网盘记录，避免重复提交", "headers": ["标题", "重试编号"], "rows": [list(r) for r in holds]})
+    if submitted:
+        ui.append({"type": "table", "label": "本轮已受理", "headers": ["标题", "类型", "目标"], "rows": submitted})
+    if rows:
+        ui.append({"type": "table", "label": "提交前快照 · 最多 100 条", "headers": ["源", "标题", "类型", "处理方式"], "rows": rows})
+    else:
+        ui.append({"type": "text", "text": "未匹配到资源，请检查订阅内容和关键词。"})
+    return {"ui": ui, "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline}
+
+
+
+def manifest():
+    return json.loads(Path(__file__).with_name("plugin.json").read_text(encoding="utf8"))
+
+
+def stamp():
+    return time.strftime("%m-%d %H:%M", time.gmtime(time.time() + 28800))
+
+
+def uid(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:24]
+
+
+def connected():
+    return all(os.getenv(k, "").strip() for k in ("TGTO_OPENAPI_BASE_URL", "TGTO_OPENAPI_TOKEN"))
+
+
+def channel(raw):
+    root = ET.fromstring(raw)
+    name = root.findtext("{*}channel/{*}title") or root.findtext("{*}title") or "我的订阅"
+    return clean(name.removeprefix("Mikan Project - ").strip())[:70]
+
+
+def load_state(context):
+    path = Path(context["data_dir"]) / "subscriptions.json"
+    if not path.exists():
+        return {"sources": {}, "checks": {}, "history": []}
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except (ValueError, OSError):
+        raise RuntimeError("订阅记录无法读取，请检查插件数据目录和备份") from None
+
+
+def save_state(state, context):
+    state["history"] = state["history"][:40]
+    path = Path(context["data_dir"]) / "subscriptions.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf8")
+    tmp.replace(path)
+
+
+def manual(params):
+    return list(dict.fromkeys(feed_url(s.strip()) for s in params.get("feeds", "").splitlines() if s.strip()))
+
+
+def combined(params, state):
+    urls = manual(params)
+    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"])
+    return list(dict.fromkeys(urls))
+
+
+def run(params, context):
+    state = load_state(context)
+    before = state["history"][0] if state["history"] else None
+    try:
+        return execute(params, context, state)
+    except (ValueError, RuntimeError) as exc:
+        if not state["history"] or state["history"][0] is before:
+            state["history"].insert(0, dict(time=stamp(), text="检查未完成", sent=[], errors=[str(exc)[:350]]))
+        raise
+    finally:
+        if state["checks"] or state["history"]:
+            save_state(state, context)
+
+
+def dashboard(params, state):
+    sources = dict(state["sources"])
+    for url in manual(params):
+        sources[uid(url)] = dict(url=url, enabled=True, manual=True)
+    cards = []
+    for key, source in sources.items():
+        c = state["checks"].get(key, {})
+        cards.append(dict(id=key, name=c.get("name") or source.get("name") or "等待检查",
+                          enabled=source["enabled"], manual=source.get("manual", False),
+                          checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
+                          recent=c.get("recent",[]), error=c.get("error",""), new=c.get("new",0)))
+    history = []
+    for entry in state["history"][:20]:
+        history.append({**entry, "sent":entry["sent"][:10]})
+    return dict(cards=cards, active=params.get("active",False), connected=connected(),
+                target=params.get("target","none"), shares=params.get("shares",[]),
+                backfill=params.get("backfill",False), history=history)
+
+
+def handle_page_action(action, payload, context):
+    state = load_state(context)
+    params = context["params"]
+    if action == "status":
+        return dashboard(params,state)
+    if action in ("toggle", "remove"):
+        key = payload.get("id")
+        if key not in state["sources"] or state["sources"][key]["url"] in manual(params):
+            raise ValueError("请在设置中修改此订阅")
+        if action == "remove":
+            del state["sources"][key]
+            state["checks"].pop(key, None)
+            save_state(state, context)
+            return dashboard(params, state)
+        if type(payload.get("enabled")) != bool:
+            raise ValueError("请重新选择订阅状态")
+        state["sources"][key]["enabled"] = payload["enabled"]
+    elif action in ("preview", "add"):
+        url = feed_url(payload.get("url","").strip())
+        if len(url) > 4096:
+            raise ValueError("地址过长，请检查是否只粘贴了一条订阅")
+        key = uid(url)
+        if key in state["sources"] or url in manual(params):
+            raise ValueError("已经添加过这个订阅，请查看订阅列表")
+        if len(set(manual(params)) | {s["url"] for s in state["sources"].values()}) >= 20:
+            raise ValueError("最多支持 20 个订阅")
+        if action == "preview":
+            raw = request(url, params.get("proxy","").strip())
+            items = list(entries(raw))
+            return dict(name=channel(raw), count=len(items), links=sum(len(v) for _,v in items),
+                        examples=[clean(t) for t,_ in items[:5]], key=key,
+                        globalFeed=urlsplit(url).hostname in MIKAN and urlsplit(url).path.lower().rstrip("/") == "/rss/classic")
+        if payload.get("key") != key:
+            raise ValueError("地址已改变，请重新预览")
+        state["sources"][key] = dict(url=url, enabled=True, name=clean(payload.get("name","我的订阅"))[:70])
+    else:
+        raise ValueError("未知操作")
+    save_state(state,context)
+    return dashboard(params,state)
+

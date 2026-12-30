@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "id": "mikan-rss",
+  "version": "0.0.1",
+  "name": "RSS 追更 · 自动转存",
+  "timeout": 280,
+  "description": "打开侧栏「RSS 追更」添加订阅。支持 RSS、Atom 和蜜柑单番。先预览，选好网盘并开启自动转存后，每 5 分钟检查一次。",
+  "heartbeat": {
+    "cron": "*/5 * * * *"
+  },
+  "sidebar": {
+    "label": "RSS 追更",
+    "icon": "📡",
+    "page_html": "page.html",
+    "page_css": "page.css",
+    "page_js": "page.js",
+    "actions": [
+      "status",
+      "preview",
+      "add",
+      "toggle", "remove"
+    ]
+  },
+  "media_sources": [
+    {
+      "id": "rss",
+      "label": "RSS 订阅",
+      "search": false
+    }
+  ],
+  "inputs": [
+    {
+      "name": "feeds",
+      "label": "直接填写订阅地址（可选）",
+      "type": "textarea",
+      "placeholder": "https://example.org/feed.xml",
+      "help": "推荐在侧栏「RSS 追更」添加。已在侧栏添加的无需重复填写。这里可以批量添加，每行一个，移除时请在这里删掉对应行并保存。"
+    },
+    {
+      "name": "include",
+      "label": "标题包含",
+      "type": "textarea",
+      "placeholder": "喵萌奶茶屋+1080P+简日\nLoliHouse+1080P",
+      "help": "同一行用 + 连接必须同时出现的词，多行满足任意一行即可。留空不限。蜜柑首页会监控全站最新，正式运行必须填片名。"
+    },
+    {
+      "name": "exclude",
+      "label": "排除任一关键词",
+      "type": "text",
+      "placeholder": "合集,繁日,720p"
+    },
+    {
+      "name": "target",
+      "type": "select",
+      "label": "磁链保存到哪个网盘？",
+      "default": "none",
+      "options": [
+        {
+          "label": "先预览，暂不下载磁链",
+          "value": "none"
+        },
+        {
+          "label": "115 网盘",
+          "value": "115"
+        },
+        {
+          "label": "123 云盘（不支持 ED2K）",
+          "value": "123"
+        },
+        {
+          "label": "光鸭",
+          "value": "guangya"
+        }
+      ],
+      "help": "请先在 TgtoDrive 中登录该网盘，核对「影视探索」的保存目录。"
+    },
+    {
+      "name": "shares",
+      "type": "multiselect",
+      "label": "同时接收这些网盘的分享链接",
+      "default": [],
+      "options": [
+        {
+          "label": "115",
+          "value": "115"
+        },
+        {
+          "label": "123",
+          "value": "123"
+        },
+        {
+          "label": "光鸭",
+          "value": "guangya"
+        }
+      ]
+    },
+    {
+      "name": "backfill",
+      "type": "switch",
+      "label": "把以前发布的也一起下载",
+      "default": false,
+      "help": "关闭时每个新源首次只记录现有条目。开启可补存仍在 RSS 中的旧条目。已提交的不会重复。"
+    },
+    {
+      "name": "limit",
+      "type": "number",
+      "label": "每轮最多提交",
+      "min": 1,
+      "max": 50,
+      "step": 1,
+      "default": 3
+    },
+    {
+      "name": "proxy",
+      "type": "text",
+      "label": "订阅专用 HTTP 代理（可选）",
+      "help": "仅当容器访问订阅超时时填写容器可达的 http://主机:端口，不含账号密码。主程序接口始终直连。"
+    },
+    {
+      "name": "retry",
+      "type": "text",
+      "label": "手动重试编号（可选）",
+      "help": "仅确认网盘未收到任务后填写待核对编号。每次失败生成新编号，旧编号不会再次触发。"
+    },
+    {
+      "name": "active",
+      "type": "switch",
+      "label": "开启自动转存",
+      "default": false,
+      "help": "默认关闭。打开并保存后，每 5 分钟检查一次。首次只记录已有资源，从下次更新开始转存。"
+    }
+  ],
+  "ui": {
+    "width": "wide",
+    "components": [
+      {
+        "type": "tabs",
+        "children": [
+          {
+            "type": "group",
+            "label": "快速开始",
+            "children": [
+              {
+                "type": "text",
+                "text": "在侧栏「RSS 追更」添加订阅，也可以直接在这里粘贴RSS、Atom 或蜜柑单番网址。"
+              },
+              {
+                "type": "field",
+                "name": "feeds"
+              },
+              {
+                "type": "field",
+                "name": "target"
+              },
+              {
+                "type": "button",
+                "label": "只看预览",
+                "action": "run",
+                "params": {
+                  "active": false
+                },
+                "style": {
+                  "tone": "primary"
+                }
+              },
+              {
+                "type": "field",
+                "name": "active"
+              },
+              {
+                "type": "button",
+                "label": "保存设置",
+                "action": "save"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "筛选与补存",
+            "children": [
+              {
+                "type": "field",
+                "name": "include"
+              },
+              {
+                "type": "field",
+                "name": "exclude"
+              },
+              {
+                "type": "field",
+                "name": "backfill"
+              },
+              {
+                "type": "field",
+                "name": "limit"
+              },
+              {
+                "type": "field",
+                "name": "shares"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "连接与帮助",
+            "children": [
+              {
+                "type": "text",
+                "text": "预览无需令牌。开启自动转存前，先在「实用工具 → OpenAPI」获取令牌。"
+              },
+              {
+                "type": "text",
+                "text": "在运行 TgtoDrive 的容器中设置 TGTO_OPENAPI_BASE_URL（本体地址）和 TGTO_OPENAPI_TOKEN（令牌），再重启容器。详细步骤见包内 README.md。"
+              },
+              {
+                "type": "field",
+                "name": "proxy"
+              },
+              {
+                "type": "field",
+                "name": "retry"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "entry": "plugin.py"
+}
