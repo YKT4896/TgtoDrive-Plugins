@@ -99,7 +99,13 @@ def overview(context):
         return dict(counts=counts,rows=rows)
 
 
+class StageError(RuntimeError):
+    """只携带可公开的固定诊断文字。"""
+
+
 def checked(ret):
+    if isinstance(ret,dict) and ret.get("state") not in (True,1) and str(ret.get("errno") or ret.get("errNo")) in ("99","401"):
+        raise StageError("115 登录已失效，请在 TTD 重新登录")
     if not isinstance(ret,dict) or ret.get("state") not in (True,1):
         raise RuntimeError("115 未确认操作，请检查授权或网盘任务")
     return ret
@@ -182,13 +188,28 @@ def account(c):
 
 
 def validate(c,settings):
-    if settings["account"]!=account(c):
-        raise ValueError("115 账号已变化，请重新确认目录")
-    for key in ("stage","target"):
-        loc=settings[key]
-        if location(c,loc["id"])["path"]!=loc["path"]:
-            raise ValueError("目录已变更，请重新确认位置")
-    separate(settings["stage"]["path"],settings["target"]["path"])
+    try:
+        current=account(c)
+    except Exception:
+        raise StageError("无法读取 115 账号，请检查登录状态") from None
+    if settings.get("account")!=current:
+        raise StageError("115 账号已变化，请重新选择两个目录")
+    for key,label in (("stage","暂存"),("target","移交")):
+        try:
+            loc=settings[key]
+            path=location(c,loc["id"])["path"]
+        except StageError:raise
+        except (TimeoutError,ConnectionError):
+            raise StageError("115 "+label+"目录连接超时或中断，请稍后重试") from None
+        except (ValueError,KeyError,TypeError,IndexError,AttributeError):
+            raise StageError("115 "+label+"目录编号或接口格式异常，请重新选择目录") from None
+        except Exception:
+            raise StageError("115 "+label+"目录无法访问，请核对目录是否存在及登录权限") from None
+        if path!=loc.get("path"):
+            raise StageError("115 "+label+"目录已移动或改名，请重新选择目录")
+    try:separate(settings["stage"]["path"],settings["target"]["path"])
+    except ValueError:
+        raise StageError("暂存和移交目录不能相同或互相包含，请重新选择") from None
 
 
 def setup(c,stage,target):
@@ -203,7 +224,7 @@ def setup(c,stage,target):
     return dict(stage=src,target=dest,account=account(c),enabled=True)
 
 
-def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid="",target_season=None,offset=0):
+def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid="",target_season=None,offset=0,*,confirmed_gap=False):
     with closing(database(context)) as db:
         row=db.execute("SELECT body FROM handoff WHERE id=?",(jid,)).fetchone()
         old=json.loads(row[0]) if row else {}
@@ -219,8 +240,12 @@ def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid="",target
         leaf=f"{folder[:48]} S{season:02}E{ep:02}-{suffix}"
         if attempt>1:
             leaf+=f"-r{attempt}"
-        if any(n==leaf for _,n,_ in listing(c,parent)):
-            raise ValueError("已存在同名任务目录，需核对")
+        existing={n for _,n,_ in listing(c,parent)}
+        if leaf in existing:
+            if not confirmed_gap:raise ValueError("已存在同名任务目录，需核对")
+            # 清理记录后重新补集时另建独立目录，绝不向旧目录写入。
+            leaf=next((leaf+f"-new{i}" for i in range(1,1001) if leaf+f"-new{i}" not in existing),None)
+            if not leaf:raise ValueError("同名任务目录过多，请核对")
         cid=create(c,parent,leaf)
         t=dict(id=jid,sid=sid,attempt=attempt,settings=settings,cid=cid,parent=parent,hash=digest,target_season=target_season or season,target_ep=ep+offset,display=name,release=title,stem=newname,ep=ep,season=season)
         put(db,t,"提交待核对")

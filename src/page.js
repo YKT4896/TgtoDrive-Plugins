@@ -11,7 +11,7 @@ function inventoryHelp(host){
 }
 const needsStatus=Array.from(main.querySelectorAll('header button:not(#settings),#guide button,#scheduleToggle,nav button:not(#refresh):not([disabled]),#filters input,#filters select,#density'));
 for(const b of needsStatus)b.disabled=true;
-function safePoster(url){return /^https:\/\/lain\.bgm\.tv\/pic\/cover\/[\w/-]+\.(jpg|jpeg|png|webp)$/i.test(url||"")||/^https:\/\/mikanani\.me\/images\/Bangumi\/[\w/-]+\.(jpg|jpeg|png|webp)$/i.test(url||'')}
+function safePoster(url){return /^https:\/\/lain\.bgm\.tv\/(?:r\/[1-9][0-9]{1,3}\/)?pic\/cover\/[\w/-]+\.(jpg|jpeg|png|webp)$/i.test(url||"")||/^https:\/\/mikanani\.me\/images\/Bangumi\/[\w/-]+\.(jpg|jpeg|png|webp)$/i.test(url||'')}
 function snapshot(){
  const wall=state.wall.slice(0,24).map(x=>[String(x.name).slice(0,72),Number(x.season)||1,Number(x.latest)||0]);
  return {page:state.page||0,mode:state.mode||'all',y:window.scrollY,wall,at:state.snapshotTime,total:state.totalShows||0}
@@ -234,7 +234,11 @@ function discoverShows(initial=''){
     tile.disabled=!!x.status;tile.setAttribute('aria-label',(x.status||'追番')+' '+x.name);
     const art=el(tile,'span',x.name.slice(0,2),'discoverArt');
     if(safePoster(x.poster)){
-     const img=el(art,'img');img.alt='';img.loading='lazy';img.referrerPolicy='no-referrer';img.onerror=()=>img.remove();img.src=x.poster
+     const img=el(art,'img');img.alt='';img.loading='lazy';img.referrerPolicy='no-referrer';img.onerror=()=>{
+      const original=x.poster.replace(/\/r\/[1-9][0-9]{1,3}\/pic\/cover\//,'/pic/cover/');
+      if(original!==x.poster&&img.src!==original){img.src=original;return}
+      img.remove()
+     };img.src=x.poster
     }
     el(tile,'strong',x.name);
     const tag=el(tile,'span',x.status||(state.siteCount?'＋ 追番':'添加资源站'),'discoverTag');
@@ -486,7 +490,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   const total=k=>plans.reduce((n,x)=>n+x[k],0);
   const box=el(tools,'div','','deletePlan');
   el(box,'strong','将删除 '+total('count')+' 条记录 · 保护 '+total('protected')+' 条在途任务');
-  note('无法撤销。保留去重标识，不删除网盘文件，不撤回已提交任务。',box);
+  note('删除记录不会忽略剧集、删除网盘文件或撤回已提交任务。库存确认缺集且没有在途任务时，可能再次转存。',box);
   const ack=total('stopped')?input('停止跟踪 '+total('stopped')+' 条异常任务，后续请手动核对暂存文件',false,'checkbox',box):null;
   const actions=el(box,'div','','tools');
   btn(actions,'取消',()=>{box.remove();reset()});
@@ -643,7 +647,7 @@ function stagePanel(){
  },'primary');
  if(config.enabled)btn(body,'核对两个目录',async e=>{
   const r=await invoke('stage_verify',{},e.currentTarget);
-  if(r?.verified)note('已确认 115 账号、暂存和移交目录均可访问。')
+  if(r?.verified)note('已确认 115 账号、暂存和移交目录均可访问。'+(r.resume?'后台下次调度会重新检查排队任务。':''))
  });
  if(config.enabled)btn(body,'关闭自动改名',e=>update('stage_off',{},e));
  if(!target)use.click()
@@ -1550,6 +1554,10 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false){
      const r=await invoke('submit_scan',{id:c.id,confirmed:true,season,episodes,stockOnly,prechecked:true});
      if(interrupted)return;
      if(!r){failed++;stopped=true;break}
+     if(r.stageBlocked){
+      failed++;stopped=true;used+=r.accepted;queued+=r.queued||0;
+      $('error').textContent=r.reason;break
+     }
      if(r.reason&&!r.accepted)reasons.add(r.reason);
      used+=r.accepted;
      if(!r.accepted||!r.queued){queued+=r.queued||0;break}

@@ -129,6 +129,9 @@ if(process.env.RSS_RECOVERY_UI){
  if(width===360)await page.getByLabel('任务分类').selectOption({label:'失去关联'});
  else await click('失去关联');
  await page.waitForFunction(()=>window.category==='orphan');
+ await click('全选本页');await click('删除所选');
+ await page.locator('.deletePlan').getByText(/库存确认缺集/).waitFor();
+ await click('取消');await click('清空选择');
  await click('继续处理全部任务');await click('确认继续全部改名和移交');
  await page.locator('#panelError').getByText(/本次操作未执行/).waitFor();
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
@@ -141,6 +144,26 @@ if(process.env.RSS_RECOVERY_UI){
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
  await click('检查并转存');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('提交中断'));
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='submit_scan').length),1);
+ await page.evaluate(()=>{
+  const call=window.TTD.call;
+  window.TTD.call=async(a,p)=>{
+   if(a==='submit_scan')return {stageBlocked:true,reason:'115 校验失败 · 移交目录已移动',accepted:0,queued:1};
+   if(a==='browse')return {items:Array.from({length:4},(_,i)=>({name:'星海'+i,mid:'b'+(10+i),poster:'https://lain.bgm.tv/r/400/pic/cover/l/aa/bb/'+i+'_abc.jpg'}))};
+   return call(a,p)
+  }
+ });
+ await click('检查并转存');
+ await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('移交目录已移动'));
+ assert((await page.textContent('#activity')).includes('排队 1'));
+ await page.route('https://lain.bgm.tv/**',route=>route.request().url().includes('/r/400/pic/cover/l/aa/bb/0_')?route.abort():
+   route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"/>'}));
+ await click('发现番剧');
+ await page.getByLabel('搜索公开番剧').fill('星海');
+ await page.locator('.discoverTools button').first().click();
+ await page.locator('.discoverArt img').last().scrollIntoViewIfNeeded();
+ await page.waitForFunction(()=>[...document.querySelectorAll('.discoverArt img')].filter(img=>img.naturalWidth>0).length===4);
+ assert((await page.locator('.discoverArt img').first().getAttribute('src')).includes('tv/pic/cover/'));
+ assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
  assert.deepStrictEqual(errors,[]);console.log(width,'recovery OK');
  await page.close();continue
 }

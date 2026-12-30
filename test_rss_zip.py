@@ -144,7 +144,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.14")
+        self.assertEqual(manifest["version"],"0.1.15")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -376,6 +376,15 @@ class Test(unittest.TestCase):
         self.key=self.act("follow_show",mid="42")["id"]
         self.sid=m.uid("mikan:42")
         return patch.object(m,"public_mikan",side_effect=lambda *args:self.srv.feed)
+
+    def test_bgm_resize(self):
+        url="https://lain.bgm.tv/r/400/pic/cover/l/aa/bb/1234_name.jpg"
+        for size in ("400","800","200"):
+            image=url.replace("400",size)
+            self.assertEqual(m.animehub.card(dict(id=1234,name="测试",images={"common":image}))["poster"],image)
+        bad=url.replace("lain.bgm.tv","example.org")
+        self.assertFalse(m.animehub.cover(bad))
+        self.assertEqual(m.animehub.card(dict(id=1234,name="测试",images=dict(common=bad,medium=url)))["poster"],url)
 
     def test_hub_mapping(self):
         self.episodic()

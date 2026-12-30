@@ -307,6 +307,27 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     return dict(rows=rows[offset:offset+limit],count=len(rows),issues=bad,offset=offset)
 
 
+def recover_deleted(db,shows,ledger,eligible):
+    """旧版清理记录只在同期库存明确缺集、没有其他任务时解除。"""
+    busy={position(t,shows) for t in ledger.values() if t["phase"] not in TERMINAL}
+    for title, in db.execute("SELECT title FROM jobs WHERE status IN ('hold','done','queue')"):
+        part=series.parse(title)
+        if part:busy.add((shows.get(part[0],{}).get("alias",part[0]),part[3]))
+    recovered=[]
+    gaps={}
+    for jid,sid,ep in db.execute("SELECT id,sid,ep FROM dedup WHERE sid IS NOT NULL"):
+        sid=shows.get(sid,{}).get("alias",sid)
+        if not sid or sid not in shows or (sid,ep) in busy:continue
+        x=shows[sid]
+        if sid not in gaps:
+            gaps[sid]=follow.missing(x)-set(x.get("ignored",[]))-set(x.get("owned",[]))
+        if ep in gaps[sid] and not x.get("stop") and not x.get("unfollowed") and eligible(sid,ep):
+            recovered.append((jid,))
+    if recovered:
+        with db:db.executemany("DELETE FROM dedup WHERE id=?",recovered)
+    return busy
+
+
 def delete_records(context,state,payload):
     """本地双库同一事务，保留去重标识。未完成的移交须明确停止跟踪。"""
     import hashlib
@@ -352,8 +373,11 @@ def delete_records(context,state,payload):
             if "job_targets" in tables:
                 dest=db.execute("SELECT provider FROM job_targets WHERE id=?",(key,)).fetchone()
                 if dest:disk=dest[0]
-            if job and job[0] not in ("done","hold"):sid=ep=None
-            db.execute("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)",(key,sid,ep,disk))
+            # 未提交或明确失败的记录没有在途风险，删除后可重新选源。
+            if (not job or job[0] in ("done","hold")) and task.get("phase") not in FAILED:
+                db.execute("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)",(key,sid,ep,disk))
+            else:
+                db.execute("DELETE FROM dedup WHERE id=?",(key,))
             if row:db.execute("DELETE FROM stage.handoff WHERE id=?",(key,))
             for table in ("jobs","selection","job_targets","rejected"):
                 if table in tables:db.execute("DELETE FROM "+table+" WHERE id=?",(key,))

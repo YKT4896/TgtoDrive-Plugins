@@ -61,7 +61,7 @@ def number(value):
 
 def cover(value):
     return value if isinstance(value, str) and re.fullmatch(
-        r"https://lain\.bgm\.tv/pic/cover/[\w/-]+\.(?:jpg|jpeg|png|webp)", value, re.I) else ""
+        r"https://lain\.bgm\.tv/(?:r/[1-9][0-9]{1,3}/)?pic/cover/[\w/-]+\.(?:jpg|jpeg|png|webp)", value, re.I) else ""
 
 
 def cache(db, key, get, ttl=3600):
@@ -92,7 +92,7 @@ def card(item, day=0):
     score = (item.get("rating") or {}).get("score")
     air = str(item.get("date") or item.get("air_date") or "")[:10]
     return dict(mid="b"+bid, bgm=bid, name=name, original=(item.get("name") or "")[:120],
-                poster=cover(images.get("common") or images.get("medium") or images.get("large")),
+                poster=next((url for size in ("common","medium","large","small","grid") if (url:=cover(images.get(size)))),""),
                 weekday="星期"+"一二三四五六日"[day-1] if day in range(1,8) else "",
                 date=air, aliases=[], score=str(score)[:5] if score else "")
 

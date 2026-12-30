@@ -93,7 +93,111 @@ class Recovery(unittest.TestCase):
         self.assertEqual(len(self.c.downloads),1)
         self.assertIn("problem",delete(ids,token=plan["token"],confirmed=True,stopTracking=True))
 
+    def test_deleted_gap_recovery(self):
+        self.delete_submitted()
+        self.n=1
+        state=p.load_state(self.ctx)
+        x=next(iter(state["series"].values()))
+        self.assertFalse(x.get("ignored"))
+        now=time.time()
+        x.update(stock_ok=True,stock_key=p.follow.identity(x),inventory_time=now,synced=now,
+                 inventory=[2],stock_missing=[1],ignored=[1])
+        state.update(stock_checked=now,inventory_cache=dict(synced=now))
+        cfg=dict(self.params,inventory=True,_prechecked=True)
+        for change in (dict(ignored=[1]),dict(ignored=[],synced=now-24000),
+                       dict(synced=now,inventory=[1]),dict(inventory=[2],stock_block=True)):
+            x.update(change)
+            p.save_state(state,self.ctx)
+            self.assertEqual(p.full_run(cfg,self.ctx)["accepted"],0)
+        x.pop("stock_block")
+        p.save_state(state,self.ctx)
+        self.assertEqual(p.full_run(dict(cfg,auto_fill=False),self.ctx)["accepted"],0)
+        self.assertEqual(p.full_run(cfg,self.ctx)["accepted"],1)
+        self.assertEqual(p.full_run(cfg,self.ctx)["accepted"],0)
+        self.assertEqual(len(self.c.downloads),2)
+        self.assertNotEqual(self.c.downloads[0]["wp_path_id"],self.c.downloads[1]["wp_path_id"])
+
+    def test_legacy_deleted_resource_only(self):
+        self.delete_submitted()
+        self.n=1
+        with p.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db,db:
+            db.execute("UPDATE dedup SET sid=NULL,ep=NULL")
+        state=p.load_state(self.ctx)
+        x=next(iter(state["series"].values()))
+        now=time.time()
+        x.update(stock_ok=True,stock_key=p.follow.identity(x),inventory_time=now,synced=now,inventory=[2],stock_missing=[1])
+        state.update(stock_checked=now,inventory_cache=dict(synced=now))
+        p.save_state(state,self.ctx)
+        cfg=dict(self.params,inventory=True,_prechecked=True)
+        p.full_run(dict(cfg,active=False),self.ctx)
+        with p.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dedup").fetchone()[0],1)
+        self.assertEqual(p.full_run(cfg,self.ctx)["accepted"],1)
+
+    def test_delete_queue_no_ignore(self):
+        self.c.user_id=444
+        with self.assertRaises(RuntimeError):self.submit()
+        task=self.task()
+        args=dict(op="delete",ids=[task["id"]])
+        plan=p.handle_page_action("task_change",args,self.ctx)
+        self.assertEqual(p.handle_page_action("task_change",dict(args,confirmed=True,token=plan["token"]),self.ctx)["deleted"],1)
+        self.c.user_id=123
+        self.assertEqual(self.submit(),1)
+
+    def test_deleted_guard(self):
+        self.submit()
+        task=next(iter(r.tasks(self.ctx).values()))
+        sid=task["sid"]
+        x=dict(season=2,stock_ok=True,synced=time.time(),inventory_time=time.time(),stock_missing=[1])
+        x["stock_key"]=p.follow.identity(x)
+        with p.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db,db:
+            db.execute("INSERT INTO dedup VALUES('gone',?,1,'115')",(sid,))
+            for status in ("hold","done","queue","absent"):
+                db.execute("UPDATE jobs SET status=?",(status,))
+                r.recover_deleted(db,{sid:x},r.tasks(self.ctx) if status=="absent" else {},lambda *_:True)
+                self.assertEqual(db.execute("SELECT count(*) FROM dedup").fetchone()[0],1)
+
+    def test_stage_diagnosis_and_resume(self):
+        self.c.items["1"][1]="移动后"
+        args=dict(id=p.uid(self.feed),confirmed=True)
+        out=p.handle_page_action("submit_scan",args,self.ctx)
+        self.assertTrue(out["stageBlocked"])
+        self.assertIn("移交目录已移动",out["reason"])
+        self.assertEqual((out["queued"],out["accepted"]),(1,0))
+        self.assertIn("移交目录",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
+        self.assertFalse(self.c.downloads)
+        self.c.items["1"][1]="115闪推"
+        self.assertTrue(p.handle_page_action("stage_verify",{},self.ctx)["resume"])
+        state=p.load_state(self.ctx)
+        state["last_tick"]=int((time.time()+28800)//21600)
+        p.save_state(state,self.ctx)
+        self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],1)
+        self.assertEqual(self.submit(),0)
+        self.assertEqual(len(self.c.downloads),1)
+
+    def test_stage_legacy_queue(self):
+        self.c.user_id=444
+        with self.assertRaisesRegex(RuntimeError,"账号已变化"):self.submit()
+        state=p.load_state(self.ctx)
+        state.pop("stage_retry")
+        self.c.user_id=123
+        self.assertFalse(p.resume_stage_queue(self.ctx,state,dict(self.params,active=False)))
+        self.assertFalse(p.resume_stage_queue(self.ctx,state,dict(self.params,exclude="星海")))
+        self.assertTrue(p.resume_stage_queue(self.ctx,state,self.params))
+        self.assertEqual(state["stage_retry"]["feeds"],[p.uid(self.feed)])
+
+    def test_stage_errors_safe(self):
+        with patch.object(self.c,"fs_files",side_effect=TimeoutError("private-example")):
+            detail=p.handle_page_action("stage_verify",{},self.ctx)["problem"]
+            self.assertIn("暂存目录连接超时",detail)
+            self.assertNotIn("private-example",detail)
+        self.c.user_id=555
+        self.assertIn("账号已变化",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
+
     def test_delete_and_deduplicate(self):
+        self.delete_submitted()
+
+    def delete_submitted(self):
         self.submit()
         key=self.task()["id"]
         with r.closing(r.staging.database(self.ctx)) as db:

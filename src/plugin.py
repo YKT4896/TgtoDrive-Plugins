@@ -140,10 +140,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.14", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.15", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.14 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.15 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -904,9 +904,7 @@ def execute(params, context, state):
             raise ValueError("体积请填非负数字或留空")
     if cfg["max_mb"] and float(cfg["min_mb"] or 0)>float(cfg["max_mb"]):
         raise ValueError("最小体积不能大于最大体积")
-    include = [[w.strip() for w in line.split("+") if w.strip()] for line in cfg["include"].casefold().splitlines()]
-    include = [group for group in include if group]
-    exclude = [w.strip() for w in re.split("[,，\n]", cfg["exclude"].casefold()) if w.strip()]
+    include,exclude=scope_filters(cfg)
     if active and not include and any(urlsplit(f).hostname in MIKAN and urlsplit(f).path.lower().rstrip("/") == "/rss/classic" for f in feeds):
         raise ValueError("全站订阅请先填写片名筛选，以免转存全部更新")
     selected = cfg.get("_targets") or ([target] if target != "none" else [])
@@ -926,6 +924,7 @@ def execute(params, context, state):
     if _batch_deadline.get() is not None:deadline=min(deadline,_batch_deadline.get())
     rows, errors, scopes = [], [], []
     choices, records, scope_rules, key_titles = {}, [], {}, {}
+    scope_feeds={}
     shows = state.setdefault("series", {})
     known_before=set(shows)
     chosen=set(cfg.get("_episodes",[]))
@@ -976,9 +975,10 @@ def execute(params, context, state):
     def log(title, reason):
         if len(records)<150:
             records.append([clean(title), reason])
-        elif reason.startswith(("已受理","待核对","预览校验失败")):
+        elif reason.startswith(("已受理","待核对","预览校验失败","115 校验失败")):
             records.pop(0)
             records.append([clean(title),reason])
+    stage_error=""
     scanned = matched = accepted = baseline = fills = 0
     path = Path(context["data_dir"]) / "mikan.sqlite3"
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
@@ -992,7 +992,18 @@ def execute(params, context, state):
             CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, scope TEXT, title TEXT, kind TEXT, link TEXT, status TEXT, ticket TEXT);
         """)
+        recover=active and cfg["inventory"] and db.execute("SELECT 1 FROM dedup LIMIT 1").fetchone()
+        refs=linked_feeds(state,cfg,lib) if recover else {}
+        scanning={uid(f) for f in feeds}
+        def eligible_gap(k,n):
+            if not refs.get(k,set()) & scanning:return False
+            x=shows[k]
+            return (not focused or (focused==k and (not chosen or n in chosen))) and not future_episode(x,n) and (
+                k in wanted or backfill or auto_fill(x,cfg,n) or str(n) in x.get("retry_episodes",{}) or picks.get(k,{}).get(str(n)))
+        busy=reconcile.recover_deleted(db,shows,ledger,eligible_gap) if recover else set()
         removed={k for k, in db.execute("SELECT id FROM dedup")}
+        legacy={k for k, in db.execute("SELECT id FROM dedup WHERE sid IS NULL")} if recover else set()
+        history_blocks={(shows.get(k,{}).get("alias",k),n,d) for k,n,d in db.execute("SELECT sid,ep,disk FROM dedup WHERE sid IS NOT NULL")}
         done, blocked = series.submitted(db,shows)
         by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
         for n, feed in enumerate(feeds, 1):
@@ -1010,8 +1021,9 @@ def execute(params, context, state):
                 disks=selected or ["none"]
             routes = {}
             for disk in disks:
-                scope = hashlib.sha256(json.dumps([feed, include, exclude, disk, sorted(shares)]).encode()).hexdigest()
+                scope = scope_id(feed,include,exclude,disk,shares)
                 scope_rules[scope] = dict(rule,_shares=shares)
+                scope_feeds[scope]=uid(feed)
                 routes[disk] = scope, not db.execute("SELECT 1 FROM sources WHERE id=?", (scope,)).fetchone()
                 if not personal(feed) and not state["sources"].get(uid(feed),{}).get("mid"):
                     scopes.append(scope)
@@ -1217,7 +1229,7 @@ def execute(params, context, state):
                         progress = series.progress(show,done.get(sid,set()))
                         upgrading=allow_upgrade(show,cfg,ep,done.get(sid,set()))
                         if ep in show.get("ignored",[]) or ((progress["stopped"] or ep in progress["confirmed"]) and not upgrading):
-                            log(title,"已停追或已拥有")
+                            log(title,skip_reason(show,ep))
                             continue
                         forced=str(ep) in show.get("retry_episodes",{})
                         repair = sid in wanted or auto_fill(show,cfg,ep) or forced
@@ -1255,8 +1267,13 @@ def execute(params, context, state):
                             dest = ",".join(sorted(shares)) if kind == "分享" else disk
                             enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
                             jid = key + ":" + ("share" if kind == "分享" else dest)
+                            # 旧版删除未提交任务时没保存季集，只能按相同资源重新匹配。
+                            if jid in legacy and episode and episode not in busy and ep in follow.missing(show) and eligible_gap(sid,ep) and ep not in show.get("owned",[]):
+                                db.execute("DELETE FROM dedup WHERE id=?",(jid,))
+                                legacy.remove(jid)
+                                removed.discard(jid)
                             if jid in removed:
-                                log(title,"任务已清理，跳过相同资源")
+                                log(title,"历史去重 · 已删除记录，等待库存确认缺集")
                                 continue
                             old = db.execute("SELECT status,scope FROM jobs WHERE id=?", (jid,)).fetchone()
                             previous=old[0] if old else ""
@@ -1279,13 +1296,18 @@ def execute(params, context, state):
                             status = old[0] if old else ("old" if first and not (backfill or repair or picked) else "queue")
                             if status == "old" and (backfill or repair or picked):
                                 status = "queue"
-                            label = {"old": "首次跳过", "queue": "待提交", "done": "已提交", "skip": "未匹配网盘", "hold": "待核对"}[status]
+                            label = {"old": "首次跳过", "queue": "待提交", "done": "已提交", "skip": "未匹配网盘", "hold": "提交结果待核对"}[status]
+                            if status=="done" and episode in cfg["_inflight"]:label="正在转存或整理"
                             if not enabled:
                                 label = "未选目标或不支持"
                             if enabled and status == "queue" and episode and cfg["smart"]:
                                 disk_done, disk_blocked = by_disk.get(disk,(done,blocked)) if kind!="分享" else ({},set())
                                 if (ep in disk_done.get(sid,set()) and not show.get("upgrade",cfg["upgrade"]) and not picked) or episode in disk_blocked:
-                                    log(title,"同集已提交或待核对")
+                                    if (sid,ep,disk) in history_blocks or (sid,ep,"share") in history_blocks:
+                                        log(title,"历史去重 · 同集已清理，等待库存确认缺集")
+                                    elif episode in cfg["_inflight"]:log(title,"正在转存或整理")
+                                    elif episode in disk_blocked:log(title,"提交结果待核对")
+                                    else:log(title,"同集已受理")
                                     continue
                                 options=preference(rule,show)
                                 options["_strategy"]=strategies.get(disk,{})
@@ -1404,7 +1426,7 @@ def execute(params, context, state):
                     if (provider,sid,ep) in attempted or (ep in sent.get(sid,set()) and not upgraded) or (sid,ep) in holds:
                         with db:
                             db.execute("UPDATE jobs SET status='absent',link='' WHERE id=?", (jid,))
-                        log(title,"同一网盘本集已提交或待核对")
+                        log(title,"提交结果待核对" if (sid,ep) in holds else "同一网盘本集已受理")
                         continue
                     attempted.add((provider,sid,ep))
                 use_stage=(provider=="115" and kind=="磁力" and state.get("stage",{}).get("enabled"))
@@ -1419,10 +1441,20 @@ def execute(params, context, state):
                         try:
                             client=cloud(cfg)
                             staging.validate(client,state["stage"])
-                        except Exception:
-                            errors.append("请核对 115 登录及暂存、移交位置，未继续提交")
+                        except Exception as exc:
+                            stage_error="115 校验失败 · "+(str(exc) if isinstance(exc,staging.StageError) else "网盘连接异常，请核对两个目录")
+                            errors.insert(0,stage_error)
+                            log(title,stage_error)
+                            affected=[scope_feeds[scope] for scope, in db.execute(
+                                "SELECT DISTINCT scope FROM jobs WHERE status='queue' AND id LIKE '%:115'") if scope in scope_feeds]
+                            state["stage_retry"]=dict(at=time.time()+900,feeds=list(dict.fromkeys(
+                                state.get("stage_retry",{}).get("feeds",[])+affected)))
                             break
                 if control.blocked(context):break
+                if use_stage and state.get("stage_retry"):
+                    waiting_feeds=[f for f in state["stage_retry"]["feeds"] if f not in scanning]
+                    if waiting_feeds:state["stage_retry"]["feeds"]=waiting_feeds
+                    else:state.pop("stage_retry")
                 ticket = os.urandom(6).hex()
                 with db:
                     if kind=="分享":
@@ -1433,7 +1465,8 @@ def execute(params, context, state):
                         x=shows[sid]
                         try:
                             staging.submit(client,context,state["stage"],jid,link,identify(link)[1],
-                                media_name(x),x["season"],ep,title,sid,x.get("target_season"),x.get("offset",0))
+                                media_name(x),x["season"],ep,title,sid,x.get("target_season"),x.get("offset",0),
+                                confirmed_gap=cfg["inventory"] and ep in follow.missing(x))
                         except Exception:
                             raise RuntimeError("115 暂存提交未确认，请检查任务及目录") from None
                     else:
@@ -1482,7 +1515,7 @@ def execute(params, context, state):
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
         state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds))
     partial=cfg.get("_batch_ids") and any(not state["checks"].get(k,{}).get("error") for k in context["_processed"])
-    if errors and not partial:
+    if errors and not partial and not (stage_error and single):
         print(summary, flush=True)
         raise RuntimeError(" / ".join(errors[-4:]))
     ui = [{"type": "heading", "text": summary}]
@@ -1513,7 +1546,7 @@ def execute(params, context, state):
         else:
             reasons=list(dict.fromkeys(r for _,r in records if r not in ("待提交","首次跳过")))
             reason="、".join(reasons[:2]) or ("没有新资源，旧集可手动选择" if scanned else "订阅暂时没有资源")
-    return {"ui": ui, "reason":reason, "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
+    return {"ui": ui, "reason":stage_error or reason, "stageBlocked":bool(stage_error), "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
 
 
 
@@ -1643,7 +1676,7 @@ def public_fetch(params):
 
 def bgm_list(query,quarter,state,params,context):
     fetch=public_fetch(params)
-    key="list:"+uid(query+"|"+quarter)
+    key="list2:"+uid(query+"|"+quarter)
     def get():
         rows=animehub.listing(fetch,query,quarter)[:300]
         if quarter and not query and rows and hub_sites(state).get(animehub.MIKAN,{}).get("enabled"):
@@ -1674,7 +1707,7 @@ def bgm_info(mid,params,context):
         row=db.execute("SELECT card FROM discovery WHERE mid=?",(mid,)).fetchone()
         previous=json.loads(row[0]) if row else {}
         try:
-            info,warning=animehub.cache(db,mid,lambda:animehub.detail(mid[1:],fetch),86400)
+            info,warning=animehub.cache(db,"detail2:"+mid,lambda:animehub.detail(mid[1:],fetch),86400)
         except RuntimeError:
             if not previous:raise
             info=previous
@@ -2135,17 +2168,52 @@ def fetch_series_lane(db,row,shows,cfg,raw=None):
 def cloud(params):
     try:
         from p115client import P115Client
+    except ImportError:
+        raise staging.StageError("容器缺少 115 组件，请检查 p115client") from None
+    try:
         base,token=credentials(params)
         result=request(base+"/api/115/openapi-cookie",token=token,body={},timeout=4)
-        if not result or not isinstance(result.get("cookie"),str) or not result["cookie"].strip():
-            raise ValueError()
+    except (ValueError,RuntimeError) as exc:
+        if str(exc).startswith(("HTTP 401","HTTP 403")):
+            raise staging.StageError("TTD 拒绝授权，请检查 OpenAPI 令牌和可信插件权限") from None
+        raise staging.StageError("无法取得 115 授权，请检查本体连接、115 登录和可信插件权限") from None
+    if not isinstance(result,dict) or not isinstance(result.get("cookie"),str) or not result["cookie"].strip():
+        raise staging.StageError("TTD 未返回 115 登录凭据，请重新登录并核对可信插件权限")
+    try:
         return P115Client(result["cookie"])
     except Exception:
-        raise RuntimeError("无法连接 115，请核对本体授权及可信插件权限") from None
+        raise staging.StageError("115 登录凭据无法加载，请在 TTD 重新登录 115") from None
+
+
+def resume_stage_queue(context,state,params):
+    # 旧版校验失败只留下排队任务，按原订阅和筛选范围找回，不能唤醒无关订阅。
+    if not params.get("active",True) or not reconcile.jobs_path(context).exists():return False
+    with closing(sqlite3.connect(reconcile.jobs_path(context))) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():return False
+        scopes={r[0] for r in db.execute("SELECT DISTINCT scope FROM jobs WHERE status='queue' AND kind='磁力' AND id LIKE '%:115'")}
+    if not scopes:return False
+    cfg=dict(defaults(),**params)
+    include,exclude=scope_filters(cfg)
+    feeds=[uid(feed) for feed in combined(params,state) if scope_id(feed,include,exclude,"115",cfg["shares"]) in scopes]
+    if not feeds:return False
+    state["stage_retry"]=dict(at=0,feeds=feeds)
+    return True
+
+
+def scope_filters(cfg):
+    include = [[w.strip() for w in line.split("+") if w.strip()] for line in cfg["include"].casefold().splitlines()]
+    include = [group for group in include if group]
+    exclude = [w.strip() for w in re.split("[,，\n]", cfg["exclude"].casefold()) if w.strip()]
+    return include,exclude
+
+
+def scope_id(feed,include,exclude,disk,shares):
+    return hashlib.sha256(json.dumps([feed,include,exclude,disk,sorted(shares)]).encode()).hexdigest()
 
 
 def cloud_action(action,payload,context,state,params):
     if action=="stage_off":
+        state.pop("stage_retry",None)
         state.setdefault("stage",{})["enabled"]=False
         save_state(state,context)
         return dashboard(params,state,context)
@@ -2158,7 +2226,9 @@ def cloud_action(action,payload,context,state,params):
             if not settings.get("stage"):
                 raise ValueError("请先启用暂存")
             staging.validate(c,settings)
-            return dict(verified=True)
+            resume=resume_stage_queue(context,state,params)
+            if resume:save_state(state,context)
+            return dict(verified=True,resume=resume)
         if action=="stage_default":
             v=media_get(params)("/api/media/providers")["transfer"]["targets"]["115"]
             return staging.default_target(c,v)
@@ -2176,7 +2246,9 @@ def cloud_action(action,payload,context,state,params):
             if stage=="auto" and existing.get("stage",{}).get("path") in ("/RSS追更暂存","/番剧中转") and staging.account(c)==existing.get("account"):
                 stage=existing["stage"]["id"]
             state["stage"]=staging.setup(c,stage,target)
+            resume_stage_queue(context,state,params)
             save_state(state,context)
+    except staging.StageError:raise
     except Exception as exc:
         if isinstance(exc,(RuntimeError,ValueError)) and str(exc).startswith(("已有同名","暂存与","请先确认","目录已","TTD 未","无法唯一","无法确认")):
             raise
@@ -2203,6 +2275,7 @@ def _run(params,context):
             state.pop("continue_queue",None)
             state.pop("feed_queue",None)
             state.pop("next_attempt",None)
+            state.pop("stage_retry",None)
             for source in state["sources"].values():
                 if source.get("mid"):source.update(polled=time.time(),retry_at=time.time()+interval(params)*3600)
             state.update(last_interval=interval(params),last_tick=int((time.time()+28800)//(interval(params)*3600)))
@@ -2250,6 +2323,12 @@ def run_cycle(params,context):
     feeds=[uid(f) for f in combined(p,state)]
     # 轮转维护和订阅，每次唤醒仅执行一类网络任务。
     queue=[fid for fid in state.get("feed_queue",[]) if fid in feeds]
+    pending_stage=state.get("stage_retry")
+    if pending_stage and p.get("active",True) and pending_stage["at"]<=now:
+        queue.extend(fid for fid in pending_stage["feeds"] if fid in feeds and fid not in queue)
+        state.pop("stage_retry",None)
+        state["feed_queue"]=queue
+        save_state(state,context)
     retry=state.get("next_attempt",0)
     due=[]
     for fid in feeds:
@@ -2701,7 +2780,7 @@ def delete_shows(payload,state,params,context):
                 if mid:
                     db.execute("DELETE FROM discovery WHERE mid=?",(mid,))
                     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_cache'").fetchone():
-                        db.execute("DELETE FROM public_cache WHERE key=?",(mid,))
+                        db.execute("DELETE FROM public_cache WHERE key IN (?,?)",(mid,"detail2:"+mid))
         if members:
             state.pop("undo",None)
             state.pop("inventory_cache",None)
@@ -2829,7 +2908,7 @@ def page_action(action,payload,context):
         _page_deadline=time.monotonic()+11
         try:
             result=run_cycle(cfg,context)
-            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason")}
+            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","stageBlocked") if k in result}
         finally:
             _page_deadline=None
     if action=="discover":
@@ -3096,6 +3175,13 @@ def allowed_episode(show,ep):
     return show.get("first_ep",1)<=ep<=(show.get("last_ep") or 999)
 
 
+def skip_reason(show,ep):
+    if ep in show.get("ignored",[]):return "已手动忽略"
+    if ep in show.get("inventory",[]):return "TTD 库存已有"
+    if ep in show.get("owned",[]):return "已手动标记拥有"
+    return "已停追"
+
+
 def preference(rule,show):
     return dict({**rule,**show.get("advanced",{})},sub_order=show.get("sub_order",""),locked_group=show.get("locked_group",""),fallback=show.get("fallback",""),subtitle=show.get("subtitle") or rule.get("subtitle",""),groups=show.get("preferred") or rule.get("groups",""),
                 quality=show.get("quality") or rule.get("quality","auto"))
@@ -3157,7 +3243,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
                 continue
             upgrading=allow_upgrade(show,cfg,ep,sent.get(sid,set()))
             if ep in show.get("ignored",[]) or (sid,ep) in holds or ((progress["stopped"] or ep in progress["confirmed"]) and not upgrading):
-                skip[jid]="已停追、已有或待核对"
+                skip[jid]="提交结果待核对" if (sid,ep) in holds else skip_reason(show,ep)
                 continue
             choice=picks.get(sid,{}).get(str(ep))
             picked=choice==jid.split(":")[0]
