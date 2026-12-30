@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "在「实用工具 → OpenAPI」创建访问令牌，粘贴后即可配置自动转存。只看更新可跳过。支持蜜柑个人 RSS、其他 RSS 和 Atom，每 5 分钟检查一次。",
+  "description": "从侧栏「RSS追更订阅」进入连接向导，验证令牌、选择网盘并添加订阅。每 5 分钟追更，支持分季海报、补集和字幕组优先。",
   "heartbeat": {
     "cron": "*/5 * * * *"
   },
@@ -20,7 +20,23 @@
       "add",
       "toggle",
       "remove",
-      "probe"
+      "probe",
+      "providers",
+      "connect",
+      "disconnect",
+      "scan",
+      "rules",
+      "season",
+      "lookup",
+      "match",
+      "log",
+      "repair",
+      "retry_job",
+      "alias",
+      "wall_page"
+    ],
+    "image_origins": [
+      "https://image.tmdb.org"
     ]
   },
   "media_sources": [
@@ -158,6 +174,20 @@
       "type": "text",
       "placeholder": "12366",
       "help": "仅在本体连接失败且改过内部端口时填写。使用插件内令牌时，默认连接本机 127.0.0.1:12366。"
+    },
+    {
+      "type": "switch",
+      "name": "smart",
+      "label": "同一季同一集只选一个版本",
+      "default": true,
+      "help": "仅对能识别季集的独立资源启用。可在侧栏按订阅设置字幕组和分辨率优先级。"
+    },
+    {
+      "type": "switch",
+      "name": "metadata",
+      "label": "通过本体匹配海报与季集信息",
+      "default": true,
+      "help": "仅提交识别出的片名给本体搜索，每轮最多匹配两部。只自动采用唯一同名结果。"
     }
   ],
   "ui": {
@@ -170,6 +200,10 @@
             "type": "group",
             "label": "快速开始",
             "children": [
+              {
+                "type": "text",
+                "text": "首次使用推荐打开侧栏的「连接向导」，自动读取网盘及目录。向导已连接时使用向导令牌和网盘，下面的自动转存开关仍然有效。"
+              },
               {
                 "type": "field",
                 "name": "token"
@@ -249,6 +283,14 @@
               {
                 "type": "field",
                 "name": "show_magnets"
+              },
+              {
+                "type": "field",
+                "name": "smart"
+              },
+              {
+                "type": "field",
+                "name": "metadata"
               }
             ]
           },

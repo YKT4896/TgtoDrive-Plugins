@@ -1,20 +1,21 @@
 <main>
 <header><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="7" cy="25" r="3" fill="white"/><path d="M5 14a13 13 0 0 1 13 13M5 5a22 22 0 0 1 22 22" fill="none" stroke="white" stroke-width="3.6" stroke-linecap="round"/></svg></div><div><h1>RSS追更订阅</h1><div id="summary" class="muted">正在读取订阅…</div></div>
 <button id="settings">转存设置</button><button id="plus" class="primary">＋ 添加订阅</button></header>
-<section id="guide"><b id="tip"></b><p id="hint"></p><button id="help">查看设置步骤</button> <button id="test">测试连接</button></section>
+<section id="guide"><b id="tip"></b><p id="hint"></p><button class="primary" id="wizard">连接向导</button> <button id="help">查看设置步骤</button> <button id="test">测试连接</button></section>
 <section id="checks" hidden aria-live="polite"></section>
 <details id="manual"><summary>新手指南</summary>
 <ol><li>蜜柑用户请登录网站，在「我的订阅」复制个人 RSS。只添加这一个链接，以后直接在蜜柑选番。也可填写其他 RSS 或 Atom 地址。普通网站首页和单条磁链不能持续追更。</li>
 <li>点「添加订阅」预览后确认。默认每 5 分钟检查更新。资讯类订阅可以直接在这里查看最新标题。</li>
 <li>要自动转存，打开「实用工具 → OpenAPI」，创建并复制访问令牌。</li>
-<li>返回这里，点「转存设置」，把访问令牌粘贴到第一栏，点「测试连接」。不要把蜜柑的个人 RSS 链接填进令牌栏。</li>
+<li>点「连接向导」，粘贴令牌，验证并读取网盘。不要把蜜柑的个人 RSS 链接填进令牌栏。</li>
 <li>确认连接通过后，选好网盘，核对「影视探索」的保存目录，开启自动转存并保存。默认从下次更新开始下载。</li></ol>
 </details>
-<nav><button id="subs" aria-pressed="true">我的订阅</button><button id="logs" aria-pressed="false">追更记录</button><button id="refresh" title="重新读取已保存的状态">刷新状态</button></nav>
+<nav><button id="subs" aria-pressed="true">我的订阅</button><button id="wall" aria-pressed="false">追更墙</button><button id="logs" aria-pressed="false">追更记录</button><button id="all" title="逐个读取启用的订阅，不提交下载">全部检查</button><button id="refresh" title="重新读取已保存的状态">刷新状态</button></nav>
 <p role="alert" id="error"></p><div id="list"></div>
 <dialog aria-labelledby="dialogtitle"><form><div class="bar"><h2 id="dialogtitle">添加订阅</h2><button type="button" id="close" aria-label="关闭">✕</button></div>
 <label for="url">订阅链接</label><input id="url" type="url" placeholder="粘贴蜜柑个人 RSS 或其他订阅链接" required autocomplete="off">
 <p class="muted">蜜柑只需添加一次个人 RSS，以后直接在蜜柑选番。私有链接会保存在插件数据目录，请勿分享。</p>
 <button type="button" id="tryUrl">测试此链接</button><p id="single" aria-live="polite"></p>
 <p id="warning" role="alert"></p><div id="sample"></div><button class="primary" id="confirm">预览内容</button></form></dialog>
+<dialog id="panel" aria-labelledby="panelTitle"><div class="bar"><h2 id="panelTitle"></h2><button id="panelClose" aria-label="关闭面板">✕</button></div><div id="panelBody"></div><p id="panelError" role="alert"></p></dialog>
 </main>

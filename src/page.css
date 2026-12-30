@@ -11,3 +11,14 @@ button,input{border:1px solid var(--line);border-radius:10px;background:transpar
 .probe+.probe{border-top:1px solid var(--line)}.probe p{grid-column:1/-1;font-size:13px}
 .probe .warn{margin:0}.ok{color:var(--accent);font-weight:600}#tryUrl{margin-top:10px}
 @media(max-width:460px){header h1{font-size:20px}.probe{grid-template-columns:1fr}}
+#wizard{margin:6px 12px 0 0}nav,.tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px}.tools{margin-top:14px;gap:8px}.tools button{font-size:13px;padding:6px 10px}
+#panel{max-height:88dvh}#panelClose{margin-left:auto;border:none}#panelBody>p,#panelBody>div>p{margin:12px 0}#panelBody button{margin:6px 8px 6px 0}#panelBody label{display:block;margin-top:14px}#panelBody input[type=checkbox]{display:inline-block;width:auto;margin:0 0 0 10px;accent-color:#08796b}
+select{font:inherit;background:var(--ttd-bg,#fff);color:inherit;padding:10px;width:100%;border:1px solid var(--line);border-radius:10px}
+.drive{display:flex;align-items:center;gap:10px;text-align:left;width:100%;overflow-wrap:anywhere}.drive:disabled{cursor:default}
+.wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(166px,1fr));gap:22px 16px}.wall .empty{grid-column:1/-1}.cover{text-align:left;border:0;padding:0;align-self:start;min-width:0}
+.cover strong,.cover small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:3px 0}.art{aspect-ratio:2/3;background:linear-gradient(150deg,#093e46,#0e796b);border-radius:14px;position:relative;overflow:hidden;color:white;display:grid;place-items:center;margin-bottom:9px}
+.cover:nth-child(3n+2) .art{background:linear-gradient(140deg,#413955,#92646f)}.cover:nth-child(3n) .art{background:linear-gradient(140deg,#15395a,#557997)}
+.art b{padding:18px;font-size:22px;line-height:1.4}.art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.art span{position:absolute;bottom:10px;left:10px;background:#091623cc;border-radius:7px;padding:3px 9px;font-size:12px}
+#panelError{position:sticky;bottom:0;background:var(--ttd-bg,#fff)}
+@media(max-width:550px){.wall{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}nav{gap:6px 12px}nav button{font-size:13px}#refresh{margin-left:0}#test{margin-left:5px}#wizard{margin-right:4px;padding:7px 9px}}
+.pages{grid-column:1/-1}#panelBody details{margin:16px 0}#panelBody summary{color:var(--accent)}
