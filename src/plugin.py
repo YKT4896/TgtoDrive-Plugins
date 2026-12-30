@@ -1,7 +1,7 @@
 """RSS追更订阅 · TgtoDrive 插件。Python 3.13 标准库。
 导入后粘贴个人 RSS 或单番链接，预览后核对影视探索保存目录，选网盘并开启自动转存。
 在快速开始填写 OpenAPI 令牌，兼容原有容器配置。
-每五分钟按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
+每六小时按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
 待处理资源含原链接，请保护持久卷。不会删除网盘文件，不下载种子，不回调插件运行接口。
 """
 import base64
@@ -77,7 +77,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.6", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.0.7", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -268,6 +268,7 @@ def checked_proxy(params):
 
 def probe(params, url=None):
     start = time.monotonic()
+    targets = []
     try:
         if url is None:
             if not connected(params):
@@ -276,6 +277,7 @@ def probe(params, url=None):
             data = request(base + "/api/media/providers", token=token, timeout=8)
             if not isinstance(data, (dict, list)):
                 raise RuntimeError("接口响应格式异常，请核对 TgtoDrive 地址")
+            targets = drives(data)
             detail = "本体接口可用，令牌已通过验证。未测试网盘写入。"
         else:
             url = feed_url(url.strip())
@@ -290,7 +292,7 @@ def probe(params, url=None):
     except (RuntimeError, ValueError) as exc:
         status = "失败"
         detail = str(exc) if isinstance(exc, RuntimeError) or not isinstance(exc, UnicodeError) else "请检查网址编码"
-    return {"status": status, "detail": detail, "ms": round((time.monotonic()-start)*1000)}
+    return {"status": status, "detail": detail, "ms": round((time.monotonic()-start)*1000), "targets":targets}
 
 
 def connection_report(params, state):
@@ -749,12 +751,13 @@ def media_get(params,timeout=4):
 
 
 def drives(data):
-    targets=((data or {}).get("transfer") or {}).get("targets") if isinstance(data,dict) else None
+    transfer=data.get("transfer") if isinstance(data,dict) else None
+    targets=transfer.get("targets") if isinstance(transfer,dict) else None
     if not isinstance(targets,dict):
         return []
     out=[]
     for k in ("115","123","guangya"):
-        v=targets.get(k) or {}
+        v=targets.get(k) if isinstance(targets.get(k),dict) else {}
         out.append(dict(id=k,ready=v.get("configured") in (True,1),path=clean(str(v.get("path") or v.get("folder_name") or ""))))
     return out
 

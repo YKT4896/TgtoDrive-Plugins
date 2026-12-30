@@ -1,6 +1,41 @@
 (()=>{
 const $=id=>TTD.root.querySelector('#'+id), main=TTD.root.querySelector('main');
-let state, logs=false, draft;
+let state, logs='wall', draft, apiResult, scanning=false;
+const feedResults=new Map();
+function signal(id,text,tone='idle'){
+ const node=$(id);node.textContent=text;node.dataset.tone=tone;
+}
+function signals(){
+ if(!state)return;
+ const feeds=state.cards.filter(c=>c.enabled);
+ const results=feeds.map(c=>feedResults.get(c.id)||{status:c.error?'失败':c.checked?'通过':'未检查',detail:c.error});
+ const bad=results.filter(r=>r.status==='失败'),ok=results.filter(r=>r.status==='通过').length;
+ const api=state.connected?apiResult:null,pass=api?.status==='通过',fail=api?.status==='失败';
+ signal('rssSignal',!feeds.length?(state.cards.length?'RSS 已暂停':'RSS 未添加'):bad.length?'RSS '+bad.length+' 个异常':ok===feeds.length?'RSS 上次正常':ok?'RSS '+ok+'/'+feeds.length+' 正常':'RSS 待检查',bad.length?'bad':ok===feeds.length&&ok?'ok':'idle');
+ signal('apiSignal',!state.connected?'本体 未连接':pass?'本体 已连通':fail?'本体 连接失败':api?'本体 未验证':'本体 检查中',pass?'ok':fail?'bad':'idle');
+ const targets=[...new Set([state.target,...state.shares].filter(x=>x&&x!=='none'))];
+ const invalid=api?.targets?.filter(d=>targets.includes(d.id)&&!d.ready)||[];
+ const paused=!feeds.length||state.diagnose;
+ const ready=pass&&targets.length&&targets.every(k=>api.targets?.some(d=>d.id===k&&d.ready));
+ const text=state.diagnose?'仅测试':!state.active?'自动转存 关闭':paused?'转存 已暂停':!ready?'转存 待确认':'转存至 '+targets.map(drive).join(' / ');
+ signal('saveSignal',text,state.active&&!paused&&ready?'ok':'idle');
+ const problems=[];
+ if(bad.length)problems.push(bad[0].detail||'订阅读取失败，请测试连接。');
+ if(fail)problems.push(api.detail);
+ if(invalid.length)problems.push(invalid.map(d=>drive(d.id)).join('、')+' 未配置，请在影视探索中设置目录。');
+ if(state.diagnose)problems.push('在「转存设置 → 连接与帮助」关闭「仅测试连接」可恢复追更。');
+ else if(state.active&&!state.connected)problems.push('请打开连接向导，验证 OpenAPI 令牌。');
+ else if(state.active&&!targets.length)problems.push('请在连接向导中选择网盘。');
+ else if(state.active&&pass&&!api.targets?.length)problems.push('本体可访问，但未返回网盘配置。请打开连接向导核对目录。');
+ $('issue').textContent=problems.join(' ');$('issue').hidden=!problems.length;
+}
+async function verifyAPI(){
+ apiResult=null;signals();
+ if(!state?.connected)return;
+ try{apiResult=await TTD.call('probe',{api:true})}
+ catch{apiResult={status:'未验证'}}
+ signals()
+}
 const theme=t=>main.classList.toggle('dark',t==='dark');
 theme(TTD.theme);TTD.onThemeChange(theme);
 const drive=k=>({none:'未选择',guangya:'光鸭','115':'115','123':'123'})[k]||k;
@@ -27,8 +62,10 @@ async function check(parent,name,args){
   result.className=r.status==='通过'?'ok':r.status==='失败'?'warn':'muted';
   result.textContent=r.status+(r.ms==null?'':' · '+r.ms+' ms');
   el(row,'p',r.detail);
+  if(args.api)apiResult=r;else if(args.id)feedResults.set(args.id,r);signals();
  }catch(e){
   result.className='warn';result.textContent=e.code==='PLUGIN_BUSY'?'任务运行中，稍后再试':'测试未完成，请刷新后重试';
+  if(args.api)apiResult={status:'未验证'};else if(args.id)feedResults.set(args.id,{status:'未验证'});signals();
  }
 }
 $('tryUrl').onclick=async()=>{
@@ -42,6 +79,7 @@ $('test').onclick=async()=>{
  b.disabled=true;b.textContent='正在测试…';
  try{
   const current=await invoke('status');if(!current)return;
+  state={...state,cards:current.cards,connected:current.connected,active:current.active,target:current.target,shares:current.shares,diagnose:current.diagnose};
   const feeds=current.cards.filter(c=>c.enabled);
   if(!feeds.length)el(box,'p','还没有启用的订阅。添加订阅时可先测试链接。');
   for(const c of feeds)await check(box,c.name==='等待检查'?'订阅 '+(feeds.indexOf(c)+1):c.name,{id:c.id});
@@ -64,7 +102,7 @@ function input(label,value='',type='text',parent=body){
 function note(text,parent=body){return el(parent,'p',text,'muted')}
 async function update(action,payload,e){
  const s=await invoke(action,payload,e.currentTarget);
- if(s){panel.close();render(s);TTD.notify('已更新','success')}
+ if(s){panel.close();render(s);if(['connect','disconnect'].includes(action))await verifyAPI();TTD.notify('已更新','success')}
 }
 function wizard(){
  showPanel('连接 TgtoDrive');
@@ -152,7 +190,15 @@ function editSeason(x){
 function renderWall(list){
  list.className='wall';
  const shows=state.wall||[];
- if(!shows.length){el(list,'p','检查订阅后，能识别季集的资源会出现在这里。普通资讯仍在「我的订阅」。','empty');return}
+ if(!shows.length){
+  const box=el(list,'div','','empty');
+  const any=state.cards.length>0,on=state.cards.some(c=>c.enabled),hasContent=state.cards.some(c=>c.checked&&!c.error);
+  el(box,'h3',!any?'从一条订阅开始':!on?'订阅已暂停':hasContent?'还没有识别到剧集':'订阅已添加');
+  el(box,'p',!any?'粘贴蜜柑个人 RSS 或其他订阅链接，先看更新，再决定是否自动转存。':!on?'恢复订阅后即可继续检查。':hasContent?'带季集信息的资源会显示在这里，普通资讯可在「我的订阅」中查看。':'点击立即检查，读取最新的剧集和标题。','muted');
+  if(!any)btn(box,'＋ 添加第一个订阅',open,'primary');
+  else btn(box,'查看我的订阅',()=>$('subs').click());
+  return
+ }
  if(state.wallCount>24){
   const bar=el(list,'div','','tools pages');
   const turn=async (page,b)=>render(await invoke('wall_page',{page},b));
@@ -166,8 +212,8 @@ function renderWall(list){
   if(x.poster){const img=el(art,'img');img.loading='lazy';img.alt='';img.referrerPolicy='no-referrer';img.onerror=()=>img.remove();img.src=x.poster}
   el(art,'span',x.complete?'已收齐':x.stopped?'已停追':x.ended?'已播完':x.repair?'待补集':'第 '+x.season+' 季');
   el(a,'strong',x.name);el(a,'small','更新至 '+x.latest+(x.total?' / '+x.total:'')+' 集');
-  el(a,'small','已拥有 '+(x.owned||[]).length+' · 受理 '+x.sent.length);
-  el(a,'small',x.gaps.length?'缺 '+x.gaps.length+' 集 · 可补 '+x.available.length:'暂无缺集',x.gaps.length?'warn':'ok');
+  if(x.gaps.length)el(a,'small','缺 '+x.gaps.length+' 集 · 可补 '+x.available.length,'warn');
+  else el(a,'small',x.complete?'已收齐':x.sent.length?'已受理 '+x.sent.length+' 集':'暂无缺集','ok');
  }
 }
 async function logDetail(i,e){
@@ -184,18 +230,20 @@ async function logDetail(i,e){
 }
 async function scan(c,b){
  const s=await invoke('scan',{id:c.id},b);
- if(s){render(s);TTD.notify('已检查订阅，未提交下载','success')}
+ if(s){feedResults.delete(c.id);render(s);if(!scanning)TTD.notify('已检查订阅，未提交下载','success')}
  return s
 }
 $('all').onclick=async()=>{
  const b=$('all'),cards=state?.cards.filter(c=>c.enabled)||[];
- b.disabled=true;
+ scanning=true;b.disabled=true;let failures=0;
  try{
   for(const [i,c] of cards.entries()){
    b.textContent='检查 '+(i+1)+' / '+cards.length;
-   if(!await scan(c))break;
+   if(!await scan(c)){failures++;feedResults.delete(c.id)}
   }
- }finally{b.disabled=false;b.textContent='全部检查'}
+  if(failures){render(await invoke('status'));TTD.notify(failures+' 个订阅检查失败，请查看我的订阅','warning')}
+  else TTD.notify('已刷新订阅，未提交下载','success');
+ }finally{scanning=false;b.disabled=false;b.textContent='立即检查'}
 };
 $('wall').onclick=()=>{logs='wall';render(state)};
 
@@ -205,14 +253,12 @@ function render(s){
  $('checks').hidden=true;
  const list=$('list');list.replaceChildren();list.className=logs?'':'cards';
  $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs===true));$('wall').setAttribute('aria-pressed',String(logs==='wall'));$('all').disabled=!s.cards.some(c=>c.enabled);
- const total=s.cards.length,enabled=s.cards.filter(c=>c.enabled).length;
- $('summary').textContent=enabled+' 个订阅启用 · 每 5 分钟检查';
- const targets=[...new Set([s.target,...s.shares].filter(k=>k!=='none').map(drive))];
- $('tip').textContent=!total?'先添加一个订阅':!enabled?'所有订阅已暂停':!s.active?'正在追更 · 仅查看更新':!s.connected?'自动转存需要连接 TgtoDrive':'自动转存已开启 · '+(targets.join(' / ')||'未选择网盘');
- $('hint').textContent=!total?'添加一次蜜柑个人 RSS，以后直接在蜜柑选番。也支持其他 RSS 和 Atom。':!enabled?'恢复订阅后会在下一轮继续检查。':!s.active?'点「转存设置」，填写 OpenAPI 令牌，选择网盘并开启自动转存。':!s.connected?'请在「实用工具 → OpenAPI」创建访问令牌，再到「转存设置」第一栏粘贴并保存。':s.backfill?'正在补存订阅中仍可见的历史资源。':'首次只记录已有资源，之后有新资源再转存。';
- if(s.diagnose){$('tip').textContent='仅测试连接 · 已暂停转存';$('hint').textContent='在「连接与帮助」关闭「仅测试连接」并保存，即可恢复正常检查。'}
+ const enabled=s.cards.filter(c=>c.enabled);
+ $('all').disabled=scanning||!enabled.length;
+ $('all').hidden=!enabled.length||logs===false;
+ $('summary').textContent=enabled.length+' 个订阅启用 · 每 6 小时检查';
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
- if(s.wizard&&!s.diagnose)$('hint').textContent='已连接 '+drive(s.target)+' · '+(s.active?'每 5 分钟自动检查。':'请在转存设置里开启自动转存。');
+ signals();
  if(logs==='wall'){renderWall(list);return}
  if(logs){
   if(!s.history.length)el(list,'div','还没有检查记录。可在转存设置中运行一次，或等下轮自动检查。','empty');
@@ -222,7 +268,7 @@ function render(s){
    for(const err of r.errors)el(a,'p',err,'warn');
    for(const [title,kind,target] of r.sent)el(a,'p',target?title+' · '+kind+' → '+drive(target):title);
   }
- }else if(!total){
+ }else if(!s.cards.length){
   const a=el(list,'div','','empty');el(a,'h3','订阅列表还是空的');el(a,'p','资讯可以看最新标题，磁链、ED2K 和支持的网盘分享可以自动转存。','muted');btn(a,'＋ 添加第一个订阅',open,'primary')
  }else for(const c of s.cards){
   const a=el(list,'article');el(a,'span',!c.enabled?'暂停中':c.error?'检查失败':!c.checked?'等待首次检查':c.new?'新增 '+c.new+' 条':'已检查','badge');
@@ -231,7 +277,7 @@ function render(s){
   if(c.recent.length){
    el(a,'p',c.recent[0]);if(c.recent.length>1){const d=el(a,'details');el(d,'summary','查看更多标题');for(const t of c.recent.slice(1))el(d,'p',t,'muted')}
   }
-  if(c.enabled){const actions=el(a,'div','','tools');btn(actions,'立即检查',e=>scan(c,e.currentTarget));btn(actions,'筛选与偏好',()=>editRules(c))}
+  if(c.enabled){const actions=el(a,'div','','tools');btn(actions,'立即检查',async e=>{if(!await scan(c,e.currentTarget)){feedResults.delete(c.id);const next=await invoke('status');render(next)}});btn(actions,'筛选与偏好',()=>editRules(c))}
   const f=el(a,'footer');el(f,'small',c.manual?'在转存设置中管理':'独立订阅');
   if(c.manual)btn(f,'管理',()=>TTD.openSettings());
   else{
@@ -245,7 +291,11 @@ $('settings').onclick=()=>TTD.openSettings();
 $('help').onclick=()=>{$('manual').open=!$('manual').open};
 $('manual').ontoggle=()=>{$('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤'};
 $('subs').onclick=()=>{logs=false;render(state)};$('logs').onclick=()=>{logs=true;render(state)};
-$('refresh').onclick=async()=>render(await invoke('status',{},$('refresh')));
+$('refresh').onclick=async()=>{
+ const s=await invoke('status',{},$('refresh'));
+ if(!s)return;
+ feedResults.clear();render(s);await verifyAPI()
+};
 $('url').oninput=reset;
 TTD.root.querySelector('form').onsubmit=async e=>{
  e.preventDefault();const url=$('url').value.trim(),b=$('confirm');
@@ -256,14 +306,15 @@ TTD.root.querySelector('form').onsubmit=async e=>{
   draft=x;const a=$('sample');el(a,'h3',x.name);el(a,'small',x.count+' 条内容 · '+x.links+' 个资源链接（筛选前）');
   for(const t of x.examples)el(a,'p',t);
   if(!x.links)el(a,'p','可查看更新，当前没有支持自动转存的资源。','muted');
-  if(x.personal)el(a,'p','已识别蜜柑个人订阅。以后直接在蜜柑选番，每 5 分钟检查一次。','muted');
+  if(x.personal)el(a,'p','已识别蜜柑个人订阅。以后直接在蜜柑选番，每 6 小时检查一次。','muted');
   if(x.globalFeed)el(a,'p','这是蜜柑全站更新。自动转存前请在筛选设置中填写片名。','warn');
   if(state?.active)el(a,'p',state.backfill?'已开启补存，添加后可能下载旧资源。':'自动转存已开启，后续新资源将按设置处理。','warn');
   b.textContent='确认添加';
  }else{
   const s=await invoke('add',{url,key:draft.key,name:draft.name},b);
-  if(s){dialog.close();logs=false;render(s);TTD.notify('已添加订阅','success')}
+  if(s){dialog.close();logs=false;render(s);TTD.notify('已添加，点立即检查可读取更新','success')}
  }
 };
 $('refresh').click()
 })();
+
