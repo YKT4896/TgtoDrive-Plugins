@@ -1100,6 +1100,39 @@ class Test(unittest.TestCase):
             self.assertEqual(self.go(auto_fill=True,inventory=False,quality="ttd")["accepted"],1)
             self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
 
+    def test_page_quick_batch(self):
+        with self.independent(*[f"[A] 星海 - {n:02} 1080P" for n in range(1,6)]) as site:
+            self.ctx["params"].update(backfill=True)
+            def submit():
+                return self.act("submit_scan",id=self.key,confirmed=True,prechecked=True,quickBatch=True)
+            self.act("control",op="start",ids=[self.key],send=True)
+            first=submit()
+            self.assertEqual((first["accepted"],first["queued"]),(3,2))
+            self.assertEqual(len(first["episodes"]),3)
+            self.act("control",op="pause")
+            self.assertIn("problem",submit())
+            self.act("control",op="resume")
+            self.act("control",op="start",ids=[self.key],send=True)
+            last=submit()
+            self.assertEqual((last["accepted"],last["queued"]),(2,0))
+            self.assertEqual(sorted(first["episodes"]+last["episodes"]),list(range(1,6)))
+            self.assertEqual(site.call_count,1)
+            self.assertEqual(len({row[1]["link"] for row in self.srv.calls}),5)
+
+    def test_page_quick_batch_partial_error(self):
+        with self.independent("星海 - 01","星海 - 02","星海 - 03"):
+            self.ctx["params"].update(backfill=True)
+            self.act("control",op="start",ids=[self.key],send=True)
+            prepare=m.prepare
+            def check(*args):
+                if self.srv.calls:raise RuntimeError("模拟预览失败")
+                return prepare(*args)
+            with patch.object(m,"prepare",side_effect=check):
+                result=self.act("submit_scan",id=self.key,confirmed=True,quickBatch=True)
+            self.assertTrue(result["batchError"])
+            self.assertEqual(result["accepted"],1)
+            self.assertEqual(len(self.srv.calls),1)
+
     def test_page_control_limits_dispatch(self):
         self.episodic("星海 S01E01","星海 S01E02","星海 S01E03")
         self.ctx["params"].update(inventory=False,auto_fill=True)

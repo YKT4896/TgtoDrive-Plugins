@@ -255,10 +255,16 @@ function discoverShows(initial=''){
   if(adding||search.disabled)return;
   days.replaceChildren();quarter.parentElement.hidden=!!query;days.hidden=!!query;info.textContent=query?'正在搜索…':'正在读取新番日历…';
   search.disabled=back.disabled=provider.disabled=quarter.disabled=true;
+  results.replaceChildren();
+  const finish=elapsed(info,query?'正在搜索「'+query+'」':'正在读取新番日历',()=>panel.open&&body.contains(info));
   const data=await invoke('browse',{provider:provider.value,query,quarter:query?'':quarter.value});
+  finish();
   search.disabled=back.disabled=provider.disabled=quarter.disabled=false;
   if(!panel.open||!body.contains(results))return;
-  if(!data){info.textContent='请重试或切换资料来源';return}
+  if(!data){
+   info.textContent=query?'本次搜索未完成，可重试或切换资料来源。':'日历读取失败，可重试或切换资料来源。';
+   btn(info,'重试',()=>load(field.value.trim()));return
+  }
   const items=data.items||[];
   function draw(day){
    for(const b of days.children)b.setAttribute('aria-pressed',String(b.dataset.day===day));
@@ -441,7 +447,9 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  const busy=el(body,'p','正在读取任务…','muted');
  if(sid)panel.classList.add('wide');
  const fetchPage=(i,compact=false)=>invoke('task_list',{offset:i,compact,limit:10,sid,episodes,query,group,drive:disk,issues:issues===true,category:typeof issues==='string'?issues:''});
+ const stopClock=elapsed(busy,'正在读取任务',()=>present()&&body.contains(busy));
  const list=await fetchPage(offset);
+ stopClock();
  if(!body.contains(busy))return;
  if(!list){busy.textContent='暂未读取到任务。';btn(body,'重新读取任务',()=>tasksPanel(offset,issues,sid,episodes,chosen,query,group,summary,disk));return}
  busy.remove();
@@ -471,7 +479,9 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  btn(actions,'继续处理全部任务',async e=>{
   const b=e.currentTarget;
   if(!b.dataset.ask){b.dataset.ask='1';b.textContent='确认继续全部改名和移交';return}
+  const finish=elapsed(b,'核对下载、改名和移交');
   const s=await invoke('task_check',{advance:true},b);
+  finish();b.textContent='继续处理全部任务';delete b.dataset.ask;
   if(s){render(s);if(body.contains(b))again()}
  });
  note('翻页保留选择。继续处理会推进所有待改名、移交任务。',filters);
@@ -588,8 +598,9 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   const size=op==='check'?8:100;
   for(let i=0;i<rows.length&&!cancel&&present()&&body.contains(tools);i+=size){
    const ids=rows.slice(i,i+size).map(r=>r.id);
-   count.textContent=title+' '+i+' / '+rows.length;
+   const finish=elapsed(count,title+' · 第 '+(i+1)+'–'+(i+ids.length)+' 项 / '+rows.length);
    const s=await invoke(op==='check'?'task_check':'task_change',{op,ids,advance:false,confirmed:true,partial:true,brief:rows.length>size});
+   finish();
    if(!s){reason=$(sid?'panelError':'error').textContent||'请求中断';break}
    latest=s;
    const rejected=s.skippedJobs||{};
@@ -1454,7 +1465,23 @@ async function logDetail(i,e){
  },'运行明细')
  };filter.oninput()
 }
+// 用实际请求耗时提示等待，不根据时间推算完成百分比。
+function elapsed(node,label,valid=()=>node.isConnected){
+ const start=performance.now();
+ const tick=()=>{
+  if(!valid()){clearInterval(timer);return}
+  const seconds=Math.floor((performance.now()-start)/1000);
+  node.textContent=label+' · 已等待 '+seconds+' 秒'+(seconds>=8?' · 尚未收到返回，请勿重复操作':'')
+ };
+ const timer=setInterval(tick,1000);tick();
+ return ()=>clearInterval(timer)
+}
+let endWait;
 function activity(text,busy=false){
+ if(scanning&&busy){
+  endWait?.();
+  endWait=elapsed($('runTime'),'等待当前请求')
+ }
  $('activity').textContent=text;$('activity').classList.toggle('busy',busy);
 }
 let interrupted='', savedPlan, signaling=false;
@@ -1471,7 +1498,7 @@ function controls(c={}){
 }
 async function interrupt(op){
  interrupted=op==='pause'?'paused':'stopped';
- activity('正在等待当前请求结束…');
+ activity('正在等待当前批次结束，随后停止派发…',true);
  signaling=true;const wanted=interrupted;
  controls({mode:wanted});
  let c;
@@ -1632,10 +1659,14 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false){
  const selected=(b===$('all')||b===$('sendNow'))?state.cards.filter(c=>c.enabled&&!c.waitingSite):cards;
  savedPlan={ids:selected.map(c=>c.id),season,send,episodes,stockOnly};
  scanning=true;b.disabled=true;$('all').disabled=$('sendNow').disabled=true;clearTimeout(posterTimer);
+ const feedback=$('runFeedback'),clock=$('runTime');
+ feedback.classList.add('running');clock.hidden=false;
+ activity(send?'准备检查并转存…':'准备同步订阅…',true);
  let failed=0,used=0,queued=0,miss=0,stopped=false;
  try{
   const started=await invoke('control',{op:'start',...savedPlan});
-  if(!started){interrupted='blocked';return}
+  if(interrupted)return;
+  if(!started){interrupted='blocked';activity($('error').textContent||'未能开始任务，请重试');return}
   controls({mode:'running'});
   const latest=state;
   if(interrupted)return;
@@ -1658,18 +1689,22 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false){
    if(!s){failed++;reasons.add($('error').textContent||'订阅读取失败');continue}
    miss+=s.cards.find(v=>v.id===c.id)?.failedHistory||0;
    if(send&&!stopped){
+    let receipt='',sentHere=0;
     while(true){
      if(interrupted)return;
-     activity('转存中 '+(i+1)+'/'+cards.length+' · '+c.name+' · 已受理 '+used+' 个任务',true);
-     const r=await invoke('submit_scan',{id:c.id,confirmed:true,season,episodes,stockOnly,prechecked:true});
+     const stage=sentHere?'继续转存':'检索、选源并转存';
+     activity('订阅 '+(i+1)+'/'+cards.length+' · '+c.name+' · '+stage+' · 累计受理 '+used+' 项'+receipt,true);
+     const r=await invoke('submit_scan',{id:c.id,confirmed:true,season,episodes,stockOnly,prechecked:true,quickBatch:true});
      if(interrupted)return;
      if(!r){failed++;stopped=true;break}
-     if(r.stageBlocked){
+     if(r.stageBlocked||r.batchError){
       failed++;stopped=true;used+=r.accepted;queued+=r.queued||0;
       $('error').textContent=r.reason;break
      }
      if(r.reason&&!r.accepted)reasons.add(r.reason);
-     used+=r.accepted;
+     used+=r.accepted;sentHere+=r.accepted;
+     receipt=(r.scanned?' · 本批扫描 '+r.scanned+' 条':'')+(r.episodes?.length?' · 刚受理第 '+r.episodes.join('、')+' 集':'')+' · 本订阅排队 '+(r.queued||0)+' 项';
+     if(r.accepted&&r.queued)meter.value=i+sentHere/(sentHere+r.queued);
      if(!r.accepted||!r.queued){queued+=r.queued||0;break}
     }
     if(stopped)break
@@ -1677,13 +1712,19 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false){
   }
   if(!stopped)meter.value=cards.length;
   const reason=$('error').textContent;
-  if(send||failed)render(await invoke('status'));
+  if(send||failed){
+   activity('正在刷新结果 · 已确认受理 '+used+' 项'+(stopped?' · 提交中断':''),true);
+   const fresh=await invoke('status');
+   if(interrupted)return;
+   if(fresh)render(fresh);else{failed++;reasons.add('页面刷新失败，请到任务中心核对')}
+  }
   const msg=(failed?'部分检查未完成':'检查完成')+(send?' · 已确认受理 '+used+' 个任务':' · 未提交下载')+
     (reasons.size?' · '+[...reasons].slice(0,2).join('，'):'')+
     (queued?' · 排队 '+queued:'')+(miss?' · '+miss+' 个栏目历史待核实':'')+
     (stopped?' · 提交中断，请先核对运行记录':'')+(reason?' · '+reason:'');
   activity(msg);TTD.notify(msg,failed||miss?'warning':'success');
  }finally{
+  endWait?.();endWait=null;clock.hidden=true;feedback.classList.remove('running');
   $('runProgress').hidden=true;
   if(!interrupted){
    const final=await invoke('control',{op:'finish'});

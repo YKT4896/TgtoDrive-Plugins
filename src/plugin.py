@@ -1443,7 +1443,11 @@ def execute(params, context, state):
             attempted=set()
             fills=0
             client=None
+            # 侧栏只合并快速直转，保留逐项验证及写入回执。慢请求及时交还控制权。
+            quick=single and cfg.get("_quick_batch") and not state.get("stage",{}).get("enabled")
+            batch_until=min(time.monotonic()+1.5,deadline-5)
             for jid, title, kind, link, category, upgraded, why in jobs:
+                if quick and accepted and time.monotonic()>=batch_until:break
                 if cfg.get("_batch_feed") and (accepted>=3 or time.monotonic()>deadline-3):
                     state["continue_queue"]=True
                     break
@@ -1547,9 +1551,8 @@ def execute(params, context, state):
                         shows[sid].setdefault("last_groups",{})[provider]=group
                 submitted.append([title, kind, task[1]["provider"]])
                 log(title, "已受理 · "+provider+" · "+("优选升级" if upgraded else "补集" if category=="fill" else "追更")+" · "+why)
-                # TTD 页面动作互斥。每次侧栏请求只派发一项，在两次请求间处理暂停或停止。
-                if single and control.status(context)["mode"]=="running":
-                    break
+                if single and (quick or control.status(context)["mode"]=="running"):
+                    if not quick or accepted>=3:break
         waiting = db.execute("SELECT count(*) " + pending, scopes).fetchone()[0]
         if focused or (active and not errors and wanted):
             pending_titles=[t for t, in db.execute("SELECT title "+pending,scopes)]
@@ -1564,7 +1567,8 @@ def execute(params, context, state):
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
         state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds, reasons=reasons))
     partial=cfg.get("_batch_ids") and any(not state["checks"].get(k,{}).get("error") for k in context["_processed"])
-    if errors and not partial and not (stage_error and single):
+    batch_error=errors[0] if single and cfg.get("_quick_batch") and accepted and errors else ""
+    if errors and not partial and not (stage_error and single) and not batch_error:
         print(summary, flush=True)
         raise RuntimeError(" / ".join(errors[-4:]))
     ui = [{"type": "heading", "text": summary}]
@@ -1595,7 +1599,8 @@ def execute(params, context, state):
         else:
             reasons=list(dict.fromkeys(r for _,r in records if r not in ("待提交","首次跳过")))
             reason="、".join(reasons[:2]) or ("没有新资源，旧集可手动选择" if scanned else "订阅暂时没有资源")
-    return {"ui": ui, "reason":stage_error or reason, "stageBlocked":bool(stage_error), "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
+    return {"ui": ui, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
+            "episodes":[part[3] for title,_,_ in submitted[-3:] if (part:=series.parse(title))], "stageBlocked":bool(stage_error), "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
 
 
 
@@ -2958,11 +2963,11 @@ def page_action(action,payload,context):
         selected=payload.get("episodes",[])
         if not isinstance(selected,list) or (selected and not focused) or any(type(i)!=int or not 1<=i<=999 for i in selected):
             raise ValueError("请重新选择剧集")
-        cfg=dict(context["params"],active=True,diagnose=False,_only=fid,_season=focused,_episodes=selected,_stock_only=payload.get("stockOnly") is True,_prechecked=payload.get("prechecked") is True)
+        cfg=dict(context["params"],active=True,diagnose=False,_only=fid,_quick_batch=payload.get("quickBatch") is True,_season=focused,_episodes=selected,_stock_only=payload.get("stockOnly") is True,_prechecked=payload.get("prechecked") is True)
         _page_deadline=time.monotonic()+11
         try:
             result=run_cycle(cfg,context)
-            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","stageBlocked") if k in result}
+            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","stageBlocked","batchError","episodes","scanned") if k in result}
         finally:
             _page_deadline=None
     if action=="discover":

@@ -2,7 +2,7 @@ const {chromium}=require('playwright'),assert=require('assert'),fs=require('fs')
 (async()=>{
 const b=await chromium.launch({channel:'chrome',headless:true});
 try{
-for(const width of (process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI?[360,1280]:[360,1280,1680,2100])){
+for(const width of (process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI||process.env.RSS_PROGRESS_UI?[360,1280]:[360,1280,1680,2100])){
 const page=await b.newPage({viewport:{width,height:780}});
 page.setDefaultTimeout(3500);
 const errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -104,6 +104,40 @@ assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
 await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
+if(process.env.RSS_PROGRESS_UI){
+ await page.evaluate(()=>{
+  Object.assign(window.demo,{connected:true,inventoryEnabled:false,siteCount:1,cards:[{id:'test',name:'星海',enabled:true,recent:[]}]});
+  const call=TTD.call;window.batches=0;
+  TTD.call=async(a,p)=>{
+   if(a==='submit_scan'&&p.quickBatch){
+    if(++window.batches===1)return {accepted:3,episodes:[1,2,3],queued:7,scanned:20};
+    await new Promise(resolve=>window.thaw=resolve);
+    return {accepted:1,queued:6,batchError:true,reason:'模拟中断'}
+   }
+   if(a==='browse'){
+    if(p.query&&!window.retried){window.retried=true;throw Error('模拟网络异常')}
+    return {items:[{name:p.query||'上次结果',mid:'b123'}]}
+   }
+   return call(a,p)
+  };
+  document.querySelector('#refresh').onclick()
+ });
+ await click('检查并转存');await page.waitForFunction(()=>window.thaw);
+ await page.locator('#runTime').getByText(/已等待 [1-9]/).waitFor();
+ assert((await page.textContent('#activity')).includes('刚受理第 1、2、3 集 · 本订阅排队 7 项'));
+ assert.strictEqual(await page.locator('#runProgress').evaluate(x=>x.value),0.3);
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await page.evaluate(()=>window.thaw());
+ await page.locator('#runTime').waitFor({state:'hidden'});
+ assert((await page.textContent('#activity')).includes('已确认受理 4 个任务'));
+ assert.strictEqual(await page.evaluate(()=>window.batches),2);
+ await click('发现番剧');await page.locator('.discoverBox').waitFor();
+ await page.getByLabel('搜索公开番剧').fill('星海');await click('搜索');
+ await page.getByRole('button',{name:'重试',exact:true}).waitFor();
+ assert.strictEqual(await page.locator('.discoverBox').count(),0);
+ await click('重试');await page.getByRole('button',{name:'简介 星海',exact:true}).waitFor();
+ assert.deepStrictEqual(errors,[]);console.log(width,'progress OK');await page.close();continue
+}
 if(process.env.RSS_RECOVERY_UI){
  await page.evaluate(()=>{
   const s=window.demo,call=window.TTD.call;

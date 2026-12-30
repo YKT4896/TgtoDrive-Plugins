@@ -370,3 +370,9 @@ nav .tabs button[aria-pressed=true]{color:var(--accent);background:transparent;b
  #secondary .tools{gap:7px}
  #secondary .tools button{font-size:13px;padding:7px 10px}
 }
+
+#runFeedback.running{position:sticky;top:6px;z-index:5;background:var(--surface);padding:10px 14px;border:1px solid var(--line);border-radius:12px;margin:8px 0;overflow-wrap:anywhere}
+#runFeedback.running #activity{margin:0;font-weight:600;color:inherit}
+#runFeedback.running #activity:before{flex:none}
+#runFeedback.running #runTime{display:block;margin-top:5px}
+#runFeedback.running progress{accent-color:var(--accent)}

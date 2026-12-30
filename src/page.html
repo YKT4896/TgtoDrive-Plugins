@@ -11,7 +11,7 @@
 </details></section>
 <div id="stockNote" class="muted"></div>
 <div id="siteHint" class="tools" hidden></div>
-<div id="overview" class="tools"></div><progress id="runProgress" hidden aria-label="已检查订阅"></progress><p id="issue" role="status" hidden></p>
+<div id="overview" class="tools"></div><p id="issue" role="status" hidden></p>
 <section id="checks" hidden aria-live="polite"></section>
 <details id="manual"><summary>新手指南</summary>
 <ol><li>先点「管理资源站」输入官网，再点「发现番剧」，按播出日浏览或输入片名搜索。点击「＋ 追番」，插件会单独保存每部番剧。无需蜜柑账号。</li>
@@ -22,7 +22,8 @@
 <nav aria-label="追更管理"><div class="tabs"><button id="wall" aria-pressed="true">追更墙</button><button id="subs" aria-pressed="false">我的订阅</button><button id="tasks">任务中心</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button></div><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>检查并转存</button><button id="all" title="核对库存并检索资源站和备用 RSS，不提交下载" disabled>同步订阅</button><button id="refresh" hidden></button></div></nav>
 <details id="matches" hidden></details><section id="secondary" hidden></section><section id="filters"><div id="chips"></div><button hidden id="sourceBatch">批量管理订阅</button><button hidden id="batch">批量管理</button><button hidden id="posters">补全海报</button>
 <select id="sort" aria-label="番剧排序"><option value="default">默认排序</option><option value="recent">最近更新</option><option value="added">最近添加</option><option value="name">名称排序</option><option value="air">即将播出</option><option value="gaps">缺集最多</option><option value="issues">异常优先</option></select><button id="density">紧凑列表</button>
-<input type="search" id="find" aria-label="查找追更" placeholder="搜索番剧或字幕组" maxlength="100" autocomplete="off"></section><p role="alert" id="error"></p><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
+<input type="search" id="find" aria-label="查找追更" placeholder="搜索番剧或字幕组" maxlength="100" autocomplete="off"></section><p role="alert" id="error"></p><section id="runFeedback"><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
+<progress id="runProgress" hidden aria-label="已检查订阅"></progress><small id="runTime" hidden></small></section>
 <button id="retryLoad" hidden>重新加载</button>
 <div id="list" class="wall" aria-busy="true"><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div></div><button id="help" hidden>查看设置步骤</button>
 <dialog aria-labelledby="dialogtitle"><form><div class="bar"><h2 id="dialogtitle">添加订阅</h2><button type="button" id="close" aria-label="关闭">✕</button></div>
