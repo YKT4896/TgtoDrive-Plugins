@@ -10,11 +10,11 @@
 <section id="checks" hidden aria-live="polite"></section>
 <details id="manual"><summary>新手指南</summary>
 <ol><li>蜜柑只需复制「我的订阅」里的个人 RSS，无需在插件登录。插件会从资源链接自动识别番剧、字幕组和封面。近期没有更新的番剧还可在「我的订阅」点「导入已有订阅」批量补齐。也支持其他 RSS 或 Atom 地址。</li>
-<li>打开「设置 → 基础设置」，填写 RSS 和 OpenAPI 令牌，保存后点「立即检查」。也可以直接在侧栏添加订阅。</li>
+<li>打开「设置 → 基础设置」，填写 RSS 和 OpenAPI 令牌，保存后点「同步订阅」。也可以直接在侧栏添加订阅。</li>
 <li>点「保存位置」查看影视探索目录，115 默认直转，点「115 自动改名」确认不受监控的暂存位置后才会创建文件夹。只有一个可用网盘时默认选中。</li>
-<li>默认每 6 小时自动追新，可调整间隔。需要旧集时打开「自动补番」。立即检查只读，立即检查并转存可单次执行。</li><li>补集前请到 TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并「保存并同步」。完成后回到「更多操作 → 核对 Emby」查看已核实的季数。</li></ol>
+<li>默认每 6 小时自动追新，可调整间隔。需要旧集时打开「自动补番」。同步订阅读取 RSS 和库存，不下载，检查并转存可单次执行。</li><li>补集前请到 TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并「保存并同步」。完成后回到「更多操作 → 核对 Emby」查看已核实的季数。</li></ol>
 </details>
-<nav aria-label="追更管理"><button id="wall" aria-pressed="true">追更墙</button><button id="subs" aria-pressed="false">我的订阅</button><button id="tasks">任务中心</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>立即检查并转存</button><button id="all" title="只检查资源" disabled>立即检查</button><button id="refresh" title="重新读取已保存的状态" aria-label="刷新状态">↻</button></div></nav>
+<nav aria-label="追更管理"><button id="wall" aria-pressed="true">追更墙</button><button id="subs" aria-pressed="false">我的订阅</button><button id="tasks">任务中心</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>检查并转存</button><button id="all" title="读取 RSS 和 TTD 库存，不提交下载" disabled>同步订阅</button><button id="refresh" hidden></button></div></nav>
 <section id="filters"><div id="chips"></div><button hidden id="sourceBatch">批量管理订阅</button><button hidden id="bulkFeed">导入已有订阅</button><button hidden id="batch">批量管理</button><button hidden id="posters">补全海报</button>
 <select id="sort" aria-label="番剧排序"><option value="default">默认排序</option><option value="recent">最近更新</option><option value="added">最近添加</option><option value="name">名称排序</option><option value="air">即将播出</option><option value="gaps">缺集最多</option><option value="issues">异常优先</option></select><button id="density">紧凑列表</button>
 <input type="search" id="find" aria-label="查找追更" placeholder="搜索番剧或字幕组" maxlength="100" autocomplete="off"></section><p role="alert" id="error"></p><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
@@ -26,4 +26,4 @@
 <button type="button" id="tryUrl">测试此链接</button><p id="single" aria-live="polite"></p>
 <p id="warning" role="alert"></p><div id="sample"></div><button class="primary" id="confirm">预览内容</button></form></dialog>
 <dialog id="panel" aria-labelledby="panelTitle"><div class="bar"><h2 id="panelTitle"></h2><button id="panelClose" aria-label="关闭面板">✕</button></div><div id="panelBody"></div><p id="panelError" role="alert"></p></dialog>
-<div class="credit">RSS追更订阅 · v0.1.7　作者 / 一颗糖</div></main>
+<div class="credit">RSS追更订阅 · v0.1.8　作者 / 一颗糖</div></main>

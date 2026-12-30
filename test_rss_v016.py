@@ -25,6 +25,65 @@ class Verification(unittest.TestCase):
     def stock(self,server=""):
         return follow.inventory(self.get,[self.show],time.monotonic()+5,server)
 
+    def test_nine_releases_six_titles(self):
+        titles=["星海 - 12 [简繁内封]","星海 - 12 [简体内嵌]","青山 - 12","球场 S03E06",
+                "魔法 - 11","山水 第三季 - 12","远行 - 12","球场 S03E12","魔法 - 12"]
+        raw="<rss><channel>"+"".join(f"<item><title>{t}</title><link>magnet:?xt=urn:btih:{i:040x}</link></item>"
+                                      for i,t in enumerate(titles))+"</channel></rss>"
+        items=list(p.entries(raw.encode(),True))
+        stats=p.feed_stats(items)
+        self.assertEqual((stats["titles"],stats["episodes"],stats["unique"]),(6,8,9))
+        self.assertIn("同集其他版本",stats["notes"][1])
+        stats=p.feed_stats(items+items[:1])
+        self.assertEqual((stats["unique"],stats["duplicates"]),(9,1))
+        self.assertIn("链接重复",stats["notes"][-1])
+        self.assertEqual(p.feed_stats(items,None,items[1:])["filtered"],1)
+
+    def test_stock_counts_not_candidates(self):
+        self.show.update(owned=[1],ignored=[2],latest=12)
+        def get(path):
+            if "/gaps?" in path:return dict(present_episodes=[12],missing_episodes=list(range(1,12)))
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        wall=p.wall(self.state,{},self.ctx)[0]
+        self.assertEqual(wall["stockGaps"],list(range(1,12)))
+        self.assertEqual(wall["gaps"],list(range(3,12)))
+        self.assertEqual(wall["inventory"],[12])
+        self.show["stock_block"]=True
+        self.assertFalse(follow.missing(self.show))
+        self.assertEqual(len(follow.stock_gaps(self.show)),11)
+
+    def test_isolated_failure_and_summary(self):
+        other=dict(name="青山",season=1,latest=12,tmdb="43")
+        self.state["series"]["other"]=other
+        def get(path):
+            if "/works?" in path:
+                return dict(inventory_token=["x"],works=[dict(key="a",tmdb_id=42),
+                    dict(key="b",tmdb_id=43,seasons=[dict(season=1,prefix_missing_count=11,internal_missing_count=0)])])
+            if "key=b" in path:raise RuntimeError("HTTP 403 token=private")
+            if "/gaps?" in path:return dict(present=[1,3],missing=[2])
+            return self.get(path)
+        msg=follow.inventory(get,[self.show,other],time.monotonic()+5)
+        self.assertIn("HTTP 403",msg)
+        self.assertNotIn("private",msg)
+        self.assertEqual(follow.missing(self.show),{2})
+        wall=next(x for x in p.wall(self.state,{},self.ctx) if x["id"]=="other")
+        self.assertEqual(wall["summaryMissing"],11)
+        self.assertFalse(wall["available"])
+        self.assertFalse(follow.missing(other))
+
+    def test_last_good_stock_display_only(self):
+        self.stock()
+        def fail(path):raise TimeoutError("private")
+        msg=follow.inventory(fail,[self.show],time.monotonic()+5)
+        self.assertIn("库存服务器 · 读取超时",msg)
+        wall=p.wall(self.state,{},self.ctx)[0]
+        self.assertEqual(wall["previousStock"]["count"],2)
+        self.assertFalse(wall["verified"])
+        self.assertFalse(wall["available"])
+        self.state["library"]="other"
+        self.assertNotIn("previousStock",p.wall(self.state,{},self.ctx)[0])
+
     def test_unknown_never_zero(self):
         self.rows=[]
         self.stock()

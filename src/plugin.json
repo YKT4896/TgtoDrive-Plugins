@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "name": "RSS追更订阅",
   "timeout": 280,
   "description": "用个人 RSS 免登录追番，也支持通用 RSS 和 Atom。查看每集进度，按需补集，自动转存到所选网盘。",

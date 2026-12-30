@@ -138,7 +138,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.7", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.8", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
@@ -188,9 +188,11 @@ def request(url, proxy="", token="", body=None, timeout=None):
             result = json.loads(data)
             if isinstance(result, dict) and result.get("success") is True and not result.get("error"):
                 inner = result.get("data")
+                if kind=="inventory" and inner is None and any(k in result for k in ("servers","items","works","present","comparison")):
+                    inner=result
                 if isinstance(inner, dict) and (inner.get("success") is False or inner.get("error")):
                     raise RuntimeError("接口返回失败，请检查本体的任务记录")
-                return result if url.endswith("/api/115/openapi-cookie") and "cookie" in result else result.get("data")
+                return result if url.endswith("/api/115/openapi-cookie") and "cookie" in result else inner
     except (ValueError, RecursionError):
         pass
     raise RuntimeError("接口未确认成功，请检查本体日志、网盘授权与保存目录")
@@ -365,7 +367,52 @@ def checked_proxy(params):
     return params["_proxy"]
 
 
-def probe(params, url=None):
+def feed_stats(items,shows=None,relevant=None):
+    """只计算当前 RSS 快照，不把历史栏目或合集展开为单集。"""
+    shows=shows or {}
+    allowed=None if relevant is None else {item[0] for item in relevant}
+    hashes=set()
+    episodes=set()
+    titles=set()
+    ids=set()
+    links=filtered=unknown=empty=packs=0
+    notes=[]
+    for item in items:
+        title,found=item[:2]
+        links+=len(found)
+        duplicate=bool(found) and hashes.issuperset(found)
+        hashes.update(found)
+        part=series.parse(clean(title)) or series.collection(clean(title))
+        if not found:
+            empty+=1
+            note="无支持的资源链接"
+        elif allowed is not None and title not in allowed:
+            filtered+=1
+            note="被关键词规则过滤"
+        elif not part:
+            unknown+=1
+            note="标题未识别季集"
+        else:
+            sid,name,season,ep=part[:4]
+            sid=shows.get(sid,{}).get("alias",sid)
+            ids.add(sid)
+            show=shows.get(sid,{})
+            season=show.get("season",season)
+            key=("id",show["bangumi"]) if show.get("bangumi") else ("name",series.norm(show.get("name",name)))
+            titles.add(key)
+            if len(part)>4:
+                packs+=1
+                note="合集"
+            else:
+                pos=(key,season,ep)
+                note=f"S{season:02}E{ep:02}"+(" · 同集其他版本" if pos in episodes and not duplicate else "")
+                episodes.add(pos)
+        if len(notes)<10:notes.append(note+(" · 链接重复" if duplicate else ""))
+    return dict(unique=len(hashes),duplicates=links-len(hashes),titles=len(titles),episodes=len(episodes),
+                packs=packs,filtered=filtered,unknown=unknown,empty=empty,notes=notes,ids=sorted(ids))
+
+
+def probe(params, url=None, shows=None):
     start = time.monotonic()
     targets = []
     try:
@@ -382,12 +429,12 @@ def probe(params, url=None):
         else:
             url = feed_url(url.strip())
             raw = request(url, checked_proxy(params), timeout=8)
-            count = resources = 0
-            for _, found in entries(raw):
-                count += 1
-                resources += len(found)
+            items=list(entries(raw))
+            stats=feed_stats(items,shows)
             label = "蜜柑个人 RSS" if personal(url) else "订阅源"
-            detail = f"{label}可读取，{count} 条内容，筛选前识别到 {resources} 个资源链接。"
+            detail = (f"{label}可读取，{len(items)} 条内容，筛选前 {stats['unique']} 个不同资源链接"
+                      f"（重复 {stats['duplicates']} 个），识别出 {stats['episodes']} 个不同单集、{stats['titles']} 部作品。"
+                      f"合集 {stats['packs']} 条，未识别季集 {stats['unknown']} 条，无支持链接 {stats['empty']} 条。")
         status = "通过"
     except (RuntimeError, ValueError) as exc:
         status = "失败"
@@ -781,6 +828,8 @@ def execute(params, context, state):
     for x in shows.values():
         x["auto_stop"]=cfg["auto_stop"]
         if not cfg["inventory"] or not follow.verified(x):
+            follow.remember_stock(x)
+            x["stock_ok"]=False
             x.pop("inventory",None)
     if (not single or active) and cfg["inventory"] and connected(cfg) and shows:
         state["stock"]=check_inventory(media_get(cfg,3),state,min(deadline-3,time.monotonic()+5))
@@ -890,7 +939,7 @@ def execute(params, context, state):
                 seen = set(info.get("seen", []))
                 new = [clean(t) for t, _, k in items if "seen" in info and k not in seen]
                 info.update(name="蜜柑 · 我的订阅" if personal(feed) else channel(raw), count=len(items), checked=stamp(), error="", matched=0,
-                            latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
+                            stats=feed_stats(items,shows,relevant), latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
                             seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={}, unknown={}, packs={})
                 info["unparsed"]={}
                 if personal(feed):
@@ -1613,7 +1662,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
         cards.append(dict(id=key, personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
                           enabled=source["enabled"], manual=source.get("manual", False),
                           rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
-                          recent=c.get("recent",[]), error=c.get("error",""), new=c.get("new",0)))
+                          stats={k:v for k,v in c.get("stats",{}).items() if k!="ids"}, recent=c.get("recent",[]), error=c.get("error",""), new=c.get("new",0)))
     history = []
     for entry in state["history"][:20]:
         history.append(dict(time=entry["time"], text=entry["text"], sent=entry["sent"][:5], errors=entry["errors"], count=len(entry.get("details",[]))))
@@ -1625,13 +1674,27 @@ def dashboard(params, state, context, page=0, query="", mode=None):
                 card["failedHistory"]=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(card["id"],)).fetchone()[0]
     items=wall(state,params,context)
     totalShows=len(items)
+    recent_ids=set()
     for card in cards:
-        card["shows"]=sum(card["id"] in x["feeds"] for x in items)
+        linked=[x for x in items if card["id"] in x["feeds"]]
+        card["shows"]=len(linked)
+        stats=state["checks"].get(card["id"],{}).get("stats")
+        if stats:
+            book=state.get("series",{})
+            current={book.get(k,{}).get("alias",k) for k in stats["ids"]}
+            if card["enabled"]:recent_ids.update(current)
+            older=[x for x in linked if x["id"] not in current]
+            card["stats"].update(history=len(older),previous=[x["name"] for x in older[:3]])
+    retained=None
+    if recent_ids and all(c["stats"] and not c["error"] for c in cards if c["enabled"]):
+        retained=sum(x["id"] not in recent_ids and not x.get("archived") for x in items)
     today=state.get("today",{}) if state.get("update_day")==time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)) else {}
     for x in items:x["updates"]=today.get(x["id"],[])
     todayCount=sum(len(x["updates"]) for x in items)
-    stockReport=dict(verified=sum(bool(x["verified"]) for x in items),complete=sum(bool(x["verified"] and x["complete"]) for x in items),
-                     gaps=sum(len(x["gaps"]) for x in items if x["verified"]),unknown=sum(not x["verified"] for x in items))
+    known_counts=[x.get("summaryMissing",len(x.get("stockGaps",[]))) for x in items
+                  if "summaryMissing" in x or (x["verified"] and x.get("stock_reason")!="缺号字段待核实")]
+    stockReport=dict(known=len(known_counts),verified=sum(bool(x["verified"]) for x in items),complete=sum(bool(x["verified"] and x["complete"]) for x in items),
+                     gaps=sum(known_counts),unknown=sum(not x["verified"] for x in items))
     counts=dict(all=sum(not x.get("archived") for x in items),live=sum(not x["stopped"] and not x.get("ended") for x in items),
                 gaps=sum(bool(x["available"]) and not x["stopped"] for x in items),
                 paused=sum(bool(x["stopped"] or x.get("ended")) for x in items),
@@ -1669,9 +1732,9 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     page=min(max(0,page),max(0,(len(items)-1)//24))
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
-    return dict(lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+    return dict(lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
-                totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
+                retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
                 autoDisk=params.get("_auto",False), pinned=state.get("auto_disk",""), metadata=params.get("metadata",True),
                 target=params.get("target","none"), shares=params.get("shares",[]),
@@ -1811,7 +1874,7 @@ def page_action(action,payload,context):
                 state.pop("inventory_cache",None)
                 state["library"]=sid
                 for x in shows:
-                    for key in ("inventory","inventory_time","stock_ok"):x.pop(key,None)
+                    for key in ("inventory","inventory_time","stock_ok","last_stock","stock_reason","stock_summary"):x.pop(key,None)
         token=_batch_deadline.set(time.monotonic()+10)
         try:
             state["stock"]=check_inventory(get,state,time.monotonic()+7,force=not state.get("inventory_cache",{}).get("pending"))
@@ -2033,7 +2096,7 @@ def page_action(action,payload,context):
             return probe(params, payload["url"])
         for url in combined(params, state):
             if uid(url) == payload.get("id"):
-                return probe(params, url)
+                return probe(params, url,state.get("series"))
         raise ValueError("订阅已变更，请刷新状态后再试")
     if action == "status":
         return dashboard(params,state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],payload.get("mode",state.get("view",{}).get("mode","all")))
@@ -2075,7 +2138,7 @@ def page_action(action,payload,context):
         if action == "preview":
             raw = request(url, checked_proxy(params),timeout=8)
             items = list(entries(raw))
-            return dict(name="蜜柑 · 我的订阅" if personal(url) else channel(raw), personal=personal(url), count=len(items), links=sum(len(v) for _,v in items),
+            return dict(name="蜜柑 · 我的订阅" if personal(url) else channel(raw), personal=personal(url), count=len(items), links=len({key for _,v in items for key in v}),
                         examples=[clean(t) for t,_ in items[:5]], key=key,
                         globalFeed=urlsplit(url).hostname in MIKAN and urlsplit(url).path.lower().rstrip("/") == "/rss/classic")
         if payload.get("key") != key:
@@ -2495,7 +2558,19 @@ def wall(state,params,context):
             show["name"]=show["official"]
         show["verified"]=params.get("inventory",True) and follow.verified(show)
         show["stockRequired"]=params.get("inventory",True)
-        if not params.get("inventory",True) or time.time()-show.get("inventory_time",0)>21600:
+        summary=show.pop("stock_summary",None)
+        if (summary and show["stockRequired"] and summary["key"]==follow.identity(show)
+                and 0<=time.time()-summary["at"]<21600 and (not state.get("library") or summary["server"]==state["library"])):
+            show["summaryMissing"]=summary["count"]
+        last=show.pop("last_stock",None)
+        if show["stockRequired"] and not show["verified"]:
+            if show.get("stock_ok") and show.get("stock_key")==follow.identity(show):
+                last=dict(key=show["stock_key"],server=show.get("stock_server"),at=show.get("synced"),
+                          count=len(show.get("inventory",[])),missing=show.get("stock_missing",[]),
+                          known=show.get("stock_reason")!="缺号字段待核实")
+            if last and last["key"]==follow.identity(show) and (not state.get("library") or last["server"]==state["library"]):
+                show["previousStock"]={k:last[k] for k in ("at","count","missing","known")}
+        if not show["verified"]:
             show.pop("inventory",None)
         trace=verified.get(k,{})
         library=set(show.get("inventory",[])) if show["verified"] else set()
@@ -2524,9 +2599,9 @@ def wall(state,params,context):
         if len(destinations)>1:
             progress["gaps"]=sorted(set().union(*(set(g)-set(disks.get(disk,{}).get(k,())) for disk,g in progress["disk_gaps"].items()))-set(progress["pending_check"])-set(show.get("inventory",[])))
         if show["stockRequired"]:
-            progress["stockGaps"]=sorted(follow.missing(show))
-            if set(progress["stockGaps"])-set(progress["confirmed"]) or show.get("stock_reason")=="缺号字段待核实":progress["complete"]=False
-            progress["gaps"]=sorted(set(progress["stockGaps"])-waiting-set(show.get("ignored",[]))-set(progress["confirmed"]))
+            progress["stockGaps"]=sorted(follow.stock_gaps(show))
+            if progress["stockGaps"] or show.get("stock_reason")=="缺号字段待核实":progress["complete"]=False
+            progress["gaps"]=sorted(follow.missing(show)-waiting-set(show.get("ignored",[]))-set(progress["confirmed"]))
             for disk in progress["disk_gaps"]:
                 progress["disk_gaps"][disk]=list(progress["gaps"])
         busy=set(progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"])

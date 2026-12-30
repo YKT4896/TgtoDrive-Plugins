@@ -38,6 +38,7 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='task_change'){window.changed=p.op;return s}
  if(a==='providers')return {drives:[{id:'123',path:'/Video',ready:true},{id:'115',ready:false}]};
  if(a==='connect'){s.wizard=true;s.connected=true;s.targets=p.targets;s.target=p.targets[0]}
+ if(a==='verify_stock'){window.verified=(window.verified||0)+1;return s}
  if(a==='scan'){
  if(window.freeze)await new Promise(resolve=>window.thaw=resolve);
  s.wall=[{id:'show',name:'星海',season:1,latest:3,sent:[1],gaps:[2,3],available:[2]}];
@@ -92,15 +93,19 @@ assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
 assert((await page.textContent('#summary')).includes('6 小时'));
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
 await page.locator('#extras summary').click();await click('新手设置');await click('一键自检');await page.getByLabel('脱敏诊断信息').waitFor();
+await page.locator('#panel .diagnosis').getByText('本体可访问').waitFor();
+assert(await page.locator('#refresh').isHidden());
 await click('关闭面板');await click('保存位置');await click('打开设置');
-await page.evaluate(()=>window.demo.connected=true);await click('刷新状态');await click('保存位置');
+await page.evaluate(()=>window.demo.connected=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('保存位置');
 assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
 await click('保存设置');await page.locator('#moreOptions summary').click();await page.locator('#locations').getByText(/Video/).waitFor();
 await click('＋ 添加第一个订阅');await page.fill('#url','https://example.org/rss');await click('测试此链接');
 await page.locator('#single').getByText('已读取订阅').waitFor();
 await click('预览内容');await click('确认添加');await page.locator('.cover').first().waitFor();await click('我的订阅');
 await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');
-await click('立即检查');await click('追更墙');await page.locator('.cover').click();
+await click('同步订阅');await page.waitForFunction(()=>window.verified>0);
+assert(!await page.evaluate(()=>window.sent));
+await click('追更墙');await page.locator('.cover').click();
 await page.getByLabel('第 2 集 可补集').click();await click('查看版本');await page.getByText('偏好推荐').waitFor();
 await click('剧集管理');await page.getByLabel('第 3 集 暂无合适资源').click();await click('标记已拥有');
 assert.deepStrictEqual(await page.evaluate(()=>window.marked),[3]);
@@ -115,7 +120,7 @@ await page.evaluate(()=>{
  s.wallCount=s.totalShows=7;s.unknownCount=3;s.metadata=true;
  if(innerWidth>=1500)document.querySelector("main").classList.add("dark");if(innerWidth>=1500)document.documentElement.style.cssText='--ttd-bg:#111b2b;--ttd-text:#ebf1fa;--ttd-sub:#b1bfd2;--ttd-border:#314054';
 });
-await click('刷新状态');await page.locator('.showCard').nth(7).waitFor();
+await page.evaluate(()=>document.querySelector('#refresh').onclick());await page.locator('.showCard').nth(7).waitFor();
 const layout=await page.evaluate(()=>[document.querySelector('#list').clientWidth/innerWidth,getComputedStyle(document.querySelector('#list')).gridTemplateColumns.split(' ').length,document.documentElement.scrollWidth]);
 assert(layout[0]>.90&&layout[2]<=width,layout);
 if(width>=1500)assert.strictEqual(layout[1],8);
@@ -151,25 +156,31 @@ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)
 await click('暂停');await click('恢复');await click('运行记录');await click('我的订阅');
 await click('设置');assert(await page.evaluate(()=>window.opened));
 assert(!await page.evaluate(()=>window.sent));
-await page.evaluate(()=>window.demo.active=true);await click('刷新状态');await click('追更墙');
-await click('立即检查');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('仅检查资源'));
+await page.evaluate(()=>window.demo.active=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('追更墙');
+await click('同步订阅');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
 assert(!await page.evaluate(()=>window.sent));
 const [send,scan]=await Promise.all(['#sendNow','#all'].map(sel=>page.locator(sel).boundingBox()));
 assert(send.x+send.width<=scan.x && Math.abs(send.y-scan.y)<12);
-await page.evaluate(()=>window.demo.active=false);
+await page.evaluate(()=>{
+ Object.assign(window.demo.wall[0],{latest:12,stockRequired:true,verified:true,inventory:[12],stockGaps:Array.from({length:11},(_,i)=>i+1),unconfirmed:[1,2]});
+ window.demo.active=false
+});
+await click('追更墙');
+await page.locator('.cover').getByText(/S01 已入库 1 集 · 缺 11 集（1-11）/).waitFor();
+await page.locator('.cover').getByText(/转存任务 · 2 集/).waitFor();
 await page.evaluate(()=>window.freeze=true);
-await click('立即检查并转存');await page.waitForFunction(()=>window.thaw);
+await click('检查并转存');await page.waitForFunction(()=>window.thaw);
 await click('暂停');await page.evaluate(()=>{window.freeze=false;window.thaw()});
 await click('继续');await page.waitForFunction(()=>window.sent===1);
 await page.waitForFunction(()=>document.querySelector('#controls').hidden);
 await page.evaluate(()=>{window.freeze=true;window.thaw=null});
-await click('立即检查并转存');await page.waitForFunction(()=>window.thaw);
+await click('检查并转存');await page.waitForFunction(()=>window.thaw);
 await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;window.thaw()});
 await page.waitForFunction(()=>!document.querySelector('#all').disabled);
 assert.strictEqual(await page.evaluate(()=>window.sent),1);
 assert(await page.evaluate(()=>!window.demo.active));
 await page.evaluate(()=>{window.demo.cards[0].personal=true});
-await click('刷新状态');await click('我的订阅');await click('导入已有订阅');
+await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('我的订阅');await click('导入已有订阅');
 await page.locator('#panelBody textarea').fill('https://mikanani.me/Home/Bangumi/3887\\nhttps://mikanani.me/RSS/Bangumi?bangumiId=3887\\nhttps://mikanime.tv/Home/Bangumi/4110\\nhttps://invalid.example/Home/Bangumi/122'.replaceAll('\\n','\n'));
 await click('开始导入');await page.locator('#panelBody').getByText('新增 2 部 · 已有 0 部 · 失败 0 部',{exact:true}).waitFor();
 assert.deepStrictEqual(await page.evaluate(()=>window.imported),['3887','4110']);

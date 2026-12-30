@@ -187,13 +187,17 @@ def verified(show):
             and show.get("stock_key")==identity(show))
 
 
-def missing(show):
-    if not verified(show) or show.get("stock_block") or "stock_missing" not in show:
+def stock_gaps(show):
+    if not verified(show) or "stock_missing" not in show:
         return set()
     result=set(show["stock_missing"])
     if 0<=time.time()-show.get("comparison_at",0)<21600:
         result.update(show.get("official_missing",[]))
     return result-set(show.get("inventory",[]))
+
+
+def missing(show):
+    return set() if show.get("stock_block") else stock_gaps(show)
 
 
 def numbers(values,offset):
@@ -236,17 +240,17 @@ def candidates(get,query,selected,deadline):
     for page in range(1,501):
         if time.monotonic()>=deadline:raise ValueError("库存查询超时，请稍后重试")
         args=dict(page=page,page_size=100)
-        if token:args["inventory_token"]=json.dumps(token)
         data=get(root+"/works?"+urlencode(args))
         if not token:token=data.get("inventory_token")
         if not token or data.get("inventory_token")!=token or data.get("indexing") or data.get("error"):
             raise ValueError("库存已变化或正在同步，请稍后重试")
-        for row in data["items"]:
+        rows=data.get("items",data.get("works"))
+        for row in rows:
             item=work(row)
             if item and row.get("status")!="conflict" and any(query in name for name in item["names"]):
                 hits.append(dict(tmdb=item["tmdb"],title=item["title"],year=item["year"]))
         pages=(data.get("pagination") or {}).get("pages") or data.get("pages")
-        if len(hits)>=30 or (pages and page>=int(pages)) or (not pages and len(data["items"])<100):break
+        if len(hits)>=30 or (pages and page>=int(pages)) or (not pages and len(rows)<100):break
     return hits[:30]
 
 
@@ -260,6 +264,41 @@ def work(row):
                                         mikan_aliases=aliases if isinstance(aliases,list) else []))))
 
 
+def season_counts(row):
+    # TTD 作品摘要只作展示。没有完整集号时，绝不按数量生成补集任务。
+    data=row.get("seasons")
+    result={}
+    if isinstance(data,list):
+        data={str(v.get("season",v.get("season_number"))):v for v in data if isinstance(v,dict)}
+    if isinstance(data,dict):
+        for key,v in data.items():
+            if not isinstance(v,dict) or not str(key).isdigit():continue
+            count=v.get("missing_count")
+            if count is None:
+                a,b=v.get("prefix_missing_count"),v.get("internal_missing_count")
+                if type(a)==type(b)==int and min(a,b)>=0:count=a+b
+            if type(count)==int and 0<=count<=10000:result[str(key)]=count
+    return result
+
+
+def remember_stock(x):
+    if x.get("stock_ok") and x.get("stock_key")==identity(x) and "inventory" in x:
+        x["last_stock"]=dict(key=identity(x),server=x.get("stock_server"),at=x.get("synced"),
+                             count=len(x["inventory"]),missing=x.get("stock_missing",[]),
+                             known=x.get("stock_reason")!="缺号字段待核实")
+
+
+def diagnosis(stage,exc):
+    # 只输出固定标签和状态码，不回显异常中的地址、令牌或响应内容。
+    http=re.search(r"HTTP ([1-5][0-9]{2})",str(exc))
+    if http:reason="HTTP "+http[1]
+    elif isinstance(exc,TimeoutError) or "超时" in str(exc) or "时间不足" in str(exc):reason="读取超时"
+    elif "4 MiB" in str(exc):reason="响应超过 4 MiB"
+    elif isinstance(exc,(RuntimeError,OSError)):reason="接口未返回有效结果"
+    else:reason="字段格式异常"
+    return stage+" · "+reason
+
+
 def inventory(get,shows,deadline,selected="",cache=None,force=False):
     # 只跨请求复用同一服务器、同一索引版本、同一组 TMDB 的作品定位结果。
     if cache is None:cache={}
@@ -271,10 +310,16 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
         else:unmatched.append((x,names(x)))
     wanted=set().union(*(keys for _,keys in unmatched))
     cache["pending"]=False
+    stage="库存服务器"
+    def clear(x):
+        remember_stock(x)
+        x.pop("stock_summary",None)
+        x["stock_ok"]=False
+        x.pop("inventory",None)
+        x.pop("stock_reason",None)
     def invalidate(message):
         for x in shows:
-            x["stock_ok"]=False
-            x.pop("inventory",None)
+            clear(x)
         cache.clear()
         return message
     def pending(message):
@@ -289,9 +334,12 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
         sid=server_id(server)
         ts=synced(server)
         if server.get("indexing"):return invalidate("Emby 库存同步中，暂缓补旧集")
-        if not 0<=time.time()-ts<21600:return invalidate("库存过期或同步时间未知，请到「影视发现 → 库存管理」同步 Emby")
+        fresh=0<=time.time()-ts<21600
+        if not fresh:
+            return invalidate("库存已过期或同步时间未知，请在 TTD 库存管理同步")
         if not active:return invalidate("等待匹配番剧")
         root="/api/media/inventory/servers/"+quote(sid,safe="")
+        stage="库存作品第 1 页"
         first=get(root+"/works?"+urlencode(dict(page=1,page_size=100)))
         token=first.get("inventory_token")
         if not isinstance(token,list) or not token:return invalidate("库存版本未知，暂缓补旧集")
@@ -306,9 +354,11 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
             page=cache["page"]
             if page>500:return invalidate("库存过大，未完成核对")
             if page>1 and time.monotonic()>=deadline:return pending("库存未查完，下次从第 %s 页继续"%page)
-            result=first if page==1 else get(root+"/works?"+urlencode(dict(page=page,page_size=100,inventory_token=json.dumps(token))))
+            stage=f"库存作品第 {page} 页"
+            result=first if page==1 else get(root+"/works?"+urlencode(dict(page=page,page_size=100)))
             if result.get("indexing") or result.get("error") or result.get("code")=="SELECTION_CHANGED" or result.get("inventory_token")!=token:return invalidate(changed)
-            rows=result["items"]
+            rows=result.get("items",result.get("works"))
+            if not isinstance(rows,list):return invalidate(stage+" · 未找到作品列表，请检查 TTD 版本")
             for row in rows:
                 item=work(row)
                 if not item:continue
@@ -317,8 +367,9 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                 if tid in hits or row.get("status")=="conflict":hits[tid]=dict(conflict=True,names=list(set((hits.get(tid) or {}).get("names",[])+item["names"])))
                 else:
                     hits[tid]={k:row.get(k) for k in ("key","status","protected","is_protected","manually_completed")}
-                    hits[tid].update(item)
-                    hits[tid]["compared"]=(row.get("comparison") or {}).get("state")=="success"
+                    hits[tid].update(item,counts=season_counts(row))
+                    comparison=row.get("comparison")
+                    hits[tid]["compared"]=isinstance(comparison,dict) and comparison.get("state")=="success"
             pages=(result.get("pagination") or {}).get("pages") or result.get("pages")
             cache["page"]=0 if (pages and page>=int(pages)) or (not pages and len(rows)<100) else page+1
         for x,keys in unmatched:
@@ -333,9 +384,14 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
             targets.setdefault(item["tmdb"],[]).append(x)
         cache["signature"]=[sid,ts,token,sorted(targets),sorted(set().union(*(keys for x,keys in unmatched if not x.get("tmdb"))))]
         matched=unknown=0
+        failures=[]
         for tid,group in targets.items():
             row=hits.get(tid)
-            if not row or row.get("conflict"):continue
+            if not row or row.get("conflict"):
+                for x in group:
+                    clear(x)
+                    x["stock_reason"]="库存编号冲突" if row else "库存中未找到该编号"
+                continue
             for x in group:
                 if verified(x) and x.get("stock_server")==sid and x.get("stock_generation")==cache["at"] and "stock_missing" in x:
                     if x.get("stock_reason")=="缺号字段待核实":unknown+=1
@@ -346,32 +402,57 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                 offset=x.get("offset",0)
                 args=dict(key=row["key"],season=season)
                 if isinstance(token,list):args["inventory_token"]=json.dumps(token)
-                gaps=get(root+"/gaps?"+urlencode(args))
-                if gaps.get("error") or gaps.get("code")=="SELECTION_CHANGED" or gaps.get("inventory_token",token)!=token:return invalidate(changed)
-                if str(gaps.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
-                if str(gaps.get("season",season))!=str(season):continue
-                present=numbers(gaps.get("present"),offset)
-                local=numbers(gaps.get("missing",[]),offset)
-                extra=set()
-                checked=0
-                status=row.get("status")
-                blocked=bool(row.get("manually_completed") or row.get("protected") or row.get("is_protected"))
-                if not blocked and (status=="official_missing" or row.get("compared")):
-                    if time.monotonic()>=deadline:return pending("仅核对部分库存，等待官方已播对照")
-                    detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
-                    if detail.get("error") or detail.get("code")=="SELECTION_CHANGED" or detail.get("inventory_token",token)!=token:return invalidate(changed)
-                    if str(detail.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
-                    blocked=bool(detail.get("manually_completed") or detail.get("protected") or detail.get("is_protected"))
-                    extra,checked=official(detail,season,offset,token)
-                if not present and not extra:continue
-                if not present:local=set()
-                if "missing" not in gaps and not extra:unknown+=1
-                x.update(stock_server=sid,stock_key=identity(x),synced=ts,stock_ok=True,stock_generation=cache["at"],
-                         inventory=sorted(present),inventory_time=time.time(),stock_missing=sorted(local-present),
-                         official_missing=sorted(extra-present),comparison_at=checked,stock_block=blocked,
-                         stock_reason="库存已保护或手动完结" if blocked else "缺号字段待核实" if "missing" not in gaps and not extra else "")
-                matched+=1
+                def summary():
+                    count=row.get("counts",{}).get(str(season))
+                    if count is not None and not offset:
+                        x["stock_summary"]=dict(key=identity(x),count=count,at=ts,server=sid)
+                stage=f"S{season:02} 季集缺号"
+                try:
+                    gaps=get(root+"/gaps?"+urlencode(args))
+                    if gaps.get("error") or gaps.get("code")=="SELECTION_CHANGED" or gaps.get("inventory_token",token)!=token:return invalidate(changed)
+                    if str(gaps.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
+                    if str(gaps.get("season",season))!=str(season):raise ValueError()
+                    for name in ("present","missing"):
+                        if name not in gaps and name+"_episodes" in gaps:gaps[name]=gaps[name+"_episodes"]
+                    if "present" not in gaps:
+                        stage+="（缺 present）"
+                        raise KeyError("present")
+                    present=numbers(gaps.get("present"),offset)
+                    local=numbers(gaps.get("missing",[]),offset)
+                    extra=set()
+                    checked=0
+                    status=row.get("status")
+                    blocked=bool(row.get("manually_completed") or row.get("protected") or row.get("is_protected"))
+                    if not blocked and (status=="official_missing" or row.get("compared")):
+                        if time.monotonic()>=deadline:return pending("仅核对部分库存，等待官方已播对照")
+                        stage="已播对照详情"
+                        detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
+                        if detail.get("error") or detail.get("code")=="SELECTION_CHANGED" or detail.get("inventory_token",token)!=token:return invalidate(changed)
+                        if str(detail.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
+                        blocked=bool(detail.get("manually_completed") or detail.get("protected") or detail.get("is_protected"))
+                        extra,checked=official(detail,season,offset,token)
+                    if not present and not extra:
+                        clear(x)
+                        summary()
+                        x["stock_reason"]="本季暂无入库集号"
+                        continue
+                    if not present:local=set()
+                    if "missing" not in gaps and not extra:unknown+=1
+                    x.update(stock_server=sid,stock_key=identity(x),synced=ts,stock_ok=True,stock_generation=cache["at"],
+                             inventory=sorted(present),inventory_time=time.time(),stock_missing=sorted(local-present),
+                             official_missing=sorted(extra-present),comparison_at=checked,stock_block=blocked,
+                             stock_reason="库存已保护或手动完结" if blocked else "缺号字段待核实" if "missing" not in gaps and not extra else "")
+                    matched+=1
+                    x.pop("last_stock",None)
+                    x.pop("stock_summary",None)
+                    if "missing" not in gaps:summary()
+                except ERRORS+(OSError,) as exc:
+                    clear(x)
+                    summary()
+                    x["stock_reason"]=diagnosis(stage,exc)
+                    failures.append(x["stock_reason"])
+        if failures:return f"已核对 {matched} 季，{len(failures)} 季失败 · "+failures[0]+"，失败季暂停补集"
         if unknown:return f"已读取 {matched} 季，其中 {unknown} 季缺号字段待核实，暂缓补集"
         return f"Emby 已核对 {matched} 季" if matched else "未匹配到库存，请核对番剧和季号"
-    except ERRORS+(OSError,):
-        return invalidate("库存暂不可用，已暂停自动补旧集")
+    except ERRORS+(OSError,) as exc:
+        return invalidate(diagnosis(stage,exc)+"，请检查 TTD 库存管理与 OpenAPI 权限，已暂停自动补旧集")
