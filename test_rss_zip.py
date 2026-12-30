@@ -85,7 +85,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.11")
+        self.assertEqual(manifest["version"],"0.1.12")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -856,11 +856,36 @@ class Test(unittest.TestCase):
         with patch.object(m.time,"time",return_value=later):
             self.assertEqual(self.go(backfill=True,mode="wait")["accepted"],1)
 
+    def test_default_4k_upgrade(self):
+        self.episodic("星海 - 01 [1080P] [简中]")
+        self.assertEqual(self.go(backfill=True)["accepted"],1)
+        self.episodic("星海 - 01 [1080P] [简中]","星海 - 01 [4K] [简中]")
+        self.assertEqual(self.go()["accepted"],1)
+        self.assertTrue(self.srv.calls[-1][1]["link"].endswith("2"))
+        self.episodic("星海 - 01 [1080P] [简中]","星海 - 01 [4K] [简中]","星海 - 01 [1080P] [简中] HEVC")
+        self.assertEqual(self.go()["accepted"],0)
+
+    def test_internal_vs_full(self):
+        self.episodic(*["星海 - %02d 1080P"%i for i in range(1,9)])
+        def get(path):
+            if path.endswith("/servers"):return {"servers":[{"id":5,"last_sync_at":__import__("time").time()}]}
+            if "/works?" in path:return {"items":[{"key":"tv:42","tmdb_id":42,"title":"星海"}],"inventory_token":["demo"]}
+            if "/gaps?" in path:return dict(present=[1,3,5],missing=[2,4,6,7,8])
+            return {}
+        with patch.object(m,"media_get",return_value=get):
+            self.act("scan",id=self.key)
+            self.assertEqual(self.go(fill_gaps=False)["accepted"],0)
+            self.assertEqual(self.go()["accepted"],2)
+            self.assertEqual({v["link"][-1] for _,v in self.srv.calls},{"2","4"})
+            self.assertEqual(self.go()["accepted"],0)
+            self.assertEqual(self.go(auto_fill=True)["accepted"],3)
+            self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+
     def test_upgrade_only_better(self):
         self.episodic("星海 - 01 [720P]")
         self.assertEqual(self.go(backfill=True)["accepted"],1)
         self.episodic("星海 - 01 [720P]","星海 - 01 [1080P]")
-        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(upgrade=False)["accepted"],0)
         self.assertEqual(self.go(upgrade=True)["accepted"],1)
         self.episodic("星海 - 01 [720P]","星海 - 01 [1080P]","星海 - 01 [480P]")
         self.assertEqual(self.go(upgrade=True)["accepted"],0)

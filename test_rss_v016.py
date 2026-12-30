@@ -419,6 +419,55 @@ class Verification(unittest.TestCase):
         p.save_state(self.state,self.ctx)
         self.assertEqual(self.act("status",mode="today")["todayCount"],1)
 
+    def test_auto_stock_when_idle(self):
+        def get(path):
+            if "/gaps?" in path:return dict(present=[1,3],missing=[2],season=1)
+            return self.get(path)
+        params=dict(self.ctx["params"],interval="3",inventory=True,auto_fill=False,fill_gaps=False)
+        fid=p.uid(self.feed)
+        self.state.update(last_interval=3,last_tick=int((time.time()+28800)//10800),checks={fid:dict(episodes={"s":[1,2,3]})})
+        with patch.object(p,"media_get",return_value=get):
+            for fill in (False,True):
+                params["auto_fill"]=fill
+                p.save_state(self.state,self.ctx)
+                result=p.run_cycle(params,self.ctx)
+                saved=p.load_state(self.ctx)
+                self.assertEqual(result["accepted"],0)
+                self.assertEqual(follow.missing(saved["series"]["s"]),{2})
+                self.assertEqual(saved.get("feed_queue",[]),[fid] if fill else [])
+
+    def test_recommended_defaults(self):
+        d=p.defaults()
+        self.assertTrue(d["active"] and d["rss_enabled"] and d["inventory"])
+        self.assertFalse(d["auto_fill"] or d["feeds"])
+        self.assertTrue(d["fill_gaps"] and d["upgrade"])
+        self.assertEqual((d["interval"],d["video_codec"]),("6","H265"))
+        self.assertFalse(p.combined(dict(self.ctx["params"],rss_enabled=False),self.state))
+        self.assertTrue(p.combined(self.ctx["params"],self.state))
+
+    def test_default_holes_protection(self):
+        def get(path):
+            if "/gaps?" in path:return dict(present=[3,5,7],missing=[1,2,4,6,8])
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertEqual(p.internal_gaps(self.show,p.defaults()),{4,6})
+        self.show["ignored"]=[4]
+        self.assertEqual(p.internal_gaps(self.show,p.defaults()),{6})
+        self.show["stock_block"]=True
+        self.assertFalse(p.auto_fill(self.show,p.defaults()))
+        self.show.update(stock_block=False,inventory_time=0)
+        self.assertFalse(p.auto_fill(self.show,p.defaults()))
+
+    def test_paused_rules(self):
+        self.state["sources"]={k:dict(url="https://example.org/"+k,enabled=False) for k in ("a","b")}
+        p.save_state(self.state,self.ctx)
+        response=p.handle_page_action("rules",dict(ids=["a","b"],quality="720",advanced={"video_codec":"H265"},brief=True),self.ctx)
+        self.assertEqual(response["changedRules"],["a","b"])
+        saved=p.load_state(self.ctx)
+        self.assertEqual(saved["rules"]["a"]["video_codec"],"H265")
+        self.assertEqual(saved["rules"]["b"]["quality"],"720")
+        self.assertFalse(saved["sources"]["a"]["enabled"])
+
     def test_fields(self):
         m=p.manifest()
         def names(nodes):

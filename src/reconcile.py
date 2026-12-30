@@ -129,8 +129,8 @@ def tasks(context):
         return {key:json.loads(body) for key,body in db.execute("SELECT id,body FROM handoff ORDER BY updated DESC")}
 
 
-def sync_failures(context):
-    failed=[(t["id"],) for t in tasks(context).values() if t["phase"] in FAILED]
+def sync_failures(context,known=None):
+    failed=[(t["id"],) for t in (known if known is not None else tasks(context)).values() if t["phase"] in FAILED]
     if failed and jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db,db:
             db.executemany("UPDATE jobs SET status='failed',ticket=NULL WHERE id=? AND status IN ('done','hold')",failed)
@@ -141,9 +141,9 @@ def position(t,shows):
     return shows.get(sid,{}).get("alias",sid),t["ep"]
 
 
-def index(context,shows):
+def index(context,shows,known=None):
     result={}
-    for t in tasks(context).values():
+    for t in (known if known is not None else tasks(context)).values():
         sid,ep=position(t,shows)
         if not sid or t["phase"] in TERMINAL:
             continue
@@ -157,7 +157,7 @@ def index(context,shows):
     return result
 
 
-def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive=""):
+def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30):
     shows=state.get("series",{})
     rows=[]
     known=tasks(context)
@@ -206,11 +206,15 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     for r in rows:
         r["done"]=not r["issue"] and r["phase"] in ("已入库","库存已确认","已换源","已归档")
         r["hidden"]=r["done"] and r["id"] in hidden
+        r["orphan"]=r["sid"] not in shows
         r["name"]=shows.get(r["sid"],{}).get("name","")
         events=r.get("events",[])
         r["stalled"]=bool(events and not r["done"] and time.time()-events[-1][0]>86400)
     rows=[r for r in rows if r["hidden"]==(category=="hidden")]
     rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["ignored"]))
+    if category=="orphan":
+        rows=[r for r in rows if r["orphan"]]
+        category=None
     if category in ("hidden","failed","stalled","checkable","organize_failed"):
         rows=[r for r in rows if {"hidden":r["hidden"],"failed":r["phase"] in FAILED,"stalled":r["stalled"],"checkable":r.get("checkable"),"organize_failed":r["phase"]=="整理失败"}[category]]
         category=None
@@ -226,7 +230,69 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     if issues:
         rows=[r for r in rows if r["issue"]]
     if all_ids:return {r["id"] for r in rows}
-    return dict(rows=rows[offset:offset+30],count=len(rows),issues=bad,offset=offset)
+    if compact:
+        fields=("id","phase","orphan","done","issue","hidden","checkable","sid","ep","ignored")
+        def short(r):
+            v={k:r[k] for k in fields if k in r}
+            if r.get("events"):v["events"]=[r["events"][-1][:1]]
+            return v
+        return dict(rows=[short(r) for r in rows[offset:offset+500]],count=len(rows),issues=bad,offset=offset)
+    return dict(rows=rows[offset:offset+limit],count=len(rows),issues=bad,offset=offset)
+
+
+def delete_records(context,state,payload):
+    """本地双库同一事务，保留去重标识。未完成的移交须明确停止跟踪。"""
+    import hashlib
+    ids=payload.get("ids")
+    if not isinstance(ids,list) or not 1<=len(ids)<=500 or any(not isinstance(i,str) or not i for i in ids):
+        raise ValueError("请选择 1 至 500 条任务")
+    ids=list(dict.fromkeys(ids))
+    ledger=Path(context["data_dir"])/"handoff.sqlite3"
+    if not jobs_path(context).exists():raise ValueError("任务已变化，请刷新")
+    with closing(sqlite3.connect(jobs_path(context),timeout=2)) as db,db:
+        if ledger.exists():db.execute("ATTACH DATABASE ? AS stage",(str(ledger),))
+        db.execute("BEGIN IMMEDIATE")
+        tables={t for t, in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+        staged=ledger.exists() and db.execute("SELECT 1 FROM stage.sqlite_master WHERE name='handoff'").fetchone()
+        plan=[]
+        protected=0
+        stopped=0
+        for key in ids:
+            job=db.execute("SELECT status,title,ticket FROM jobs WHERE id=?",(key,)).fetchone() if "jobs" in tables else None
+            row=db.execute("SELECT phase,updated,body FROM stage.handoff WHERE id=?",(key,)).fetchone() if staged else None
+            if not job and not row:raise ValueError("任务已变化，请刷新后重选")
+            if row and (row[0] not in TERMINAL|ARCHIVE or row[0]=="移交待核对"):
+                # 下载尚未结束时不能丢掉文件跟踪。异常移交允许显式解除。
+                if row[0] not in ("待移交","移交待核对","改名待核对","待改名") or not json.loads(row[2]).get("note"):
+                    protected+=1
+                    continue
+                stopped+=1
+            plan.append((key,job,row))
+        token=hashlib.sha256(json.dumps([ids,plan,protected]).encode()).hexdigest()
+        if payload.get("confirmed") is not True:
+            return dict(token=token,count=len(plan),protected=protected,stopped=stopped)
+        if token!=payload.get("token"):raise ValueError("任务状态已变化，请重新预览")
+        if stopped and payload.get("stopTracking") is not True:raise ValueError("请确认停止跟踪异常移交")
+        db.execute("CREATE TABLE IF NOT EXISTS dedup(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,disk TEXT)")
+        shows=state.get("series",{})
+        for key,job,row in plan:
+            part=series.parse(job[1]) if job else None
+            task=json.loads(row[2]) if row else {}
+            sid=task.get("sid") or (part[0] if part else None)
+            sid=shows.get(sid,{}).get("alias",sid)
+            ep=task.get("ep") or (part[3] if part else None)
+            disk=key.rsplit(":",1)[-1]
+            if "job_targets" in tables:
+                dest=db.execute("SELECT provider FROM job_targets WHERE id=?",(key,)).fetchone()
+                if dest:disk=dest[0]
+            if job and job[0] not in ("done","hold"):sid=ep=None
+            db.execute("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)",(key,sid,ep,disk))
+            if row:db.execute("DELETE FROM stage.handoff WHERE id=?",(key,))
+            for table in ("jobs","selection","job_targets","rejected"):
+                if table in tables:db.execute("DELETE FROM "+table+" WHERE id=?",(key,))
+        deleted={r[0] for r in plan}
+        state["hidden_jobs"]=[k for k in state.get("hidden_jobs",[]) if k not in deleted]
+        return dict(deleted=len(plan),protected=protected)
 
 
 def manage(context,state,ids,op,confirmed,partial=False):

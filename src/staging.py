@@ -192,10 +192,10 @@ def validate(c,settings):
 def setup(c,stage,target):
     dest=location(c,ident(target))
     if stage=="auto":
-        separate("/RSS追更暂存",dest["path"])
-        if any(n=="RSS追更暂存" for _,n,_ in listing(c,"0")):
+        separate("/番剧中转",dest["path"])
+        if any(n=="番剧中转" for _,n,_ in listing(c,"0")):
             raise ValueError("已有同名目录，请在暂存位置选择该目录复用")
-        stage=create(c,"0","RSS追更暂存")
+        stage=create(c,"0","番剧中转")
     src=location(c,ident(stage))
     separate(src["path"],dest["path"])
     return dict(stage=src,target=dest,account=account(c),enabled=True)
@@ -344,9 +344,12 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False):
         t["note"]="115 已受理移动，目标文件待核对，可能已被 TTD 整理"
 
 
-def poll(c,context,deadline,verify=None):
+def poll(c,context,deadline,verify=None,force=False):
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
+        now=time.time()
+        tasks=[t for t in tasks if force or t.get("retry_after",0)<=now]
+        tasks.sort(key=lambda t:bool(t.get("errors")))
         completed={}
         needed={t["hash"] for t in tasks if t["phase"] in ("下载中","提交待核对","下载待核对")}
         if any(t["phase"] in ("下载中","提交待核对","下载待核对") for t in tasks):
@@ -362,8 +365,10 @@ def poll(c,context,deadline,verify=None):
             if time.monotonic()>=deadline or control.blocked(context):
                 break
             t["note"]=""
+            failed=True
             try:
                 advance(c,db,t,completed,verify,lambda:control.blocked(context))
+                failed=False
             except (ValueError,RuntimeError) as exc:
                 tb=exc.__traceback__
                 while tb.tb_next:
@@ -371,5 +376,11 @@ def poll(c,context,deadline,verify=None):
                 t["note"]=str(exc) if tb.tb_frame.f_code.co_filename==__file__ and not str(exc).isascii() else "暂未完成，请核对授权、目录和文件"
             except Exception:
                 t["note"]="115 操作待核对"
+            if failed:
+                t["errors"]=min(6,t.get("errors",0)+1)
+                t["retry_after"]=time.time()+min(3600,120*2**(t["errors"]-1))
+            else:
+                t.pop("retry_after",None)
+                t.pop("errors",None)
             put(db,t,t["phase"])
 

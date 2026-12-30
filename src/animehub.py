@@ -20,7 +20,8 @@ def parallel(fn, jobs, workers=4):
 
 
 PRESETS = {
-    "daily": dict(quality="1080", subtitle="sc", mode="smart", video_codec="any"),
+    "daily": dict(quality="1080", subtitle="sc", mode="smart", video_codec="H265",subtype="hard",skip_raw=True),
+    "fast": dict(mode="smart",_fast=True),
     "quality": dict(quality="2160", video_codec="H265", mode="smart"),
     "small": dict(quality="720", mode="smart", _small=True),
 }

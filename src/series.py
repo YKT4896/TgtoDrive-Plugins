@@ -1,4 +1,5 @@
 """RSS 剧集解析、候选排序及追更记录。"""
+from functools import lru_cache
 import hashlib
 import time
 import re
@@ -15,6 +16,7 @@ def norm(text):
     return re.sub(r"[\s._·:!「」\-]+", "", unicodedata.normalize("NFKC", text).casefold())
 
 
+@lru_cache(maxsize=4096)
 def parse(title):
     text = unicodedata.normalize("NFKC", title).replace("【","[").replace("】","]")
     text = text.replace("–","-").replace("—","-")
@@ -115,6 +117,24 @@ def remember(state, info, title):
     return key,ep
 
 
+def by_provider(db,book,providers):
+    all_done,pending={},set()
+    disks={d:{} for d in providers}
+    targets=dict(db.execute("SELECT id,provider FROM job_targets")) if db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone() else {}
+    for jid,title,status in db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold')"):
+        part=parse(title)
+        if not part:continue
+        sid=book.get(part[0],{}).get("alias",part[0])
+        if status=="hold":
+            pending.add((sid,part[3]))
+            continue
+        all_done.setdefault(sid,set()).add(part[3])
+        dest=targets.get(jid,jid.rsplit(":",1)[-1])
+        for disk,episodes in disks.items():
+            if dest in (disk,"share"):episodes.setdefault(sid,set()).add(part[3])
+    return (all_done,pending),disks
+
+
 def submitted(db,book,disk=None):
     done, pending = {}, set()
     if db is not None:
@@ -130,6 +150,10 @@ def submitted(db,book,disk=None):
                     done.setdefault(key,set()).add(ep)
                 else:
                     pending.add((key,ep))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='dedup'").fetchone():
+            for sid,ep,dest in db.execute("SELECT sid,ep,disk FROM dedup WHERE sid IS NOT NULL"):
+                if not disk or disk==dest or dest=="share":
+                    pending.add((book.get(sid,{}).get("alias",sid),ep))
     return done,pending
 
 

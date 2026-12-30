@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "name": "番剧追更",
   "timeout": 280,
   "description": "按季度和播出日发现番剧，添加资源站官网即可试搜。按偏好选源、核对 TTD 库存并转存，兼容旧 RSS。",
@@ -93,6 +93,13 @@
       "help": "每行一个 HTTPS 搜索 RSS，最多两个。启用后会将所追片名发送给这些站点，只合并同名同季的磁链。"
     },
     {
+      "name": "rss_enabled",
+      "label": "启用备用 RSS 订阅",
+      "type": "switch",
+      "default": true,
+      "help": "只检查自行填写的 RSS。关闭后保留订阅，不影响资源站。"
+    },
+    {
       "name": "feeds",
       "label": "备用 RSS 订阅地址",
       "type": "textarea",
@@ -154,18 +161,25 @@
       "help": "仅在本体连接失败且改过内部端口时填写。使用插件内令牌时，默认连接本机 127.0.0.1:12366。"
     },
     {
+      "name": "fill_gaps",
+      "label": "自动补齐缺集",
+      "default": true,
+      "type": "switch",
+      "help": "仅补 TTD 已核实的同季已有集数之间的缺口。没有库存、仅有数量或库存过期时不补。"
+    },
+    {
       "name": "auto_fill",
-      "label": "自动补番",
+      "label": "补全所有已播集",
       "default": false,
       "type": "switch",
-      "help": "转存时同时补缺集，包含首次发现的旧集。关闭时默认从下一次更新开始追。"
+      "help": "默认关闭。开启后也会补首尾缺失的已播集，可能产生大量任务。手动关闭库存核对后按本地记录估算。"
     },
     {
       "name": "upgrade",
-      "label": "发现更优版本自动转存",
-      "default": false,
+      "label": "自动升级更优版本",
+      "default": true,
       "type": "switch",
-      "help": "仅比较插件已受理的同一集。可能保留多份文件，不主动删除旧文件。"
+      "help": "例如同网盘同集从 1080P 升至 4K。只比较插件可确认的版本，最终替换由 TTD 整理策略决定，插件不删除原文件。"
     },
     {
       "name": "auto_stop",
@@ -365,7 +379,7 @@
     {
       "name": "video_codec",
       "label": "编码",
-      "default": "any",
+      "default": "H265",
       "type": "select",
       "options": [
         {
@@ -494,6 +508,10 @@
                   },
                   {
                     "type": "field",
+                    "name": "fill_gaps"
+                  },
+                  {
+                    "type": "field",
                     "name": "auto_fill"
                   }
                 ]
@@ -570,6 +588,7 @@
             "type": "group",
             "label": "高级设置",
             "children": [
+              {"type": "field", "name": "rss_enabled"},
               {"type": "field", "name": "feeds"},
               {
                 "type": "grid",

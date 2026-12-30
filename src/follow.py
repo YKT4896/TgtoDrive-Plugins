@@ -69,7 +69,7 @@ def evaluate(title,r,mb=0,previous=""):
         return None,False,"命中黑名单"
     if r.get("group_only") and not g:
         return None,False,"不在指定字幕组中"
-    if r.get("skip_extra") and (series.PACK.search(title) or re.search(r"(?i)\bS\d+\s*[-~]\s*S\d+\b|\b(?:NCOP|NCED|CM)\b",title)):
+    if r.get("skip_extra") and (re.search("预告片|花絮|特典|預告片",title) or series.PACK.search(title) or re.search(r"(?i)\bS\d+\s*[-~]\s*S\d+\b|\b(?:NCOP|NCED|CM|PV|TRAILER)\b",title)):
         return None,False,"合集或特典"
     if r.get("skip_raw") and (re.search(r"生肉|无字幕|無字幕|无字版|無字版",t) or (re.search(r"\braws?\b",t) and not (x["subtitle"] or re.search("中字|字幕组|字幕組|内封|内嵌",t)))):
         return None,False,"无字幕资源"
@@ -108,14 +108,15 @@ def evaluate(title,r,mb=0,previous=""):
             hits.append(0)
         else:
             hit=match(k,want,x[k])
+            if k=="subtype" and want=="hard" and x[k]=="soft" and r.get("mode")=="smart":hit=True
             ok &= hit
             hits.append(2 if hit else 1 if x[k] and k=="subtitle" else 0)
     if not ok and r.get("mode")=="strict":
         return None,False,"未满足严格偏好"
     same=int(bool(previous and r.get("same_group") and group(title)==previous))
     # 用户选择降级顺序时，先比较字幕档位，再比较画质，最后比较同档的组与版本。
-    if r.get("fallback") or r.get("ladder"):
-        order=list(dict.fromkeys([r.get("quality"),*r.get("ladder","").split(","),r.get("fallback"),"1080","720","2160","1440","480"]))
+    if r.get("fallback") or r.get("ladder") or r.get("quality")=="1080":
+        order=list(dict.fromkeys([r.get("quality"),*r.get("ladder","").split(","),r.get("fallback") or "720","1080","720","2160","1440","480"]))
         q=x["quality"]
         tier=len(order)-order.index(q) if q and q in order else 0
         if r.get("quality")=="auto":tier=int(q or 0)

@@ -51,6 +51,49 @@ class Recovery(unittest.TestCase):
     def op(self,op):
         return p.handle_page_action("task_change",dict(op=op,ids=[self.task()["id"]],confirmed=True),self.ctx)
 
+    def test_orphan_cleanup(self):
+        self.assertEqual(self.opts["stage"]["path"],"/番剧中转")
+        self.assertEqual(self.submit(),1)
+        original=self.task()["id"]
+        def delete(ids,**kw):
+            return p.handle_page_action("task_change",dict(op="delete",ids=ids,**kw),self.ctx)
+        self.assertEqual(delete([original])["protected"],1)
+        state=p.load_state(self.ctx)
+        state["series"]={}
+        p.save_state(state,self.ctx)
+        with r.closing(r.staging.database(self.ctx)) as ledger,r.closing(r.sqlite3.connect(r.jobs_path(self.ctx))) as jobs,jobs:
+            base=next(iter(r.tasks(self.ctx).values()))
+            for i in range(70):
+                key=str(i)+":115"
+                jobs.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)",(key,"scope","星海 S02E01","磁力","","done"))
+                r.staging.put(ledger,dict(base,id=key,note="无法确认目录"),"待移交" if i%2 else "移交待核对")
+        rows=p.handle_page_action("task_list",dict(category="orphan",compact=True),self.ctx)
+        self.assertEqual(rows["count"],71)
+        ids=[i["id"] for i in rows["rows"]]
+        plan=delete(ids)
+        self.assertEqual((plan["count"],plan["protected"],plan["stopped"]),(70,1,70))
+        self.assertIn("problem",delete(ids,token=plan["token"],confirmed=True))
+        self.assertEqual(len(r.tasks(self.ctx)),71)
+        self.assertEqual(delete(ids,token=plan["token"],confirmed=True,stopTracking=True)["deleted"],70)
+        self.assertEqual(set(r.tasks(self.ctx)),{original})
+        self.assertEqual(len(self.c.downloads),1)
+        self.assertIn("problem",delete(ids,token=plan["token"],confirmed=True,stopTracking=True))
+
+    def test_delete_and_deduplicate(self):
+        self.submit()
+        key=self.task()["id"]
+        with r.closing(r.staging.database(self.ctx)) as db:
+            t=r.tasks(self.ctx)[key]
+            r.staging.put(db,t,"已移交")
+        args=dict(op="delete",ids=[key])
+        plan=p.handle_page_action("task_change",args,self.ctx)
+        self.assertEqual(p.handle_page_action("task_change",dict(args,confirmed=True,token=plan["token"]),self.ctx)["deleted"],1)
+        self.assertFalse(r.tasks(self.ctx))
+        self.assertFalse(p.handle_page_action("task_list",{},self.ctx)["rows"])
+        self.n=2
+        self.assertEqual(self.submit(),0)
+        self.assertEqual(len(self.c.downloads),1)
+
     def test_search_and_partial_retry(self):
         self.submit()
         self.dl=-1

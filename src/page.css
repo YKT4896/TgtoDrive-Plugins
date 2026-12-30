@@ -308,3 +308,28 @@ main button.danger{color:#b83232;border-color:currentColor}
 main.dark button.danger{color:#ff9b92}
 #panelBody .batchList>div{padding:6px;overflow-wrap:anywhere}
 @media(max-width:600px){header #sites{grid-column:1/3;margin:0;width:100%}header #plus{grid-column:3}}
+
+#panelTop{margin-left:auto;font-size:13px;padding:6px 10px}
+#panelTop[hidden],.localPager[hidden],.localPager+[hidden]{display:none!important}
+#panelBody .localPager,.pagedHost .localPager{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0;scroll-margin-top:78px}
+#panelBody .localPager select,.pagedHost .localPager select{width:auto;max-width:110px;padding:6px}
+#panelBody .localPager button,.pagedHost .localPager button,#panelBody .taskTabs button,#panelBody .selectTools button{margin:0;font-size:13px;padding:6px 9px}
+#panelBody .taskFilters{margin:8px 0}
+#panelBody .taskFilters summary{cursor:pointer;font-weight:600}
+#panelBody .taskFilters .tools{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto auto;align-items:end}
+#panelBody .taskTabs{gap:5px}
+#panelBody .deletePlan{flex:1 0 100%;overflow-wrap:anywhere}
+#panelBody .taskActions:has(.deletePlan){max-height:55vh;overflow:auto}
+#panelBody .taskRow label{overflow-wrap:anywhere}
+#panelBody .taskRow small{overflow-wrap:anywhere}
+#panelBody .taskRow{padding-block:10px}
+#panelBody summary{overflow-wrap:anywhere}
+#panelBody .batchList{max-height:35vh;overflow:auto}
+#panelBody .discoverBox details[open]{max-height:260px;overflow:auto}
+@media(max-width:640px){
+ #panelBody .taskFilters .tools{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ #panelBody .taskTabs{display:flex;overflow:auto;flex-wrap:nowrap;padding-bottom:5px}
+ #panelBody .taskTabs button{flex:none}
+ #panelBody .localPager button:first-child{max-width:100%}
+ #panelBody .localPager button,#panelBody .localPager select{font-size:12px;padding:6px}
+}
