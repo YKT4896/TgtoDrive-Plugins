@@ -135,13 +135,29 @@ def listing(c,cid):
             raise RuntimeError("目录读取不完整")
 
 
+MISSING_CODES={"20018","50015","90008","430004","800001"}
+
+
+class MissingPath(RuntimeError):
+    pass
+
+
 def pathof(c,cid):
     if str(cid)=="0":
         return []
-    r=checked(c.fs_files({"cid":ident(cid),"limit":1},timeout=5))
+    r=c.fs_files({"cid":ident(cid),"limit":1,"show_dir":1,"cur":1},timeout=3)
+    if isinstance(r,dict) and r.get("state") not in (True,1):
+        code=str(r.get("errno") or r.get("errNo") or r.get("code"))
+        if code in MISSING_CODES:raise MissingPath("115 目录不存在")
+        if code in ("99","401"):raise StageError("115 登录已失效，请在 TTD 重新登录")
+        if re.fullmatch(r"[1-9]\d{0,6}",code):
+            raise StageError("115 目录查询失败（错误码 "+code+"），请检查登录和目录权限")
+    checked(r)
+    if not r.get("path"):
+        raise MissingPath("无法确认目录路径")
     path=[(ident(x["cid"]),x["name"]) for x in r["path"] if str(x["cid"])!="0"]
     if not path or path[-1][0]!=str(cid):
-        raise RuntimeError("无法确认目录")
+        raise MissingPath("115 未返回原目录")
     return path
 
 
@@ -187,29 +203,80 @@ def account(c):
     return hashlib.sha256(ident(c.user_id).encode()).hexdigest()
 
 
-def validate(c,settings):
+def deleted(c,cid):
+    if not hasattr(c,"fs_file_skim"):return False
+    r=c.fs_file_skim(ident(cid),timeout=2)
+    if isinstance(r,dict) and r.get("state") in (False,0) and str(r.get("errno") or r.get("errNo")) in MISSING_CODES:
+        return True
+    rows=checked(r)["data"]
+    return (len(rows)==1 and str(rows[0].get("file_id"))==str(cid)
+            and str(rows[0].get("area_id",rows[0].get("aid"))) in ("7","120"))
+
+
+def rebuild(c,loc,label):
+    parent=str(loc["parent"])
+    prefix,sep,name=loc["path"].rpartition("/")
+    if (not sep or not name.strip() or name in (".","..") or not loc["path"].startswith("/")
+            or (location(c,parent)["path"] if parent!="0" else "")!=prefix):
+        raise StageError("115 "+label+"父目录已变化，未补建")
+    for key,n,_ in listing(c,parent):
+        if key==str(loc["id"]) or n.casefold()==name.casefold():
+            raise StageError("115 "+label+"位置已有同名项目或原编号仍存在，请重新核对")
+    try:
+        new=location(c,create(c,parent,name))
+    except Exception:
+        raise StageError("115 "+label+"目录补建结果待核对，请检查同名目录及写入权限") from None
+    if new["path"]!=loc["path"] or new["parent"]!=parent:
+        raise StageError("115 "+label+"目录补建后路径不符，请核对")
+    new["replaces"]=[loc["id"],*loc.get("replaces",[])][:16]
+    return new
+
+
+def validate(c,settings,repair=None):
     try:
         current=account(c)
     except Exception:
         raise StageError("无法读取 115 账号，请检查登录状态") from None
     if settings.get("account")!=current:
         raise StageError("115 账号已变化，请重新选择两个目录")
+    try:separate(settings["stage"]["path"],settings["target"]["path"])
+    except ValueError:
+        raise StageError("暂存和移交目录不能相同或互相包含，请重新选择") from None
+    repaired=[]
     for key,label in (("stage","暂存"),("target","移交")):
         try:
             loc=settings[key]
-            path=location(c,loc["id"])["path"]
+            try:
+                path=location(c,loc["id"])["path"]
+            except MissingPath:
+                # 列表回到根目录也可能是权限问题。只有原编号已删除才允许按原路径补建。
+                if repair and deleted(c,loc["id"]):
+                    settings[key]=rebuild(c,loc,label)
+                    repaired.append(label)
+                    repair()
+                    continue
+                path=loc["path"]
+                if not path.startswith("/") or not path.strip("/") or not hasattr(c,"fs_dir_getid"):
+                    raise StageError("115 "+label+"目录未返回完整路径，请重新核对")
+                result=checked(c.fs_dir_getid(path,timeout=2))
+                if str(result.get("id"))!=ident(loc["id"]):
+                    raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
         except StageError:raise
         except (TimeoutError,ConnectionError):
             raise StageError("115 "+label+"目录连接超时或中断，请稍后重试") from None
         except (ValueError,KeyError,TypeError,IndexError,AttributeError):
             raise StageError("115 "+label+"目录编号或接口格式异常，请重新选择目录") from None
-        except Exception:
+        except Exception as exc:
+            status=getattr(getattr(exc,"response",None),"status_code",None)
+            if status in (401,403,404,405,429,500,502,503,504):
+                hint="请求受限，请稍后重试" if status in (405,429) else "请核对登录、目录权限和服务状态"
+                raise StageError(f"115 {label}目录 HTTP {status}，{hint}") from None
+            if "timeout" in type(exc).__name__.lower():
+                raise StageError("115 "+label+"目录连接超时，请稍后重试") from None
             raise StageError("115 "+label+"目录无法访问，请核对目录是否存在及登录权限") from None
         if path!=loc.get("path"):
             raise StageError("115 "+label+"目录已移动或改名，请重新选择目录")
-    try:separate(settings["stage"]["path"],settings["target"]["path"])
-    except ValueError:
-        raise StageError("暂存和移交目录不能相同或互相包含，请重新选择") from None
+    return repaired
 
 
 def setup(c,stage,target):
@@ -299,9 +366,21 @@ def files(c,t):
     return mapping
 
 
-def advance(c,db,t,completed,verify=None,blocked=lambda:False):
+def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=None):
     settings=t["settings"]
-    validate(c,settings)
+    # 已在下载的任务只接续同一路径自动补建的移交目录，绝不重定向原下载目录。
+    target=settings["target"]
+    current=(active or {}).get("target",{})
+    if (save and active and active.get("enabled") and settings["account"]==active.get("account")
+            and settings["stage"]["id"]==active["stage"]["id"]
+            and target["path"]==current.get("path") and target["parent"]==current.get("parent")
+            and (target["id"]==current.get("id") or target["id"] in current.get("replaces",[]))):
+        validate(c,active,save)
+        if active["stage"]["id"]!=settings["stage"]["id"]:
+            raise StageError("原暂存目录已删除，请核对原下载任务")
+        settings["target"]=active["target"]
+    else:
+        validate(c,settings)
     ids=[k for k,_ in pathof(c,t["cid"])]
     expected=[settings["stage"]["id"],t["cid"]]
     if t["parent"]!=expected[0]:expected.insert(1,t["parent"])
@@ -379,7 +458,7 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False):
         t["note"]="115 已受理移动，目标文件待核对，可能已被 TTD 整理"
 
 
-def poll(c,context,deadline,verify=None,force=False):
+def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         now=time.time()
@@ -419,7 +498,7 @@ def poll(c,context,deadline,verify=None,force=False):
             try:
                 if t["phase"] in download and unavailable and t["hash"] not in completed:
                     raise RuntimeError("115 下载列表暂不可读，保留原任务等待重试")
-                advance(c,db,t,completed,verify,lambda:control.blocked(context))
+                advance(c,db,t,completed,verify,lambda:control.blocked(context),active,save)
                 failed=False
             except (ValueError,RuntimeError) as exc:
                 tb=exc.__traceback__

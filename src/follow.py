@@ -527,6 +527,8 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                     if not present and not extra:
                         clear(x)
                         summary()
+                        if local and not offset:
+                            x["stock_summary"]=dict(key=identity(x),count=len(local),at=ts,server=sid)
                         x["stock_reason"]="本季暂无入库集号"
                         continue
                     if not present:local=set()

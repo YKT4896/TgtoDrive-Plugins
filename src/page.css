@@ -376,3 +376,20 @@ nav .tabs button[aria-pressed=true]{color:var(--accent);background:transparent;b
 #runFeedback.running #activity:before{flex:none}
 #runFeedback.running #runTime{display:block;margin-top:5px}
 #runFeedback.running progress{accent-color:var(--accent)}
+
+/* 订阅入口与资料面板采用中性底色，保留主题强调色。 */
+main header{background:linear-gradient(115deg,#e0e8f1,#cddae9);color:#172c43}
+main header .muted{color:#435b71}
+main header #sites{border-color:#70869c}
+main header #sites:hover{background:#ffffff55}
+main.dark header{background:linear-gradient(115deg,#0c1421,#19283c);color:#eef4fc}
+main.dark header .muted{color:#b6c6db}
+main.dark header #sites:hover{background:#ffffff12}
+main.dark header #plus{background:#69dfc5;color:#092c2a}
+main #panel.subscribe{--surface:#eff3f8;background:var(--surface);color:#192d43}
+main.dark #panel.subscribe{--surface:#0c1421;background:var(--surface);color:#edf3fc;color-scheme:dark}
+main.dark #panel.subscribe .muted{color:#acbdd4}
+main #panel.subscribe::backdrop{background:#08132699}
+main .cover small.stockLine{white-space:normal;overflow:visible;line-height:1.45}
+#activity button{flex:none}
+#activity:has(button){flex-wrap:wrap}

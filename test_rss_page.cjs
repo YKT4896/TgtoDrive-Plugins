@@ -11,9 +11,10 @@ const read=f=>fs.readFileSync(process.argv[2]+'/'+f,'utf8');
 await page.setContent('<meta charset=utf-8><style>'+read('page.css')+'</style><div id="app">'+read('page.html')+'</div>');
 await page.evaluate(()=>{
 const s=window.demo={cards:[],history:[],shares:[],target:'none',wall:[]};
-window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',notify(){},openSettings(){window.opened=true},async call(a,p){
+window.TTD={root:document.querySelector('#app'),onThemeChange(fn){window.themeChanged=fn},theme:'light',notify(){},openSettings(){window.opened=true},async call(a,p){
  if(a==='status'&&!window.loaded){window.loaded=true;await new Promise(resolve=>window.ready=resolve);throw Error('模拟加载失败')}
  if(a==='control'&&p.op==='pause'&&!window.wasBusy){window.wasBusy=true;throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'})}
+ if(a==='control'&&p.op==='status')return s.control;
  if(a==='control'){s.control={mode:({start:'running',pause:'paused',stop:'stopped'})[p.op]||'idle'};return s.control}
  if(a==='submit_scan'){if(window.freeze)await new Promise(resolve=>window.thaw=resolve);window.sent=(window.sent||0)+1;return {accepted:1,fills:0,queued:0}}
  if(a==='unknown')return {count:1,items:[{id:'one',source:'来源',title:'测试合集'}],shows:[]};
@@ -27,7 +28,7 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='workspace'&&p.op==='view'){s.view=p;return s}
  if(a==='workspace'&&p.op==='preview')return {name:'示例 S01E08 1080p.mkv'};
  if(a==='wall_page')return {...s,mode:p.mode,query:p.query,wall:s.wall.filter(x=>x.name.includes(p.query))};
- if(a==='probe'){
+ if(a==='probe'){if(p.quick)window.quick=true;
  if(window.failed)return {status:'失败',ms:32,detail:p.api?'HTTP 401，请核对令牌':'订阅超时'};
  return {status:'通过',ms:52,detail:p.api?'本体可访问':'已读取订阅',targets:[{id:'123',path:'/Video',ready:!window.unset}]};
  }
@@ -109,6 +110,7 @@ if(process.env.RSS_PROGRESS_UI){
   Object.assign(window.demo,{connected:true,inventoryEnabled:false,siteCount:1,cards:[{id:'test',name:'星海',enabled:true,recent:[]}]});
   const call=TTD.call;window.batches=0;
   TTD.call=async(a,p)=>{
+   if(a==='stage_verify')return {verified:true,repaired:['暂存'],stage:window.demo.stage,resume:true};
    if(a==='submit_scan'&&p.quickBatch){
     if(++window.batches===1)return {accepted:3,episodes:[1,2,3],queued:7,scanned:20};
     await new Promise(resolve=>window.thaw=resolve);
@@ -122,6 +124,25 @@ if(process.env.RSS_PROGRESS_UI){
   };
   document.querySelector('#refresh').onclick()
  });
+ await page.waitForFunction(()=>window.quick&&document.querySelector('#apiSignal').textContent==='本体 已连通');
+ await page.evaluate(async()=>{
+  window.demo.control={mode:'running',at:Date.now()/1000,plan:{ids:['test'],send:true},progress:{phase:'submit_scan',index:0,here:3,accepted:3,queued:7}};
+  await document.querySelector('#refresh').onclick()
+ });
+ await page.locator('#activity').getByText(/累计受理 3 项.*排队 7 项/).waitFor();
+ assert.strictEqual(await page.locator('#runProgress').evaluate(x=>x.value),0.3);
+ assert.strictEqual(await page.evaluate(()=>window.batches),0);
+ await page.evaluate(async()=>{
+  window.demo.stage={enabled:true,stage:{path:'/番剧中转'},target:{path:'/整理'}};
+  window.demo.control={mode:'idle'};window.demo.stageError='115 校验失败 · 暂存目录无法访问';
+  await document.querySelector('#refresh').onclick()
+ });
+ await page.locator('#issue').getByText('检查 115 目录').click();
+ await click('核对两个目录');
+ await page.locator('#panel').getByText(/已补建暂存目录/).waitFor();
+ assert(!(await page.textContent('#issue')).includes('115 校验失败'));
+ await page.locator('#panelClose').click();
+ await page.locator('#runProgress').waitFor({state:'hidden'});
  await click('检查并转存');await page.waitForFunction(()=>window.thaw);
  await page.locator('#runTime').getByText(/已等待 [1-9]/).waitFor();
  assert((await page.textContent('#activity')).includes('刚受理第 1、2、3 集 · 本订阅排队 7 项'));
@@ -131,7 +152,12 @@ if(process.env.RSS_PROGRESS_UI){
  await page.locator('#runTime').waitFor({state:'hidden'});
  assert((await page.textContent('#activity')).includes('已确认受理 4 个任务'));
  assert.strictEqual(await page.evaluate(()=>window.batches),2);
- await click('发现番剧');await page.locator('.discoverBox').waitFor();
+ await click('订阅番剧');await page.locator('.discoverBox').waitFor();
+ assert(await page.evaluate(()=>{
+  const color=()=>getComputedStyle(document.querySelector('#panel')).backgroundColor;
+  const light=color();window.themeChanged('dark');const dark=color();window.themeChanged('light');
+  return light!==dark&&light===color()
+ }));
  await page.getByLabel('搜索公开番剧').fill('星海');await click('搜索');
  await page.getByRole('button',{name:'重试',exact:true}).waitFor();
  assert.strictEqual(await page.locator('.discoverBox').count(),0);
@@ -203,7 +229,7 @@ if(process.env.RSS_RECOVERY_UI){
  assert((await page.textContent('#activity')).includes('排队 1'));
  await page.route('https://lain.bgm.tv/**',route=>route.request().url().includes('/r/400/pic/cover/l/aa/bb/0_')?route.abort():
    route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"/>'}));
- await click('发现番剧');
+ await click('订阅番剧');
  await page.getByLabel('搜索公开番剧').fill('星海');
  await page.locator('.discoverTools button').first().click();
  await page.locator('.discoverArt img').last().scrollIntoViewIfNeeded();
@@ -355,7 +381,7 @@ await page.evaluate(()=>{
  window.demo.active=false
 });
 await click('追更墙');
-await page.locator('.cover').getByText(/S01 已入库 1 集 · 缺 11 集（1-11）/).waitFor();
+await page.locator('.cover').getByText(/已入库 1 集 · 缺 11 集/).waitFor();
 await page.locator('.cover').getByText(/转存任务 · 2 集/).waitFor();
 await page.evaluate(()=>window.freeze=true);
 await click('检查并转存');await page.waitForFunction(()=>window.thaw);
@@ -379,7 +405,7 @@ await page.getByLabel('全局偏好').selectOption('small');await click('保存�
 assert.strictEqual(await page.evaluate(()=>window.preset),'small');
 assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
 await click('关闭面板');
-await click('发现番剧');await click('周三');
+await click('订阅番剧');await click('周三');
 assert.strictEqual(await page.evaluate(()=>window.searchArgs.provider),'bgm');
 assert.strictEqual(await page.locator('.discoverTile').count(),1);
 assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));

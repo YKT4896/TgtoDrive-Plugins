@@ -11,14 +11,19 @@ def status(context,op=None,plan=None):
         row=db.execute("SELECT body FROM settings WHERE id=1").fetchone()
         state=json.loads(row[0]) if row else dict(mode="idle",auto=True)
         if op:
+            if op in ("pause","stop","resume","lost","finish") and plan and plan!=state.get("run"):
+                raise ValueError("任务已切换，请刷新进度")
+            if op=="lost" and (state["mode"]!="running" or time.time()-state.get("at",0)<60):
+                return state
             if op=="start":
                 if state["mode"]=="paused":
                     raise ValueError("请先继续或停止已暂停的任务")
                 if state["mode"]=="running" and time.time()-state.get("at",0)<60:
                     raise ValueError("已有进行中的检查")
-                state.update(mode="running",plan=plan,at=time.time())
-            elif op=="pause":
-                state["mode"]="paused"
+                state.update(mode="running",plan=plan,at=time.time(),run=str(time.time_ns()),
+                             progress=dict(phase="start",index=0,accepted=0,queued=0,here=0),interrupted=False)
+            elif op in ("pause","lost"):
+                state.update(mode="paused",interrupted=op=="lost")
             elif op=="resume":
                 state.update(mode="idle",at=0)
             elif op=="stop":
@@ -27,9 +32,27 @@ def status(context,op=None,plan=None):
                 if state["mode"]=="running":state.update(mode="idle",plan=None)
             elif op in ("on","off"):
                 state["auto"]=op=="on"
+            elif op in ("begin","receipt"):
+                if state.get("run")!=plan["run"] or state["mode"] not in ("running","paused"):return state
+                if state["mode"]=="paused" and op=="begin":return state
+                state["at"]=time.time()
+                progress=state.setdefault("progress",{})
+                ids=(state.get("plan") or {}).get("ids",[])
+                if op=="begin":
+                    progress.update(phase=plan["phase"],done=False)
+                    if plan["id"] in ids:
+                        i=ids.index(plan["id"])
+                        if i!=progress.get("index"):progress.update(here=0,queued=0)
+                        progress["index"]=i
+                else:
+                    progress["accepted"]=progress.get("accepted",0)+plan["accepted"]
+                    progress["here"]=progress.get("here",0)+plan["accepted"]
+                    progress.update(queued=plan["queued"],done=plan["done"])
             elif op=="touch":
                 if state["mode"]=="running":state["at"]=time.time()
             else:raise ValueError("未知控制操作")
+            if state["mode"] in ("idle","stopped"):
+                for key in ("interrupted","progress","run"):state.pop(key,None)
             db.execute("INSERT OR REPLACE INTO settings VALUES(1,?)",(json.dumps(state),))
         return state
 

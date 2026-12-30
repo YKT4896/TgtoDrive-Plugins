@@ -162,6 +162,7 @@ class Recovery(unittest.TestCase):
         args=dict(id=p.uid(self.feed),confirmed=True)
         out=p.handle_page_action("submit_scan",args,self.ctx)
         self.assertTrue(out["stageBlocked"])
+        self.assertIn("移交目录",p.handle_page_action("status",{},self.ctx)["stageError"])
         self.assertIn("移交目录已移动",out["reason"])
         self.assertEqual((out["queued"],out["accepted"]),(1,0))
         self.assertIn("移交目录",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
@@ -169,6 +170,7 @@ class Recovery(unittest.TestCase):
         self.c.items["1"][1]="115闪推"
         self.assertTrue(p.handle_page_action("stage_verify",{},self.ctx)["resume"])
         state=p.load_state(self.ctx)
+        self.assertNotIn("stage_error",state)
         state["last_tick"]=int((time.time()+28800)//21600)
         p.save_state(state,self.ctx)
         self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],1)
@@ -185,6 +187,68 @@ class Recovery(unittest.TestCase):
         self.assertFalse(p.resume_stage_queue(self.ctx,state,dict(self.params,exclude="星海")))
         self.assertTrue(p.resume_stage_queue(self.ctx,state,self.params))
         self.assertEqual(state["stage_retry"]["feeds"],[p.uid(self.feed)])
+
+    def remove_directory(self,key):
+        loc=self.opts[key]
+        old=loc["id"]
+        del self.c.items[old]
+        # 保证模拟网盘不复用已删除的编号。
+        self.c.items["90"]=["0","其它",False]
+        read=self.c.fs_files
+        self.c.fs_files=lambda args,**kw:dict(state=True,path=[dict(cid="0")]) if args["cid"]==old else read(args,**kw)
+        self.c.fs_file_skim=lambda fid,**kw:dict(state=True,data=[dict(file_id=fid,area_id=7 if fid==old else 1)])
+
+    def test_stage_auto_rebuild(self):
+        self.remove_directory("stage")
+        self.assertEqual(self.submit(),1)
+        stage=p.load_state(self.ctx)["stage"]["stage"]
+        self.assertEqual(stage["path"],"/番剧中转")
+        self.assertNotEqual(stage["id"],self.opts["stage"]["id"])
+        self.assertEqual(self.c.items[self.c.downloads[0]["wp_path_id"]][0],stage["id"])
+        self.assertEqual(self.submit(),0)
+        self.assertEqual(len(self.c.downloads),1)
+
+    def test_stage_restore_target(self):
+        self.remove_directory("target")
+        out=p.handle_page_action("stage_verify",{},self.ctx)
+        self.assertEqual(out["repaired"],["移交"])
+        self.assertEqual(out["stage"]["target"]["path"],"/115闪推")
+        self.assertEqual(p.handle_page_action("stage_verify",{},self.ctx)["repaired"],[])
+        self.assertFalse(self.c.downloads)
+
+    def test_stage_target_deleted_during_download(self):
+        self.assertEqual(self.submit(),1)
+        self.file()
+        self.remove_directory("target")
+        self.check()
+        target=p.load_state(self.ctx)["stage"]["target"]
+        self.assertNotEqual(target["id"],"1")
+        self.assertEqual(self.c.items["100"][0],target["id"])
+        self.assertEqual(len(self.c.downloads),1)
+
+    def test_stage_rebuild_conflict(self):
+        self.remove_directory("stage")
+        self.c.items["90"][1]="番剧中转"
+        with patch.object(self.c,"fs_mkdir") as mkdir:
+            self.assertIn("同名",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
+            self.c.items["90"][1]="其它"
+            self.c.fs_file_skim=lambda *a,**kw:dict(state=False,errno=401)
+            self.assertIn("登录",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
+            mkdir.assert_not_called()
+
+    def test_stage_path_fallback(self):
+        settings=p.load_state(self.ctx)["stage"]
+        paths={v["path"]:v["id"] for v in (settings["stage"],settings["target"])}
+        with patch.object(self.c,"fs_files",return_value=dict(state=True,path=[])),patch.object(
+                self.c,"fs_dir_getid",create=True,side_effect=lambda path,**kw:dict(state=True,id=paths[path])):
+            self.assertTrue(p.handle_page_action("stage_verify",{},self.ctx)["verified"])
+            paths[settings["stage"]["path"]]="998"
+            self.assertIn("编号不符",p.handle_page_action("stage_verify",{},self.ctx)["problem"])
+        with patch.object(self.c,"fs_files",return_value=dict(state=False,errno=429,error="secret")):
+            detail=p.handle_page_action("stage_verify",{},self.ctx)["problem"]
+            self.assertIn("429",detail)
+            self.assertNotIn("secret",detail)
+        self.assertFalse(self.c.downloads)
 
     def test_stage_errors_safe(self):
         with patch.object(self.c,"fs_files",side_effect=TimeoutError("private-example")):

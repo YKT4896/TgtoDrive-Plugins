@@ -1,5 +1,5 @@
 """番剧追更 · TgtoDrive 插件。Python 3.13。
-在发现番剧中追番或添加备用 RSS，预览后核对影视探索保存目录，选网盘并开启自动转存。
+在订阅番剧中追番或添加备用 RSS，预览后核对影视探索保存目录，选网盘并开启自动转存。
 在基础设置填写 OpenAPI 令牌，兼容原有容器配置。
 每六小时按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
 待处理资源含原链接，请保护持久卷。不会删除网盘文件，不下载种子，不回调插件运行接口。
@@ -439,7 +439,7 @@ def feed_stats(items,shows=None,relevant=None):
                 packs=packs,filtered=filtered,unknown=unknown,empty=empty,notes=notes,ids=sorted(ids))
 
 
-def probe(params, url=None, shows=None):
+def probe(params, url=None, shows=None, quick=False):
     start = time.monotonic()
     targets = []
     try:
@@ -447,12 +447,14 @@ def probe(params, url=None, shows=None):
             if not connected(params):
                 return {"status": "未配置", "detail": "仅查看订阅无需令牌。要自动转存，请在「实用工具 → OpenAPI」创建访问令牌，粘贴到「基础设置」。", "ms": None}
             base, token = credentials(params)
-            data = request(base + "/api/media/providers", token=token, timeout=8)
+            data = request(base + "/api/media/providers", token=token, timeout=3 if quick else 8)
             if not isinstance(data, (dict, list)):
                 raise RuntimeError("接口响应格式异常，请核对 TgtoDrive 地址")
             targets = drives(data)
-            checked_proxy(params)
-            detail = "本体接口可用，令牌已通过验证。未测试网盘写入。RSS · "+params["_route"]
+            detail = "本体接口可用，令牌已通过验证。未测试网盘写入。"
+            if not quick:
+                checked_proxy(params)
+                detail+="RSS · "+params["_route"]
         else:
             url = feed_url(url.strip())
             raw = request(url, checked_proxy(params), timeout=8)
@@ -491,7 +493,7 @@ def connection_report(params, state):
     checks = [(f"订阅 {i}", source_probe(params,state,url)) for i, url in enumerate(urls, 1)]
     if more:checks.append(("其余订阅",dict(status="未检查",detail=f"本次只测试前 20 个，另有 {more} 个可在侧栏逐个测试",ms=None)))
     if not checks:
-        checks.append(("订阅", dict(status="未填写", detail="请先到「发现番剧」追番或启用订阅。", ms=None)))
+        checks.append(("订阅", dict(status="未填写", detail="请先到「订阅番剧」追番或启用订阅。", ms=None)))
     checks.append(("TgtoDrive", probe(params)))
     rows = [[name, r["status"], "—" if r["ms"] is None else str(r["ms"])+" ms", r["detail"]] for name,r in checks]
     return {"ui": [{"type":"table", "label":"连接测试 · 未提交下载", "headers":["检查项","结果","耗时","说明"],"rows":rows}],
@@ -925,9 +927,9 @@ def execute(params, context, state):
         batch=cfg.get("_batch_ids",[cfg["_batch_feed"]])
         feeds=sorted((f for f in feeds if uid(f) in batch),key=lambda f:batch.index(uid(f)))
     if not feeds and active and not state["sources"] and not context.get("_heartbeat"):
-        raise ValueError("请先到「发现番剧」追番或添加备用 RSS")
+        raise ValueError("请先到「订阅番剧」追番或添加备用 RSS")
     if not feeds:
-        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「发现番剧」添加或到「我的订阅」恢复。"}], "accepted": 0}
+        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「订阅番剧」添加或到「我的订阅」恢复。"}], "accepted": 0}
     if len(feeds) > 100:
         raise ValueError("独立追番和备用订阅合计不能超过 100 个")
     proxy = checked_proxy(cfg)
@@ -1493,9 +1495,11 @@ def execute(params, context, state):
                     if client is None:
                         try:
                             client=cloud(cfg)
-                            staging.validate(client,state["stage"])
+                            staging.validate(client,state["stage"],lambda:save_state(state,context))
+                            state.pop("stage_error",None)
                         except Exception as exc:
                             stage_error="115 校验失败 · "+(str(exc) if isinstance(exc,staging.StageError) else "网盘连接异常，请核对两个目录")
+                            state["stage_error"]=stage_error
                             errors.insert(0,stage_error)
                             log(title,stage_error)
                             affected=[scope_feeds[scope] for scope, in db.execute(
@@ -2269,6 +2273,7 @@ def scope_id(feed,include,exclude,disk,shares):
 
 def cloud_action(action,payload,context,state,params):
     if action=="stage_off":
+        state.pop("stage_error",None)
         state.pop("stage_retry",None)
         state.setdefault("stage",{})["enabled"]=False
         save_state(state,context)
@@ -2281,15 +2286,16 @@ def cloud_action(action,payload,context,state,params):
             settings=state.get("stage",{})
             if not settings.get("stage"):
                 raise ValueError("请先启用暂存")
-            staging.validate(c,settings)
+            repaired=staging.validate(c,settings,lambda:save_state(state,context))
             resume=resume_stage_queue(context,state,params)
-            if resume:save_state(state,context)
-            return dict(verified=True,resume=resume)
+            if state.pop("stage_error",None) or resume:save_state(state,context)
+            return dict(verified=True,resume=resume,repaired=repaired,stage={k:settings[k] for k in ("stage","target","enabled")})
         if action=="stage_default":
             v=media_get(params)("/api/media/providers")["transfer"]["targets"]["115"]
             return staging.default_target(c,v)
         if action=="stage_poll":
-            staging.poll(c,context,time.monotonic()+7,preflight(params,state),force=True)
+            staging.poll(c,context,time.monotonic()+7,preflight(params,state),force=True,
+                         active=state.get("stage"),save=lambda:save_state(state,context))
             reconcile.sync_jobs(context)
             state.pop("poll_error",None)
             save_state(state,context)
@@ -2302,6 +2308,7 @@ def cloud_action(action,payload,context,state,params):
             if stage=="auto" and existing.get("stage",{}).get("path") in ("/RSS追更暂存","/番剧中转") and staging.account(c)==existing.get("account"):
                 stage=existing["stage"]["id"]
             state["stage"]=staging.setup(c,stage,target)
+            state.pop("stage_error",None)
             resume_stage_queue(context,state,params)
             save_state(state,context)
     except staging.StageError:raise
@@ -2340,7 +2347,7 @@ def _run(params,context):
         if control.blocked(context) or (signal["mode"]=="running" and time.time()-signal.get("at",0)<60):
             return dict(accepted=0,ui=[dict(type="text",text="已暂停或侧栏检查中")])
         if signal["mode"]=="running":
-            control.status(context,"pause")
+            control.status(context,"lost",signal.get("run"))
             return dict(accepted=0,ui=[dict(type="text",text="侧栏任务中断，请继续或停止")])
         return run_cycle(params,context)
 
@@ -2609,7 +2616,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
     result=dict(siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
-                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",True) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -2671,7 +2678,8 @@ def task_check(context,state,params,force=False,advance=True):
     if first:
         reconcile.check(c,context,media_get(params,3),time.monotonic()+3)
     if advance and pending and time.monotonic()<deadline:
-        staging.poll(c,context,deadline,preflight(params,state),force=force)
+        staging.poll(c,context,deadline,preflight(params,state),force=force,
+                     active=state.get("stage"),save=lambda:save_state(state,context))
         reconcile.sync_jobs(context)
     if due and not first and time.monotonic()<deadline:
         reconcile.check(c,context,media_get(params,3),deadline,force)
@@ -2752,14 +2760,32 @@ def _handle(action,payload,context):
             plan=dict(ids=[k for k in payload.get("ids",[])[:100] if isinstance(k,str) and re.fullmatch("[a-f0-9]{24}",k)],
                       season=str(payload.get("season") or "")[:64],send=payload.get("send") is True,stockOnly=payload.get("stockOnly") is True,
                       episodes=[n for n in payload.get("episodes",[])[:999] if type(n)==int and 0<n<=999])
+        if op in ("finish","resume","stop","pause"):plan=payload.get("run")
         return control.status(context,None if op=="status" else op,plan)
     if action in ("status","browse","show_info","calendar","libraries","task_list","probe","preview","log","wall_page") or (action=="workspace" and payload.get("op") in ("show","preview","export")):
         return page_action(action,payload,context)
     with control.exclusive(context):
         if action in ("scan","discover","submit_scan","stage_poll") or (action=="task_check" and payload.get("advance")):
             if control.blocked(context):return dict(problem="任务已暂停或停止")
-            control.status(context,"touch")
-        return page_action(action,payload,context)
+            if action=="stage_poll" or action=="task_check":control.status(context,"touch")
+        if action not in ("scan","discover","submit_scan","verify_stock"):
+            return page_action(action,payload,context)
+        signal=control.status(context)
+        if payload.get("run") and (signal.get("run")!=payload["run"] or signal["mode"]!="running"):
+            return dict(problem="任务已经暂停、结束或被替换，请刷新进度")
+        if not payload.get("run") or signal["mode"]!="running" or (action=="verify_stock" and not payload.get("reuse")):
+            return page_action(action,payload,context)
+        run=signal.get("run")
+        current=control.status(context,"begin",dict(run=run,phase=action,id=payload.get("id")))
+        if current.get("run")!=run or current["mode"]!="running":
+            return dict(problem="任务已经暂停或切换")
+        result=page_action(action,payload,context)
+        accepted=result.get("accepted",0)
+        queued=result.get("queued",0)
+        done=action!="verify_stock" and not (accepted and queued) and not any(
+            result.get(k) for k in ("problem","stageBlocked","batchError"))
+        control.status(context,"receipt",dict(run=run,accepted=accepted,queued=queued,done=done))
+        return result
 
 
 def linked_feeds(state,params,db):
@@ -3159,7 +3185,7 @@ def page_action(action,payload,context):
         return manage(action,payload,context,state,params)
     if action == "probe":
         if payload.get("api") is True:
-            return probe(params)
+            return probe(params,quick=payload.get("quick") is True)
         if "url" in payload:
             return probe(params, payload["url"])
         for url in combined(params, state):
@@ -3192,7 +3218,7 @@ def page_action(action,payload,context):
         state["sources"][key]["enabled"] = payload["enabled"]
     elif action in ("preview", "add"):
         url = feed_url(payload.get("url","").strip())
-        if personal(url):raise ValueError("请在「发现番剧」直接追番，备用入口只需单条普通 RSS")
+        if personal(url):raise ValueError("请在「订阅番剧」直接追番，备用入口只需单条普通 RSS")
         if len(url) > 4096:
             raise ValueError("地址过长，请检查是否只粘贴了一条订阅")
         key = uid(url)
@@ -3777,6 +3803,14 @@ def wall(state,params,context,known=None):
             progress["gaps"]=[n for n in progress["gaps"] if n+show["offset"]>0]
             available=[n for n in available if n+show["offset"]>0]
         if show["stockRequired"] and not show["verified"]:
+            # 没有匹配的库存不能作为自动转存依据，仅展示按最新集号估算的缺口。
+            if (show.get("stock_reason") in ("本季暂无入库集号","库存中暂无唯一匹配","库存中未找到该编号")
+                    and not show.get("previousStock") and "summaryMissing" not in show
+                    and not show.get("offset") and not long_hold(show) and not show.get("ambiguous")):
+                end=min(show.get("total") or 999,max(show.get("latest",0),show.get("aired",0)))
+                if end:
+                    progress["estimatedMissing"]=sum(n not in progress["confirmed"] and not future_episode(show,n)
+                                                     for n in range(1,end+1))
             progress["gaps"]=[]
             available=[]
         packs=sorted(ranges.get(k,()))

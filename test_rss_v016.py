@@ -347,6 +347,54 @@ class Verification(unittest.TestCase):
             self.assertEqual(files["2"],"星海 - S03E04 1080p.AVC.chs.ass")
             self.assertEqual(t["original"]["1"],tree["leaf"][0][1])
 
+    def test_control_receipts(self):
+        fid=p.uid(self.feed)
+        def cmd(op,**kw):return p.handle_page_action("control",dict(op=op,ids=[fid],send=True,**kw),self.ctx)
+        run=cmd("start")["run"]
+        with patch.object(p,"page_action",return_value=dict(accepted=0,queued=0)) as action:
+            p._handle("verify_stock",dict(reuse=True,run=run),self.ctx)
+            self.assertEqual(cmd("status")["progress"]["phase"],"verify_stock")
+            action.return_value=dict(accepted=3,queued=7)
+            p._handle("submit_scan",dict(id=fid,run=run),self.ctx)
+            state=cmd("status")
+            self.assertEqual(state["at"],cmd("status")["at"])
+            self.assertEqual(state["progress"],dict(phase="submit_scan",index=0,accepted=3,here=3,queued=7,done=False))
+            self.assertFalse(cmd("pause")["interrupted"])
+            cmd("resume")
+            newer=cmd("start")
+            for op in ("pause","stop","finish"):
+                with self.assertRaisesRegex(ValueError,"任务已切换"):cmd(op,run=run)
+            self.assertEqual(cmd("status")["run"],newer["run"])
+            self.assertIn("problem",p._handle("submit_scan",dict(id=fid,run=run),self.ctx))
+            self.assertEqual(action.call_count,2)
+            self.assertFalse(control.status(self.ctx,"lost")["interrupted"])
+            with patch.object(control.time,"time",return_value=newer["at"]+65):
+                self.assertTrue(control.status(self.ctx,"lost")["interrupted"])
+            self.assertNotIn("progress",cmd("stop"))
+
+    def test_stock_empty_display(self):
+        def get(path):
+            if "/gaps?" in path:return dict(present=[],missing=[1,2,3,4],season=1)
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        x=p.wall(self.state,{},self.ctx)[0]
+        self.assertEqual(x.get("summaryMissing"),4)
+        self.assertFalse(x["verified"] or x["available"] or x["gaps"])
+        self.show.pop("stock_summary",None)
+        self.show["stock_reason"]="库存中未找到该编号"
+        x=p.wall(self.state,{},self.ctx)[0]
+        self.assertEqual(x["estimatedMissing"],4)
+        self.assertFalse(x["available"] or x["gaps"])
+        self.show["stock_reason"]="库存编号冲突"
+        self.assertNotIn("estimatedMissing",p.wall(self.state,{},self.ctx)[0])
+
+    def test_probe_quick(self):
+        with patch.object(p,"request",return_value={}) as req,patch.object(p,"checked_proxy") as proxy:
+            result=p.probe(self.ctx["params"],quick=True)
+            self.assertEqual(result["status"],"通过")
+            self.assertEqual(req.call_count,1)
+            proxy.assert_not_called()
+
     def test_control(self):
         def cmd(op):return p.handle_page_action("control",dict(op=op,ids=[p.uid(self.feed)],send=True),self.ctx)
         cmd("start")
