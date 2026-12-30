@@ -3,13 +3,13 @@
 <button id="settings">设置</button><button id="plus" class="primary">＋ 添加订阅</button></header>
 <section id="guide" aria-label="连接状态">
 <div id="signals" aria-live="polite"><span id="rssSignal">RSS 待读取</span><span id="apiSignal">本体 待读取</span><span id="saveSignal">转存 待读取</span><span id="fillSignal">补番 待读取</span></div>
-<button id="setup">新手设置</button><button id="undo" hidden>撤销上次修改</button><details id="extras"><summary>更多操作</summary><div class="tools"><button id="connectMikan">同步蜜柑</button><button id="stockCheck">核对 Emby</button><button id="test">测试连接</button><button id="wizard">保存位置</button></div></details>
+<button id="setup">新手设置</button><button id="undo" hidden>撤销上次修改</button><details id="extras"><summary>更多操作</summary><div class="tools"><button id="connectMikan">蜜柑追番</button><button id="stockCheck">核对 Emby</button><button id="test">测试连接</button><button id="wizard">保存位置</button></div></details>
 </section>
 <div id="stockNote" class="muted"></div><details id="moreOptions"><summary>保存路径与自动检查</summary><div id="locations" aria-live="polite"></div><button id="scheduleToggle">暂停自动检查</button></details>
 <div id="overview" class="tools"></div><progress id="runProgress" hidden aria-label="已检查订阅"></progress><p id="issue" role="status" hidden></p>
 <section id="checks" hidden aria-live="polite"></section>
 <details id="manual"><summary>新手指南</summary>
-<ol><li>蜜柑只需复制「我的订阅」里的个人 RSS，无需在插件登录。也可以点「同步蜜柑」连接账号，自动查找历史季度。近期没有更新的番剧还可在「我的订阅」点「导入已有订阅」批量补齐。也支持其他 RSS 或 Atom 地址。</li>
+<ol><li>蜜柑只需复制「我的订阅」里的个人 RSS，无需在插件登录。插件会从资源链接自动识别番剧、字幕组和封面。近期没有更新的番剧还可在「我的订阅」点「导入已有订阅」批量补齐。也支持其他 RSS 或 Atom 地址。</li>
 <li>打开「设置 → 基础设置」，填写 RSS 和 OpenAPI 令牌，保存后点「立即检查」。也可以直接在侧栏添加订阅。</li>
 <li>点「保存位置」查看影视探索目录，115 默认直转，点「115 自动改名」确认不受监控的暂存位置后才会创建文件夹。只有一个可用网盘时默认选中。</li>
 <li>默认每 6 小时自动追新，可调整间隔。需要旧集时打开「自动补番」。立即检查只读，立即检查并转存可单次执行。</li><li>补集前请到 TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并「保存并同步」。完成后回到「更多操作 → 核对 Emby」查看已核实的季数。</li></ol>

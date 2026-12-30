@@ -1,10 +1,8 @@
 """RSS 剧集解析、候选排序及追更记录。"""
 import hashlib
-import datetime
 import time
 import re
 import unicodedata
-from urllib.parse import urlencode
 
 EP = re.compile(r"(?i)(?:(?<![a-z0-9])S(\d{1,2})[ ._-]*E|第\s*|(?:^|[\s._-])(?:EP?|-\s*)|\[\s*)(\d{1,4})(?:v\d+)?(?=\s*[\]集话話期]|[\s._]|$)")
 SEASON = re.compile(r"(?i)(?:第([一二三四五六七八九十\d]+)季|\b(?:season\s*|S)(\d{1,2})\b)")
@@ -145,56 +143,6 @@ def progress(show, sent):
     complete = bool(total and set(range(1,total+1)) <= have)
     stopped = show.get("stop",False) or show.get("unfollowed",False) or (show.get("auto",True) and show.get("auto_stop",True) and complete)
     return dict(gaps=gaps, sent=sorted(sent), confirmed=sorted(have), complete=complete, stopped=stopped)
-
-
-def poster_url(value):
-    if not isinstance(value,str):
-        return ""
-    match = re.fullmatch(r"(?:https://image\.tmdb\.org/t/p/(?:original|w\d+))?(/[\w-]+\.(?:jpg|png|webp))",value)
-    return "https://image.tmdb.org/t/p/w342"+match[1] if match else ""
-
-
-def search(get, name):
-    data = get("/api/media/search?"+urlencode(dict(q=name,media_type="tv",page=1)))
-    items = data.get("items",[]) if isinstance(data,dict) else data
-    results = []
-    for item in items or []:
-        if not isinstance(item,dict) or item.get("entity_type") in ("movie","person"):
-            continue
-        tid = item.get("tmdb_id") or (item.get("external_id") if item.get("source")=="tmdb" else None)
-        if not re.fullmatch(r"\d{1,12}",str(tid)):
-            continue
-        results.append(dict(tmdb=str(tid),title=str(item.get("title",""))[:100],
-                            year=str(item.get("year") or "")[:4],
-                            poster=poster_url(item.get("poster_url")) or poster_url(item.get("poster_path"))))
-    return results[:10]
-
-
-def apply_match(show, item, get):
-    if item.get("title"):
-        show.update(tmdb_title=item["title"],year=item.get("year",""))
-    show.update(tmdb=item["tmdb"],poster=item["poster"])
-    season=show.get("target_season",show["season"])
-    offset=show.get("offset",0)
-    data = get(f"/api/media/details/tmdb/tv/{item['tmdb']}/season/{season}")
-    if not isinstance(data,dict):
-        return
-    episodes = data.get("episodes") or []
-    numbers = {int(x["episode_number"]) for x in episodes if isinstance(x,dict) and str(x.get("episode_number")).isdigit()}
-    numbers.discard(0)
-    today=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
-    aired=[int(e["episode_number"]) for e in episodes if isinstance(e,dict)
-           and str(e.get("episode_number","")).isdigit() and 0<int(e["episode_number"])<=999
-           and re.fullmatch(r"\d{4}-\d{2}-\d{2}",str(e.get("air_date",""))) and str(e["air_date"])<=today]
-    future=sorted((e["air_date"],int(e["episode_number"])) for e in episodes if isinstance(e,dict)
-                  and str(e.get("episode_number","")).isdigit() and re.fullmatch(r"\d{4}-\d{2}-\d{2}",str(e.get("air_date",""))) and e["air_date"]>today)
-    show["next_air"]=next(([date,num-offset] for date,num in future if num>offset),[])
-    if aired:
-        show["aired"]=max(0,max(aired)-offset)
-    total = data.get("episode_count") or (len(numbers) if numbers and max(numbers)==len(numbers) else 0)
-    if str(total).isdigit() and 0<int(total)<=999 and not show.get("manual_total"):
-        show.update(total=max(0,int(total)-offset))
-    show["poster"] = poster_url(data.get("poster_path")) or poster_url(data.get("poster_url")) or item["poster"]
 
 
 def parse_owned(text):

@@ -10,7 +10,7 @@ import series
 import staging
 import reconcile
 import follow
-import mikan_account
+import mikan
 import control
 import hashlib
 import json
@@ -56,6 +56,7 @@ def feed_url(url):
     if url.lower().startswith("magnet:"):
         raise ValueError("这是单集磁链。请粘贴蜜柑单番网址或 RSS 地址，才能持续追更。")
     u = address(url)
+    if any(u.hostname.lower().rstrip(".")==d or u.hostname.lower().rstrip(".").endswith("."+d) for d in ("tmdb.org","themoviedb.org")):raise ValueError("请使用订阅源地址")
     if u.hostname in MIKAN:
         root = "https://" + u.hostname
         if u.path.lower().rstrip("/") == "/rss/mybangumi" and not any(
@@ -84,7 +85,41 @@ _batch_deadline=ContextVar("batch_deadline",default=None)
 _page_deadline=None
 
 
+_network=ContextVar("rss_network",default=None)
+
+
+def network_summary(context,counts=None):
+    path=Path(context["data_dir"])/"requests.sqlite3"
+    day=int((time.time()+28800)//86400)
+    if not counts and not path.exists():return {}
+    try:
+        with closing(sqlite3.connect(path,timeout=0.2)) as db,db:
+            if counts:
+                db.execute("CREATE TABLE IF NOT EXISTS daily(day INTEGER,kind TEXT,n INTEGER,PRIMARY KEY(day,kind))")
+                db.execute("DELETE FROM daily WHERE day<>?",(day,))
+                db.executemany("INSERT INTO daily VALUES(?,?,?) ON CONFLICT(day,kind) DO UPDATE SET n=n+excluded.n",
+                               [(day,k,v) for k,v in counts.items()])
+            return dict(db.execute("SELECT kind,n FROM daily WHERE day=?",(day,)))
+    except sqlite3.Error:return {}
+
+
+def measured(fn,context,*args):
+    counts={}
+    key=_network.set(counts)
+    try:return fn(*args,context)
+    finally:
+        _network.reset(key)
+        if counts:network_summary(context,counts)
+
+
 def request(url, proxy="", token="", body=None, timeout=None):
+    dest=urlsplit(url)
+    host=(dest.hostname or "").lower().rstrip(".")
+    if any(host==d or host.endswith("."+d) for d in ("tmdb.org","themoviedb.org")) or (
+            token and dest.path.startswith(("/api/media/search","/api/media/details/","/api/organize-history/recognize-test"))):
+        raise RuntimeError("已禁止外部影视资料查询")
+    kind="inventory" if token and "/inventory/" in dest.path else "ttd" if token else "mikan" if host in MIKAN else "rss"
+    counts=_network.get()
     if _page_deadline is not None:
         left=_page_deadline-time.monotonic()
         if left<0.4:
@@ -104,10 +139,12 @@ def request(url, proxy="", token="", body=None, timeout=None):
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
     headers = {"User-Agent": "RSSFollow/0.1.7", "Accept-Encoding": "identity"}
+    if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
         req = Request(url, None if body is None else json.dumps(body).encode(), headers)
+        if counts is not None:counts[kind]=counts.get(kind,0)+1
         with opener.open(req, timeout=timeout or (30 if token else 12)) as res:
             data = res.read(4194305)
             mime = res.headers.get_content_type()
@@ -187,7 +224,7 @@ def identify(link):
             return "分享", u.hostname + u.path.rstrip("/"), link
 
 
-def entries(data, details=False, dates=None, sizes=None):
+def entries(data, details=False, dates=None, sizes=None, covers=None):
     if b"<!DOCTYPE" in data.upper().replace(b"\0", b""):
         raise RuntimeError("订阅含 DTD 或返回了网页，请检查 RSS 地址")
     try:
@@ -201,6 +238,9 @@ def entries(data, details=False, dates=None, sizes=None):
         if tag(item) not in ("item", "entry"):
             continue
         title = next(("".join(e.itertext()).strip() for e in item if tag(e) == "title"), "") or "未命名"
+        if covers is not None:
+            art=mikan.rss_cover(item)
+            if art:covers[title]=art
         if sizes is not None:
             size=next((e.get("length") for e in item.iter() if tag(e)=="enclosure" and e.get("length","").isdigit()),"")
             if size and len(size)<=16:
@@ -505,12 +545,10 @@ def fetch_lane(db,row,shows,cfg):
             name=row["label"]
         else:
             raw=request("https://mikanani.me/Home/Episode/"+anchor,proxy,timeout=3)
-            match=re.search(rb"/RSS/Bangumi\?bangumiId=(\d{1,10})&(?:amp;)?subgroupid=(\d{1,10})\b",raw,re.I)
-            if not match:
-                raise ValueError()
-            mid,gid=(v.decode() for v in match.groups())
-            label=re.search(rb'/Home/PublishGroup/\d+[^>]*>([^<]{1,150})<',raw)
-            name=clean(html.unescape(label[1].decode("utf8","replace"))) if label else "栏目 "+gid
+            data=mikan.episode(raw,anchor)
+            mid,gid=data["mid"],data["gid"]
+            if not mid or not gid:raise ValueError()
+            name=clean(data["label"]) or "栏目 "+gid
         if show.get("bangumi",mid)!=mid:
             raise ValueError()
         url="https://mikanani.me/RSS/Bangumi?bangumiId="+mid+"&subgroupid="+gid
@@ -555,10 +593,7 @@ def fetch_lane(db,row,shows,cfg):
             db.execute("UPDATE lanes SET checked=?,due=?,failed=0,label=? WHERE feed=? AND sid=? AND lane=?",
                        (time.time(),time.time()+interval(cfg)*3500,name,fid,sid,lane))
         show["bangumi"]=mid
-        if cfg.get("metadata",True) and not show.get("poster"):
-            art=re.search(rb'bangumi-poster[^>]*?(/images/Bangumi/[\w/-]+\.(?:jpg|png|webp))',raw,re.I)
-            if art:
-                show["poster"]="https://mikanani.me"+art[1].decode()
+        if not known:mikan.apply(show,data)
         return True
     except follow.ERRORS:
         delay=min(21600,900*2**min(row["failed"],5))
@@ -622,9 +657,7 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
             if show.get("mikan_hash") and not (cfg.get("_personal") or cfg.get("_single")):
                 if not show.get("bangumi"):
                     raw=request("https://mikanani.me/Home/Episode/"+show["mikan_hash"],checked_proxy(cfg),timeout=3)
-                    mid=re.search(rb"/Home/Bangumi/(\d{1,10})",raw)
-                    if mid:
-                        show["bangumi"]=mid[1].decode()
+                    mikan.apply(show,mikan.episode(raw,show["mikan_hash"]))
                 if show.get("bangumi"):
                     raw=request("https://mikanani.me/RSS/Bangumi?bangumiId="+show["bangumi"],checked_proxy(cfg),timeout=4)
                     found={add(t,links) for t,links in entries(raw,sizes=sizes)}
@@ -749,7 +782,7 @@ def execute(params, context, state):
         x["auto_stop"]=cfg["auto_stop"]
         if not cfg["inventory"] or not follow.verified(x):
             x.pop("inventory",None)
-    if (not single or active) and cfg["inventory"] and connected(cfg) and any(x.get("tmdb") for x in shows.values()):
+    if (not single or active) and cfg["inventory"] and connected(cfg) and shows:
         state["stock"]=check_inventory(media_get(cfg,3),state,min(deadline-3,time.monotonic()+5))
     elif not cfg["inventory"]:
         state["stock"]="已关闭"
@@ -802,7 +835,8 @@ def execute(params, context, state):
             try:
                 raw = request(feed, proxy, timeout=8) if single else request(feed, proxy)
                 dates,sizes = {},{}
-                items = list(entries(raw, True, dates,sizes))
+                covers={}
+                items = list(entries(raw, True, dates,sizes,covers))
                 extras=[]
                 mid=parse_qs(urlsplit(feed).query).get("bangumiId",[""])[0]
                 single_id=mid if urlsplit(feed).hostname in MIKAN and urlsplit(feed).path.lower()=="/rss/bangumi" and re.fullmatch(r"\d{1,10}",mid) else ""
@@ -810,6 +844,10 @@ def execute(params, context, state):
                 fid=uid(feed)
                 with lib:
                     snapshot(lib,feed,relevant,shows,dates,sizes,single_id)
+                    for title,poster in covers.items():
+                        parsed=series.parse(clean(title)) or series.collection(clean(title))
+                        if parsed and parsed[0] in shows:
+                            shows[parsed[0]]["poster"]=poster
                     if personal(feed):
                         resume_tracks(lib,fid,shows,cfg,repairs,bool(single and not active))
                 if not single:
@@ -854,6 +892,16 @@ def execute(params, context, state):
                 info.update(name="蜜柑 · 我的订阅" if personal(feed) else channel(raw), count=len(items), checked=stamp(), error="", matched=0,
                             latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
                             seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={}, unknown={}, packs={})
+                info["unparsed"]={}
+                if personal(feed):
+                    for t,links,_ in relevant:
+                        if series.parse(clean(t)) or series.collection(clean(t)):continue
+                        for digest,(kind,link) in links.items():
+                            if kind=="磁力":info["unparsed"][digest]=identify(link)[1]
+                    info["retry_title"]={k:v for k,v in info.get("retry_title",{}).items() if k in info["unparsed"]}
+                    if not single and time.monotonic()<extra_deadline:
+                        recover_title(state,fid,cfg)
+                    if not single and next(pending_mikan_titles(state,fid),None):state["continue_queue"]=True
                 if new:
                     today=time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800))
                     if state.get("update_day")!=today:
@@ -1061,7 +1109,7 @@ def execute(params, context, state):
             candidates = db.execute("SELECT id,title,kind,link,scope " + pending + " ORDER BY rowid", scopes).fetchall()
             if focused:
                 candidates=[row for row in candidates if belongs(row[1])]
-            if cfg["inventory"] and any(x.get("tmdb") and not x.get("inventory_time") for x in shows.values()) and time.monotonic()<deadline-20:
+            if cfg["inventory"] and connected(cfg) and any(not x.get("inventory_time") and not x.get("alias") for x in shows.values()) and time.monotonic()<deadline-20:
                 state["stock"]=check_inventory(media_get(cfg,3),state,time.monotonic()+6)
             by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db,cfg,picks,wanted)
@@ -1240,8 +1288,13 @@ def load_state(context):
         return {"sources": {}, "checks": {}, "history": []}
     try:
         state=json.loads(path.read_text(encoding="utf8"))
-        old=state.pop("account",{})
-        if old.get("fid"):
+        for show in state.get("series",{}).values():
+            if show.get("poster") and not mikan.cover(show["poster"]):
+                show.pop("poster",None)
+                show.pop("attempt",None)
+        state.pop("matches",None)
+        for old in (state.pop("binding",{}),state.pop("account",{})):
+            if not old.get("fid"):continue
             # 按原订阅编号迁移已同步的卡片。绝不读取登录凭据。
             fid=old["fid"]
             with closing(catalog(context)) as db,db:
@@ -1251,6 +1304,8 @@ def load_state(context):
                     show=state.get("series",{}).get(sid)
                     if not show or not re.fullmatch("[0-9]{1,10}",mid):
                         continue
+                    if show.get("unfollowed"):continue
+                    show.setdefault("bangumi",mid)
                     lane="import-"+mid
                     db.execute("INSERT OR IGNORE INTO lanes(feed,sid,lane,anchor,active,label) VALUES(?,?,?,?,1,'单番追更')",(fid,sid,lane,mid))
                     db.execute("INSERT OR IGNORE INTO tracks VALUES(?,?,?,?,?,?)",(fid,sid,lane,mid,"",show.get("latest") or None))
@@ -1294,104 +1349,6 @@ def search_resources(query, params, context):
                     return {"items": list(matches.values())}
     return {"items": list(matches.values())}
 
-
-
-def sync_account(state,params,context,fid,login=None,background=False):
-    feed=next((s for s in combined(params,state) if personal(s) and uid(s)==fid),None)
-    if not feed:
-        raise ValueError("请先添加并启用蜜柑个人 RSS")
-    previous=state.get("binding",{})
-    if previous.get("fid")!=fid:
-        previous={}
-    try:
-        result=mikan_account.sync(context,credentials(params)[1],checked_proxy(params),feed,previous,login,background)
-    except Exception as exc:
-        msg="蜜柑连接失败，请检查网络、登录信息和个人 RSS"
-        if isinstance(exc,mikan_account.Problem):
-            msg=str(exc)
-        elif isinstance(exc,RuntimeError) and str(exc).startswith(("会话失效","登录失效","未读到蜜柑","蜜柑名单格式")):
-            msg=str(exc)
-        if login is None:
-            previous["error"]=msg
-        raise RuntimeError(msg) from None
-    result.update(fid=fid,attempt=time.time())
-    known=state.setdefault("series",{})
-    for mid,card in result["entries"].items():
-        sid=next((k for k,v in known.items() if v.get("bangumi")==mid and not v.get("alias")),None)
-        p=series.parse(card["name"]+" - 01")
-        if not sid and p and not known.get(p[0],{}).get("alias") and known.get(p[0],{}).get("bangumi",mid)==mid:
-            sid=p[0]
-        sid=sid or uid("mikan:"+mid)
-        x=known.setdefault(sid,dict(name=card["name"],latest=0,season=p[2] if p else 1))
-        x.update(bangumi=mid,account_feed=fid,official=card["name"])
-        if card["poster"] and not x.get("poster"):
-            x["poster"]=card["poster"]
-        card["sid"]=sid
-    with closing(catalog(context)) as db,db:
-        db.execute("UPDATE lanes SET active=0 WHERE feed=? AND lane LIKE 'account-%'",(fid,))
-        account_lanes(db,fid,result)
-        for mid,card in previous.get("entries",{}).items():
-            k=card.get("sid")
-            if mid not in result["entries"] and k in known and not db.execute(
-                "SELECT 1 FROM lanes WHERE sid=? AND active AND (feed<>? OR lane LIKE 'import-%')",(k,fid)).fetchone():
-                known[k]["unfollowed"]=True
-        for card in result["entries"].values():
-            known[card["sid"]].pop("unfollowed",None)
-    state["binding"]=result
-
-
-def account_lanes(db,fid,account):
-    for mid,card in account.get("entries",{}).items():
-        db.execute("""INSERT INTO lanes(feed,sid,lane,anchor,active,label) VALUES(?,?,?,?,1,'蜜柑订阅')
-        ON CONFLICT(feed,sid,lane) DO UPDATE SET active=1,due=CASE WHEN checked<? THEN 0 ELSE due END""",
-        (fid,card["sid"],"account-"+mid,mid,account["at"]))
-
-
-def account_action(action,payload,context,state,params):
-    a=state.get("binding",{})
-    if action=="account_off":
-        for show in state.get("series",{}).values():
-            if show.get("account_feed")==a.get("fid") and show.pop("unfollowed",False):
-                show["stop"]=True
-        for name in ("binding.enc","binding-login.enc"):
-            (Path(context["data_dir"])/name).unlink(missing_ok=True)
-        state.pop("binding",None)
-        with closing(catalog(context)) as db,db:
-            db.execute("UPDATE lanes SET active=0 WHERE feed=? AND lane LIKE 'account-%'",(a.get("fid"),))
-        save_state(state,context)
-        return dashboard(params,state,context)
-    if action=="account_sync":
-        if not a.get("fid") or a["fid"]!=payload.get("id"):
-            raise ValueError("请先核实当前关联账号")
-        try:
-            sync_account(state,params,context,payload.get("id"))
-        finally:
-            save_state(state,context)
-        return dashboard(params,state,context)
-    feeds=[f for f in combined(params,state) if personal(f)]
-    key=payload.get("id")
-    if key:
-        feeds=[f for f in feeds if uid(f)==key]
-        if not feeds:
-            raise ValueError("所选个人订阅已停用，请刷新")
-    if a.get("fid") and a["fid"]!=key:
-        raise ValueError("请先断开已有账号")
-    if not feeds and len(combined(params,state))>=20:
-        raise ValueError("订阅已满，请先腾出一个位置")
-    if not connected(params):
-        raise ValueError("请先在基础设置保存 OpenAPI 令牌")
-    result=mikan_account.login_step(context,credentials(params)[1],checked_proxy(params),action,payload,feeds)
-    if action!="account_verify":
-        return result
-    feed=feed_url(result)
-    fid=uid(feed)
-    if feed not in combined(params,state):
-        if fid in state["sources"]:
-            raise ValueError("此个人订阅已暂停，请手动恢复")
-        state["sources"][fid]=dict(url=feed,enabled=True,name="蜜柑 · 我的订阅")
-    state["binding"]=dict(a,fid=fid,entries=a.get("entries",{}),error="登录成功，名单尚未同步")
-    save_state(state,context)
-    return dict(fid=fid)
 
 
 def import_show(payload,state,params,context):
@@ -1534,6 +1491,10 @@ def interval(params):
 
 
 def run(params,context):
+    return measured(_run,context,params)
+
+
+def _run(params,context):
     with control.exclusive(context):
         context=dict(context,_heartbeat=True)
         signal=control.status(context)
@@ -1567,24 +1528,11 @@ def run_cycle(params,context):
     tick=int((now+28800)//(hours*3600))
     fresh=state.get("last_interval",6)!=hours or state.get("last_tick")!=tick
     feeds=[uid(f) for f in combined(p,state)]
-    binding=state.get("binding",{})
     # 轮转维护和订阅，每次唤醒仅执行一类网络任务。
     queue=[fid for fid in state.get("feed_queue",[]) if fid in feeds]
     retry=state.get("next_attempt",0)
     scan=fresh or queue or state.get("continue_queue") or (retry and retry<=now)
     maintenance=not scan or (not fresh and state.get("last_work")=="scan")
-    syncing=len(binding.get("windows",{}))<binding.get("total",0) and not binding.get("error")
-    if maintenance and binding.get("fid") in feeds and now-binding.get("attempt",0)>=(360 if syncing else 1800):
-        try:
-            sync_account(state,p,context,binding["fid"],background=True)
-            if set(state["binding"]["entries"])!=set(binding.get("entries",{})):
-                state["continue_queue"]=True
-        except (ValueError,RuntimeError) as exc:
-            binding["error"]=str(exc)[:140]
-        state["binding"]["attempt"]=time.time()
-        state["last_work"]="account"
-        save_state(state,context)
-        return idle(state["binding"].get("error") or "已核对蜜柑订阅")
     if maintenance and (Path(context["data_dir"])/"handoff.sqlite3").exists():
         try:
             worked=task_check(context,state,p)
@@ -1673,6 +1621,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
         for card in cards:
             if card["enabled"] and not card["error"]:
                 card["pending"]=sum(1 for _ in due_lanes(db,card["id"],state.get("series",{})))
+                if card["personal"]:card["pending"]+=sum(1 for _ in pending_mikan_titles(state,card["id"]))
                 card["failedHistory"]=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(card["id"],)).fetchone()[0]
     items=wall(state,params,context)
     totalShows=len(items)
@@ -1719,12 +1668,8 @@ def dashboard(params, state, context, page=0, query="", mode=None):
         items=[x for x in items if x["available"] and not x["stopped"]]
     page=min(max(0,page),max(0,(len(items)-1)//24))
     stage=state.get("stage",{})
-    a=state.get("binding",{})
-    account_ids={v.get("sid") for v in a.get("entries",{}).values()}-{None}
-    recent=set(state["checks"].get(a.get("fid"),{}).get("episodes",{}))
-    additional=[v.get("name","")[:120] for v in a.get("entries",{}).values() if v.get("sid") not in recent]
-    binding=dict(additional=additional[:30],at=a.get("at"),mapped=len(account_ids),recent=len(account_ids&recent),id=a.get("fid",""),count=len(a.get("entries",{})),error=a.get("error",""),scanned=len(a.get("windows",{})),total=a.get("total",0))
-    return dict(lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),binding=binding,control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+    legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
+    return dict(lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -1745,20 +1690,16 @@ def media_name(show):
 def preflight(params,state):
     def verify(task):
         item=state.get("series",{}).get(task.get("sid"),{})
-        if not item.get("tmdb"):raise ValueError("请先匹配 TMDB 条目")
-        base,token=credentials(params)
-        target=task["settings"]["target"].get("path","")
-        filename=next(n for n in task["names"].values() if Path(n).suffix.lower() in staging.VIDEO)
-        data=request(base+"/api/organize-history/recognize-test",token=token,timeout=4,
-                     body=dict(source="115网盘",name=filename,source_path=target.rstrip("/")+"/"+filename,
-                               sibling_filenames=list(task["names"].values())))
-        result=data.get("result") or data.get("data") or data
-        if data.get("success") is False or not isinstance(result,dict):
-            raise ValueError("TTD 识别测试未通过，保留暂存文件")
-        for field,value in (("tmdb_id",item["tmdb"]),("season",task.get("target_season",task["season"])),("episode",task.get("target_ep",task["ep"]))):
-            actual=result.get(field,result.get(field+"_number"))
-            if not str(actual).isdigit() or int(actual)!=int(value):
-                raise ValueError("TTD 识别结果不明确或季集冲突，请核对")
+        videos=[n for n in task["names"].values() if Path(n).suffix.lower() in staging.VIDEO]
+        if not item or len(videos)!=1:raise ValueError("片名或文件不明确，保留暂存文件")
+        season=task.get("target_season",task["season"])
+        ep=task.get("target_ep",task["ep"])
+        if season!=item.get("target_season",item["season"]) or ep!=task["ep"]+item.get("offset",0):
+            raise ValueError("季集映射已变化，保留暂存文件")
+        stem=Path(videos[0]).stem
+        expected=staging.safe(media_name(item))
+        if not expected or not re.fullmatch(re.escape(expected)+r"(?: - | )S%02dE%02d(?: .*)?"%(season,ep),stem) or len(re.findall(r"(?i)S\d+E\d+",stem))!=1:
+            raise ValueError("本地片名或季集冲突，保留暂存文件")
     return verify if params.get("preflight") else None
 
 
@@ -1782,8 +1723,10 @@ def task_check(context,state,params,force=False,advance=True):
 
 def safe_action(action,payload,context,state,params):
     try:
-        if action.startswith("account_"):
-            return account_action(action,payload,context,state,params)
+        if action=="account_off":
+            for name in ("binding.enc","binding-login.enc","account.enc"):
+                (Path(context["data_dir"])/name).unlink(missing_ok=True)
+            return dashboard(params,state,context)
         if action=="task_list":
             return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True,payload.get("category"),payload.get("sid"),payload.get("episodes"),str(payload.get("query",""))[:100],payload.get("group") is True,drive=payload.get("drive",""))
         if action=="task_change":
@@ -1807,10 +1750,8 @@ def safe_action(action,payload,context,state,params):
         else:
             return cloud_action(action,payload,context,state,params)
         return dashboard(params,state,context)
-    except mikan_account.Problem as exc:
-        return dict(problem=str(exc))
     except ImportError:
-        return dict(problem="容器缺少依赖，请检查 requests、cryptography 或 p115client")
+        return dict(problem="容器缺少依赖，请检查 p115client")
     except OSError:
         return dict(problem="连接或数据目录读写失败，请核对网络和持久卷")
     except (ValueError,RuntimeError) as exc:
@@ -1825,6 +1766,10 @@ def safe_action(action,payload,context,state,params):
 
 
 def handle_page_action(action, payload, context):
+    return measured(_handle,context,action,payload)
+
+
+def _handle(action,payload,context):
     if action=="control":
         op=payload.get("op")
         if op not in ("start","finish","pause","resume","stop","on","off","status"):
@@ -1849,16 +1794,7 @@ def handle_page_action(action, payload, context):
 def page_action(action,payload,context):
     state = load_state(context)
     params = effective(context["params"], context)
-    if action=="mikan_probe":
-        proxy=checked_proxy(params)
-        try:
-            with mikan_account.client(proxy) as session:
-                page=mikan_account.Page(mikan_account.read(session,"/Home/MyBangumi"))
-            text="登录表单可访问" if page.csrf else "账号页可访问，未识别登录表单，请检查网站验证"
-        except (ImportError,mikan_account.Problem) as exc:
-            text="容器缺少 requests" if isinstance(exc,ImportError) else str(exc)
-        return dict(text=params["_route"]+" · "+text)
-    if action.startswith("account_") or action in ("folders","stage_default","stage_verify","stage_on","stage_off","stage_poll","task_list","task_check","task_change"):
+    if action=="account_off" or action in ("folders","stage_default","stage_verify","stage_on","stage_off","stage_poll","task_list","task_check","task_change"):
         return safe_action(action,payload,context,state,params)
     if action=="libraries":
         try:rows=follow.servers(media_get(params))
@@ -1886,14 +1822,17 @@ def page_action(action,payload,context):
     if action=="calendar":
         items=sorted([x["next_air"][0],x.get("official") or x["name"],x["next_air"][1],k]
                      for k,x in state.get("series",{}).items() if x.get("next_air") and not x.get("alias") and not x.get("stop"))
-        return dict(items=items[:200])
+        weekly=sorted(([x["weekday"],x.get("official") or x["name"],k] for k,x in state.get("series",{}).items()
+                      if x.get("weekday") and not any(x.get(f) for f in ("alias","stop","ended","unfollowed","archived"))
+                      and not x.get("next_air") and not (x.get("total") and x["latest"]>=x["total"])),key=lambda row:"一二三四五六日天".find(row[0][-1]))
+        return dict(items=items[:200],weekly=weekly[:200])
     if action=="import_show":
         return import_show(payload,state,params,context)
     if action=="proxy_test":
-        base,token=credentials(params)
-        result=request(base+"/api/proxy_settings/test",token=token,body={},timeout=8)
-        ok=result.get("success",result.get("ok")) if isinstance(result,dict) else None
-        return {"text":"TTD 代理测试通过" if ok is True else "TTD 代理测试失败" if ok is False else "TTD 已返回测试报告，实际可用性请看 RSS 测试结果"}
+        proxy=checked_proxy(params)
+        raw=request(mikan.ROOT+"/RSS/Classic",proxy,timeout=6)
+        next(entries(raw),None)
+        return {"text":"蜜柑公开 RSS 可访问 · "+params["_route"]}
     if action=="submit_scan":
         global _page_deadline
         fid=payload.get("id")
@@ -1926,8 +1865,11 @@ def page_action(action,payload,context):
                 with db:
                     resume_tracks(db,fid,state["series"],params,set(state.get("repair",[])))
                 save_state(state,context)
+            elif next(pending_mikan_titles(state,fid),None):
+                recover_title(state,fid,params)
+                save_state(state,context)
             if payload.get("brief"):
-                return dict(pending=sum(1 for _ in due_lanes(db,fid,state.get("series",{}))))
+                return dict(pending=sum(1 for _ in due_lanes(db,fid,state.get("series",{})))+sum(1 for _ in pending_mikan_titles(state,fid)))
         return dashboard(params,state,context)
     if action=="history_check":
         ticket=payload.get("ticket","")
@@ -2056,11 +1998,14 @@ def page_action(action,payload,context):
     if action=="posters":
         show=state.get("series",{}).get(payload.get("id"))
         broken=payload.get("broken") is True
-        if show and params.get("metadata",True) and (broken or not show.get("poster") or (connected(params) and not show.get("tmdb"))) and not show.get("alias"):
-            old=show.pop("poster","") if broken else show.get("poster","")
-            fill_poster(show,params,old.startswith("https://mikanani.me/"))
-            if old and not show.get("poster"):
-                show["poster"]=old
+        if show and not broken and not show.get("poster") and show.get("bangumi"):
+            reuse=next((x["poster"] for x in state.get("series",{}).values() if x.get("bangumi")==show["bangumi"] and x.get("poster")),None)
+            if reuse:
+                show["poster"]=reuse
+                save_state(state,context)
+        if show and params.get("metadata",True) and (broken or not show.get("poster")) and (payload.get("manual") or time.time()-show.get("attempt",0)>=21600) and not show.get("alias"):
+            if broken:show.pop("poster",None)
+            fill_poster(show,params)
             save_state(state,context)
         return dashboard(params,state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],payload.get("mode","all"))
     if action=="unknown":
@@ -2111,9 +2056,6 @@ def page_action(action,payload,context):
                 db.execute("DELETE FROM resources WHERE feed=?",(key,))
                 db.execute("DELETE FROM lanes WHERE feed=?",(key,))
                 db.execute("DELETE FROM tracks WHERE feed=?",(key,))
-            if state.get("binding",{}).get("fid")==key:
-                state.pop("binding",None)
-                (Path(context["data_dir"])/"binding.enc").unlink(missing_ok=True)
             del state["sources"][key]
             state["checks"].pop(key, None)
             save_state(state, context)
@@ -2379,60 +2321,64 @@ def drives(data):
     return out
 
 
-def fill_poster(show,params,skip_mikan=False):
+def fill_poster(show,params):
     show["attempt"]=time.time()
-    show["poster_note"]="未找到唯一同名结果，可手动搜索"
-    if show.get("mikan_hash") and not skip_mikan and not show.get("poster"):
-        try:
-            raw=request("https://mikanani.me/Home/Episode/"+show["mikan_hash"],checked_proxy(params),timeout=3)
-            mid=re.search(rb"/Home/Bangumi/(\d{1,10})",raw)
-            if mid:
-                show["bangumi"]=mid[1].decode()
-            match=re.search(rb'bangumi-poster[^>]*?(/images/Bangumi/[\w/-]+\.(?:jpg|png|webp))',raw,re.I)
-            if match:
-                show["poster"]="https://mikanani.me"+match[1].decode()
-        except RuntimeError:
-            pass
-    if connected(params):
-        get=media_get(params,2)
-        try:
-            item=None
-            if show.get("tmdb"):
-                item=dict(tmdb=show["tmdb"],poster=show.get("poster",""))
-            else:
-                name=series.lookup_name(show.get("official") or show["name"])
-                hits=[x for x in series.search(get,name) if series.norm(x["title"])==series.norm(name)]
-                if len(hits)==1:
-                    item=hits[0]
-            if item:
-                original=show.get("poster")
-                try:
-                    series.apply_match(show,item,get)
-                finally:
-                    if original:
-                        show["poster"]=original
-        except (RuntimeError,ValueError,TypeError,AttributeError):
-            show["poster_note"]="本体匹配失败，稍后可重试"
-        if show.get("tmdb") and not show.get("poster"):
-            try:
-                data=get("/api/media/details/tmdb/tv/"+show["tmdb"])
-                if isinstance(data,dict):
-                    show["poster"]=series.poster_url(data.get("poster_path")) or series.poster_url(data.get("poster_url"))
-            except (ValueError,RuntimeError):
-                pass
-            show["poster_note"]="已匹配，暂无可用海报"
-    elif not show.get("poster"):
-        show["poster_note"]="连接 OpenAPI 后可搜索海报"
-    if show.get("poster"):
-        show.pop("poster_note",None)
+    show["poster_note"]="蜜柑暂无封面，使用片名占位"
+    try:
+        anchor=show.get("mikan_hash","")
+        if not show.get("bangumi") and re.fullmatch("[a-f0-9]{40}",anchor):
+            raw=request(mikan.ROOT+"/Home/Episode/"+anchor,checked_proxy(params),timeout=3)
+            mikan.apply(show,mikan.episode(raw,anchor))
+        mid=show.get("bangumi","")
+        if not show.get("poster") and re.fullmatch("[1-9][0-9]{0,9}",mid):
+            raw=request(mikan.ROOT+"/api/v1/bangumi/"+mid,checked_proxy(params),timeout=3)
+            mikan.details(show,raw)
+    except follow.ERRORS:
+        show["poster_note"]="蜜柑资料暂不可用，稍后再试"
+    if show.get("poster"):show.pop("poster_note",None)
 
 
 def enrich(state,params,deadline):
+    known={x["bangumi"]:x["poster"] for x in state.get("series",{}).values() if x.get("bangumi") and x.get("poster")}
     for show in sorted(state.get("series",{}).values(),key=lambda x:x.get("attempt",0)):
-        if time.monotonic()>=deadline:
-            break
-        if not show.get("alias") and (not show.get("poster") or (connected(params) and (not show.get("tmdb") or (not show.get("ended") and time.time()-show.get("attempt",0)>86400)))) and time.time()-show.get("attempt",0)>=3600:
+        if time.monotonic()>=deadline:break
+        if show.get("alias") or show.get("poster") or not (show.get("bangumi") or show.get("mikan_hash")):continue
+        if show.get("bangumi") in known:
+            show["poster"]=known[show["bangumi"]]
+        elif time.time()-show.get("attempt",0)>=21600:
             fill_poster(show,params)
+            if show.get("bangumi") and show.get("poster"):known[show["bangumi"]]=show["poster"]
+
+
+def pending_mikan_titles(state,fid):
+    check=state.get("checks",{}).get(fid,{})
+    for key,anchor in check.get("unparsed",{}).items():
+        if key not in state.get("assignments",{}) and time.time()>=check.get("retry_title",{}).get(key,0):
+            yield key,anchor
+
+
+def recover_title(state,fid,params):
+    # 只关联作品。不能根据未解析的标题推断集号或生成补集任务。
+    pair=next(pending_mikan_titles(state,fid),None)
+    if not pair:return
+    key,anchor=pair
+    info=state["checks"][fid]
+    info.setdefault("retry_title",{})[key]=time.time()+21600
+    try:
+        raw=request(mikan.ROOT+"/Home/Episode/"+anchor,checked_proxy(params),timeout=3)
+        data=mikan.episode(raw,anchor)
+        if not data["title"] or not data["mid"]:return
+        book=state.setdefault("series",{})
+        existing=[k for k,v in book.items() if v.get("bangumi")==data["mid"] and not v.get("alias")]
+        if len(existing)>1:return
+        part=series.parse(data["title"]+" - 01")
+        sid=existing[0] if existing else uid("mikan:"+data["mid"])
+        x=book.setdefault(sid,dict(name=data["title"],season=part[2] if part else 1,latest=0))
+        mikan.apply(x,data)
+        state.setdefault("assignments",{})[key]=sid
+        info["episodes"].setdefault(sid,[])
+    except follow.ERRORS:
+        return
 
 
 def unknown_items(state,params):
@@ -2543,6 +2489,8 @@ def wall(state,params,context):
         if show.get("alias"):
             continue
         show=dict(show,auto_stop=params.get("auto_stop",True))
+        show["poster"]=mikan.cover(show.get("poster"))
+        show["canCover"]=bool(show.get("bangumi") or show.get("mikan_hash"))
         if show.get("official"):
             show["name"]=show["official"]
         show["verified"]=params.get("inventory",True) and follow.verified(show)
@@ -2707,19 +2655,24 @@ def manage(action,payload,context,state,params):
             if key not in state.setdefault("repair",[]):
                 state["repair"].append(key)
         elif action=="lookup":
-            hits=series.search(media_get(params),str(payload.get("name") or show["name"])[:100])
-            state["matches"]={key:hits}
+            query=series.norm(series.lookup_name(str(payload.get("name") or show["name"])[:100]))
+            if not query:raise ValueError("请输入片名")
+            timer=_batch_deadline.set(time.monotonic()+9)
+            try:
+                hits=follow.candidates(media_get(params,3),query,state.get("library",""),time.monotonic()+7)
+            finally:_batch_deadline.reset(timer)
+            state["stock_matches"]={key:hits}
             save_state(state,context)
             return {"items":hits}
         elif action=="match":
-            item=next((x for x in state.get("matches",{}).get(key,[]) if x["tmdb"]==payload.get("tmdb")),None)
-            if not item:
-                raise ValueError("请重新搜索片名")
-            if show.get("tmdb")!=item["tmdb"]:
-                show.pop("aired",None)
-                show.pop("inventory",None)
-                show.pop("inventory_time",None)
-            series.apply_match(show,item,media_get(params,7))
+            item=next((x for x in state.get("stock_matches",{}).get(key,[]) if x["tmdb"]==payload.get("tmdb")),None)
+            if not item:raise ValueError("请重新搜索库存")
+            state.pop("stock_matches",None)
+            state.pop("inventory_cache",None)
+            for field in ("stock_ok","inventory","inventory_time","aired","next_air","stock_reason"):
+                show.pop(field,None)
+            if not show.get("manual_total"):show.pop("total",None)
+            show.update(tmdb=item["tmdb"],tmdb_title=item["title"],year=item["year"])
             show["manual_match"]=True
     save_state(state,context)
     return dashboard(params,state,context)

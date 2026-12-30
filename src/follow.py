@@ -222,13 +222,54 @@ def official(detail,season,offset,token):
     return (numbers(values,offset),ts) if values is not None else (set(),0)
 
 
+def names(show):
+    titles=[show.get("name"),show.get("official"),*show.get("mikan_aliases",[])]
+    return {series.norm(series.lookup_name(v)) for v in titles if isinstance(v,str) and v.strip()}
+
+
+def candidates(get,query,selected,deadline):
+    choices=[r for r in servers(get) if not selected or server_id(r)==selected]
+    if len(choices)!=1:raise ValueError("请先在「核对 Emby」选择库存服务器")
+    root="/api/media/inventory/servers/"+quote(server_id(choices[0]),safe="")
+    hits=[]
+    token=None
+    for page in range(1,501):
+        if time.monotonic()>=deadline:raise ValueError("库存查询超时，请稍后重试")
+        args=dict(page=page,page_size=100)
+        if token:args["inventory_token"]=json.dumps(token)
+        data=get(root+"/works?"+urlencode(args))
+        if not token:token=data.get("inventory_token")
+        if not token or data.get("inventory_token")!=token or data.get("indexing") or data.get("error"):
+            raise ValueError("库存已变化或正在同步，请稍后重试")
+        for row in data["items"]:
+            item=work(row)
+            if item and row.get("status")!="conflict" and any(query in name for name in item["names"]):
+                hits.append(dict(tmdb=item["tmdb"],title=item["title"],year=item["year"]))
+        pages=(data.get("pagination") or {}).get("pages") or data.get("pages")
+        if len(hits)>=30 or (pages and page>=int(pages)) or (not pages and len(data["items"])<100):break
+    return hits[:30]
+
+
+def work(row):
+    tid=str(row.get("tmdb_id",""))
+    if not tid.isdigit() or int(tid)<1 or not row.get("key") or row.get("type")=="movie":return
+    title=str(row.get("title") or row.get("name") or "")[:120]
+    aliases=row.get("aliases") or []
+    return dict(tmdb=tid,title=title,year=str(row.get("year") or "")[:4],
+                names=sorted(names(dict(name=title,official=row.get("original_title"),
+                                        mikan_aliases=aliases if isinstance(aliases,list) else []))))
+
+
 def inventory(get,shows,deadline,selected="",cache=None,force=False):
     # 只跨请求复用同一服务器、同一索引版本、同一组 TMDB 的作品定位结果。
     if cache is None:cache={}
+    active=[x for x in shows if not x.get("alias")]
     targets={}
-    for x in shows:
-        if x.get("tmdb") and not x.get("alias"):
-            targets.setdefault(str(x["tmdb"]),[]).append(x)
+    unmatched=[]
+    for x in active:
+        if x.get("tmdb"):targets.setdefault(str(x["tmdb"]),[]).append(x)
+        else:unmatched.append((x,names(x)))
+    wanted=set().union(*(keys for _,keys in unmatched))
     cache["pending"]=False
     def invalidate(message):
         for x in shows:
@@ -249,12 +290,12 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
         ts=synced(server)
         if server.get("indexing"):return invalidate("Emby 库存同步中，暂缓补旧集")
         if not 0<=time.time()-ts<21600:return invalidate("库存过期或同步时间未知，请到「影视发现 → 库存管理」同步 Emby")
-        if not targets:return invalidate("等待匹配番剧")
+        if not active:return invalidate("等待匹配番剧")
         root="/api/media/inventory/servers/"+quote(sid,safe="")
         first=get(root+"/works?"+urlencode(dict(page=1,page_size=100)))
         token=first.get("inventory_token")
         if not isinstance(token,list) or not token:return invalidate("库存版本未知，暂缓补旧集")
-        signature=[sid,ts,token,sorted(targets)]
+        signature=[sid,ts,token,sorted(targets),sorted(wanted)]
         if cache.get("signature")!=signature or force or not 0<=time.time()-cache.get("at",0)<900:
             invalidate("")
             cache.update(signature=signature,at=time.time(),hits={},page=1)
@@ -269,18 +310,32 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
             if result.get("indexing") or result.get("error") or result.get("code")=="SELECTION_CHANGED" or result.get("inventory_token")!=token:return invalidate(changed)
             rows=result["items"]
             for row in rows:
-                tid=str(row.get("tmdb_id",""))
-                if tid not in targets or not row.get("key") or row.get("type")=="movie":continue
-                if tid in hits or row.get("status")=="conflict":hits[tid]=None
+                item=work(row)
+                if not item:continue
+                tid=item["tmdb"]
+                if tid not in targets and not wanted.intersection(item["names"]):continue
+                if tid in hits or row.get("status")=="conflict":hits[tid]=dict(conflict=True,names=list(set((hits.get(tid) or {}).get("names",[])+item["names"])))
                 else:
                     hits[tid]={k:row.get(k) for k in ("key","status","protected","is_protected","manually_completed")}
+                    hits[tid].update(item)
                     hits[tid]["compared"]=(row.get("comparison") or {}).get("state")=="success"
             pages=(result.get("pagination") or {}).get("pages") or result.get("pages")
             cache["page"]=0 if (pages and page>=int(pages)) or (not pages and len(rows)<100) else page+1
+        for x,keys in unmatched:
+            year=str(x.get("year") or "")
+            rows=[v for v in hits.values() if keys.intersection(v["names"]) and
+                  (not year or not v.get("year") or v.get("year")==year)]
+            if len(rows)!=1 or rows[0].get("conflict"):
+                x["stock_reason"]="同名作品待选择" if rows else "库存中暂无唯一匹配"
+                continue
+            item=rows[0]
+            x.update(tmdb=item["tmdb"],tmdb_title=item["title"],year=item["year"],inventory_match=True)
+            targets.setdefault(item["tmdb"],[]).append(x)
+        cache["signature"]=[sid,ts,token,sorted(targets),sorted(set().union(*(keys for x,keys in unmatched if not x.get("tmdb"))))]
         matched=unknown=0
         for tid,group in targets.items():
             row=hits.get(tid)
-            if not row:continue
+            if not row or row.get("conflict"):continue
             for x in group:
                 if verified(x) and x.get("stock_server")==sid and x.get("stock_generation")==cache["at"] and "stock_missing" in x:
                     if x.get("stock_reason")=="缺号字段待核实":unknown+=1

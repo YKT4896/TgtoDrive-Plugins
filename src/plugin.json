@@ -16,7 +16,7 @@
     "page_js": "page.js",
     "actions": [
       "source_batch", "control", "libraries", "verify_stock", "calendar",
-      "mikan_probe", "account_prepare", "account_login", "account_verify", "account_sync", "account_off",
+      "account_off",
       "status",
       "preview",
       "add",
@@ -59,7 +59,6 @@
       "episodes"
     ],
     "image_origins": [
-      "https://image.tmdb.org",
       "https://mikanani.me"
     ]
   },
@@ -137,7 +136,7 @@
       "label": "订阅代理（通常留空）",
       "type": "text",
       "default": "",
-      "help": "留空优先使用 TTD 全局代理，蜜柑还可使用容器环境代理。手动填写容器可达的 http://主机:端口，不带账号密码。保存后到更多操作 → 同步蜜柑 → 测试账号页。"
+      "help": "留空优先使用 TTD 全局代理，蜜柑还可使用容器环境代理。手动填写容器可达的 http://主机:端口，不带账号密码。保存后到更多操作 → 测试连接。"
     },
     {
       "name": "api_port",
@@ -411,10 +410,10 @@
     },
     {
       "name": "preflight",
-      "label": "移交前严格核对 TTD 识别结果",
+      "label": "移交前严格核对本地文件名",
       "type": "switch",
       "default": false,
-      "help": "仅用于 115 自动改名。需要已匹配 TMDB，预检不明时保留暂存文件。"
+      "help": "仅用于 115 自动改名。本地核对片名和季集，无法确认时保留暂存文件，不调用在线识别。"
     },
     {
       "name": "inventory",
@@ -428,7 +427,7 @@
       "label": "补番时扩展检索免费磁链",
       "default": false,
       "type": "switch",
-      "help": "仅对已匹配 TMDB 的季集，向 TTD 已启用的其他资源插件检索。只接受同名同季同集公开磁链，不解锁、不扣分。"
+      "help": "仅对已有库存作品编号的季集，向 TTD 已启用的其他资源插件检索。只接受同名同季同集公开磁链，不解锁、不扣分。"
     },
     {
       "name": "interval",

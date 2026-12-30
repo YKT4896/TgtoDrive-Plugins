@@ -347,22 +347,21 @@ class Test(unittest.TestCase):
         self.assertEqual(self.go(backfill=True)["accepted"],0)
         with self.assertRaises(ValueError):self.act("season",id=key,owned="10-2")
 
-    def test_tmdb(self):
+    def test_inventory_only(self):
         self.episodic("[组] 星海 第二季 - 03 [1080P]")
         def get(path):
-            if path in ("/api/proxy_settings","/api/media/inventory/servers"):return {}
-            if "/search?" in path:
-                return {"items":[{"tmdb_id":42,"title":"星海","poster_path":"/abc.jpg"}]}
-            self.assertTrue(path.endswith("/season/2"))
-            return {"episodes":[{"episode_number":i} for i in range(1,13)]}
+            if path=="/api/proxy_settings":return {}
+            if path.endswith("/servers"):return [dict(id="a",last_sync_at=__import__("time").time())]
+            if "/works?" in path:return dict(items=[dict(key="tv:42",title="星海",tmdb_id=42)],inventory_token=["a"])
+            if "/gaps?" in path:return dict(present=[1],missing=[],season=2)
+            self.fail(path)
         with patch.object(m,"media_get",return_value=get):
             self.go(active=False)
             item=self.act("status")["wall"][0]
             self.assertEqual(item["season"],2)
-            self.assertEqual(item["total"],12)
-            self.assertTrue(item["poster"].startswith("https://image.tmdb.org/"))
-            self.act("lookup",id=item["id"],name="星海")
-            self.act("match",id=item["id"],tmdb="42")
+            self.assertFalse(item["poster"])
+            self.assertEqual(self.act("lookup",id=item["id"],name="星海")["items"][0]["tmdb"],"42")
+            self.assertTrue(self.act("match",id=item["id"],tmdb="42")["wall"][0]["manual_match"])
 
     def test_provider_wizard(self):
         self.episodic()
@@ -425,14 +424,12 @@ class Test(unittest.TestCase):
         self.episodic(*[f"星海{i}(日配版) - 01" for i in range(6)])
         def get(path):
             if path in ("/api/proxy_settings","/api/media/inventory/servers"):return {}
-            if "search?" in path:
-                name=m.parse_qs(m.urlsplit(path).query)["q"][0]
-                self.assertNotIn("日配版",name)
-                return {"items":[{"tmdb_id":42,"title":name}]}
-            return {} if "/season/" in path else {"poster_path":"/image.jpg"}
+            self.fail(path)
         with patch.object(m,"media_get",return_value=get):
             self.go(active=False)
-            self.assertEqual(sum(bool(x.get("poster")) for x in self.act("status")["wall"]),6)
+            shows=self.act("status")["wall"]
+            self.assertEqual(len(shows),6)
+            self.assertFalse(any(x["poster"] for x in shows))
             self.assertFalse(self.srv.calls)
 
     def test_unknown_wall(self):
@@ -523,9 +520,9 @@ class Test(unittest.TestCase):
         self.episodic("星海 - 01","星海 - 02","星海 - 03")
         self.ctx["params"]["inventory"]=True
         def get(path):
-            if "/search?" in path:return {"items":[{"tmdb_id":42,"title":"星海","poster_path":"/abc.jpg"}]}
+            if "/search?" in path:self.fail(path)
             if path.endswith("/servers"):return {"servers":[{"id":5,"last_sync_at":__import__("time").time()}]}
-            if "/works?" in path:return {"items":[{"key":"tv:42","tmdb_id":42}],"inventory_token":["demo"]}
+            if "/works?" in path:return {"items":[{"key":"tv:42","tmdb_id":42,"title":"星海"}],"inventory_token":["demo"]}
             if "/gaps?" in path:
                 self.assertIn("season=1",path)
                 self.assertIn("inventory_token",path)
@@ -595,8 +592,8 @@ class Test(unittest.TestCase):
 
     def test_no_future_gaps(self):
         show=dict(name="星海",latest=1,season=1)
-        m.series.apply_match(show,dict(tmdb="2",poster=""),lambda _:dict(episodes=[
-            {"episode_number":2,"air_date":"2020-01-01"},{"episode_number":3,"air_date":"2099-10-10"}]))
+        show.update(aired=2,next_air=["2099-10-10",3])
+        self.assertTrue(m.future_episode(show,3))
         self.assertEqual(m.series.progress(show,set())["gaps"],[1,2])
 
     def test_retry_429(self):

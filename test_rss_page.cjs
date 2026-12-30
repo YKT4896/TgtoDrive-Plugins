@@ -6,6 +6,7 @@ for(const width of [360,1280,1680,2100]){
 const page=await b.newPage({viewport:{width,height:780}});
 page.setDefaultTimeout(3500);
 const errors=[];page.on('pageerror',e=>errors.push(e.message));
+await page.route(/https?:\/\/[^/]*(tmdb|themoviedb)\.org\//i,r=>{errors.push('外部图片请求');return r.abort()});
 const read=f=>fs.readFileSync(process.argv[2]+'/'+f,'utf8');
 await page.setContent('<meta charset=utf-8><style>'+read('page.css')+'</style><div id="app">'+read('page.html')+'</div>');
 await page.evaluate(()=>{
@@ -59,11 +60,6 @@ if(width===360){
    async getState(){return {wall:[['上次的番剧',1,4]],total:1,at:Date.now()/1000}},
    async call(a){
     if(a==='libraries')return {servers:[]};
-    if(a==='mikan_probe')return {text:'登录表单可访问'};
-    if(a==='account_prepare')return {nonce:'test'};
-    if(a==='account_login'){window.posts=(window.posts||0)+1;return {posted:true}}
-    if(a==='account_verify')return {fid:'one'};
-    if(a==='account_sync'&&!window.synced){window.synced=true;return {problem:'模拟同步超时'}}
     if(a==='status'&&++window.calls===1)throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'});
     return {cards:[],history:[],shares:[],target:'none',wall:[],connected:true}
    }}
@@ -78,12 +74,8 @@ if(width===360){
  await busy.getByText(/影视发现 → 库存管理 → 添加服务器/).last().waitFor({timeout:2500});
  await busy.locator('#panelClose').click();
  await busy.locator('#connectMikan').click();
- await busy.getByText('测试账号页',{exact:true}).click();
- await busy.getByText('登录表单可访问',{exact:true}).waitFor({timeout:2000});
- await busy.getByText('连接并同步',{exact:true}).click();
- await busy.getByText('重试同步',{exact:true}).click({timeout:2000});
- await busy.locator('#panel').waitFor({state:'hidden',timeout:2000});
- assert.strictEqual(await busy.evaluate(()=>window.posts),1);
+ await busy.getByText('蜜柑免登录追番',{exact:true}).waitFor({timeout:2000});
+ assert.strictEqual(await busy.locator('input[type=password]').count(),0);
  await busy.close();
 }
 await page.addScriptTag({content:read('page.js')});
@@ -119,7 +111,7 @@ assert.strictEqual(await page.textContent('#apiSignal'),'本体 已连通');
 assert.strictEqual(await page.textContent('#rssSignal'),'RSS 上次正常');
 await click('追更墙');
 await page.evaluate(()=>{
- const s=window.demo;s.wall=Array.from({length:7},(_,i)=>({...s.wall[0],id:'x'+i,name:['星海','新网球王子 U-17 世界杯','萤火虫的出嫁','百妖谱·京师篇(日配版)','魔法少女育成计划 restart','时光旅行','夜空'][i],groups:['字幕组 A'],feeds:['example']}));
+ const s=window.demo;s.wall=Array.from({length:7},(_,i)=>({...s.wall[0],id:'x'+i,canCover:i===0,poster:i===1?'https://image.tmdb.org/t/p/w342/old.jpg':'',name:['星海','新网球王子 U-17 世界杯','萤火虫的出嫁','百妖谱·京师篇(日配版)','魔法少女育成计划 restart','时光旅行','夜空'][i],groups:['字幕组 A'],feeds:['example']}));
  s.wallCount=s.totalShows=7;s.unknownCount=3;s.metadata=true;
  if(innerWidth>=1500)document.querySelector("main").classList.add("dark");if(innerWidth>=1500)document.documentElement.style.cssText='--ttd-bg:#111b2b;--ttd-text:#ebf1fa;--ttd-sub:#b1bfd2;--ttd-border:#314054';
 });
@@ -132,7 +124,8 @@ if(process.env.RSS_SHOT)await page.screenshot({path:process.env.RSS_SHOT+width+'
 await page.locator('.art.unknown').click();await page.getByText('测试合集').waitFor();await click('关闭面板');
 await page.fill('#find','星海');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===1);
 await page.fill('#find','');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===8);
-await page.waitForFunction(()=>window.filled>=7);
+await page.waitForFunction(()=>window.filled===1);
+assert.strictEqual(await page.locator('img[src*=tmdb]').count(),0);
 await click('紧凑列表');await page.locator('#list.compact').waitFor();await click('海报视图');
 await click('批量管理');await page.getByLabel('全选本页').check();
 await page.getByText('修改画质、字幕和升级偏好',{exact:true}).click();
@@ -145,7 +138,7 @@ await page.getByLabel('集数范围').fill('1-2,3');await click('按范围选择
 assert.strictEqual(await page.locator('.episodeGrid [aria-pressed=true]').count(),3);
 await click('追更偏好');await page.getByLabel('沿用订阅与全局偏好').uncheck();await click('＋ 字幕组 A');
 await click('关闭面板');assert((await page.textContent('#panelError')).includes('尚未保存'));await click('关闭面板');
-await click('补全海报');await page.waitForFunction(()=>window.filled>=14);
+await click('补全海报');await page.waitForFunction(()=>window.filled===2);
 await page.evaluate(()=>window.failed=true);await click('测试连接');
 await page.locator('#issue').getByText(/401/).waitFor();
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 连接失败');

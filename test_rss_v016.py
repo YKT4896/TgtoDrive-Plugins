@@ -3,7 +3,7 @@ import sys,time,tempfile,unittest,json
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(sys.argv.pop(1) if len(sys.argv)>1 else "src").resolve()))
-import plugin as p, control, staging, series, follow, mikan_account
+import plugin as p, control, staging, series, follow, mikan
 
 
 class Verification(unittest.TestCase):
@@ -127,38 +127,103 @@ class Verification(unittest.TestCase):
             p.run(params,self.ctx)
             self.assertNotIn("feed_queue",p.load_state(self.ctx))
 
-    def test_mikan_retry_read_only(self):
-        from unittest.mock import Mock
-        session=Mock(rss_deadline=time.monotonic()+10)
-        session.request.side_effect=[ConnectionError(),Mock(status_code=200,content=b"ok"),ConnectionError()]
-        with patch.dict(sys.modules,{"urllib3.util":Mock()}):
-            self.assertEqual(mikan_account.read(session,"/Home/MyBangumi"),"ok")
-            with self.assertRaises(mikan_account.Problem):
-                mikan_account.read(session,"/Account/Login",data={})
-        self.assertEqual([c.args[0] for c in session.request.call_args_list],["GET","GET","POST"])
+    def test_mikan_public(self):
+        x={"mikan_hash":"a"*40,"season":1,"name":"星海"}
+        page='<script type="application/json" id="mikan-data">'+json.dumps(dict(hash="a"*40,bangumiId=42,bangumiTitle="星海",subtitleGroupId=3))+'</script>'
+        api=json.dumps(dict(id=42,coverUrl="/images/Bangumi/202610/test.jpg",totalEpisode=12))
+        with patch.object(p,"request",side_effect=[page.encode(),api.encode()]) as req:
+            p.fill_poster(x,{"proxy":"http://example.org:8080"})
+            self.assertEqual(x["poster"],mikan.ROOT+"/images/Bangumi/202610/test.jpg")
+            self.assertEqual(x["total"],12)
+            self.assertEqual(req.call_args.args[0],mikan.ROOT+"/api/v1/bangumi/42")
+        self.assertEqual(mikan.episode(page.encode(),"a"*40)["gid"],"3")
+        self.assertRaises(ValueError,mikan.episode,page.encode(),"b"*40)
 
     def test_mikan_nine(self):
         fid=p.uid(self.feed)
-        self.state["series"]={}
-        entries={str(i):dict(name="作品"+str(i),poster="") for i in range(1,10)}
-        result=dict(entries=entries,at=time.time(),windows={},total=2)
-        with patch.object(p,"checked_proxy",return_value=""),patch.object(mikan_account,"sync",return_value=result):
-            p.sync_account(self.state,self.ctx["params"],self.ctx,fid)
-        self.assertEqual(len(self.state["series"]),9)
-        with p.closing(p.catalog(self.ctx)) as db:
-            p.snapshot(db,self.feed,[],self.state["series"],{},{},None)
-            self.assertEqual(len(list(p.due_lanes(db,fid,self.state["series"]))),9)
+        self.state["series"]={str(i):dict(name="作品"+str(i),latest=1,season=1) for i in range(1,10)}
+        self.state["binding"]=dict(fid=fid,entries={k:dict(sid=k) for k in self.state["series"]})
         p.save_state(self.state,self.ctx)
-        with patch.object(p,"checked_proxy",return_value=""),patch.object(mikan_account,"sync",side_effect=RuntimeError("登录失效")):
-            p.handle_page_action("account_sync",dict(id=fid),self.ctx)
-        self.assertEqual(len(p.load_state(self.ctx)["binding"]["entries"]),9)
+        path=Path(self.ctx["data_dir"])/"binding.enc"
+        path.write_bytes(b"unused")
+        with patch.object(p,"request",side_effect=AssertionError("unexpected network")):
+            view=p.handle_page_action("status",{},self.ctx)
+            self.assertEqual(view["cards"][0]["pending"],9)
+            self.assertTrue(view["legacyLogin"])
+            self.assertEqual(len(p.handle_page_action("account_off",{},self.ctx)["wall"]),9)
+            self.assertFalse(path.exists())
+        self.assertFalse(set(p.manifest()["sidebar"]["actions"])&{"account_login","account_sync","account_prepare"})
 
-    def test_mikan_pages(self):
-        home='<a href="/RSS/MyBangumi?token=example"></a><a data-year="2026" data-season="秋"></a>'
-        cover='<a title="星海" href="/Home/Bangumi/42"></a>'
-        self.assertEqual(mikan_account.tokens(home),{"example"})
-        self.assertEqual(mikan_account.Page(home).seasons,["2026秋"])
-        self.assertEqual(mikan_account.Page(cover).cards,{"42":"星海"})
+    def test_mikan_rss_covers(self):
+        raw=b'<rss><channel><item><title>Star - 01</title><thumbnail url="/images/Bangumi/202612/a.jpg"/></item></channel></rss>'
+        covers={}
+        list(p.entries(raw,covers=covers))
+        self.assertEqual(covers["Star - 01"],mikan.ROOT+"/images/Bangumi/202612/a.jpg")
+        self.assertFalse(mikan.cover("https://image.tmdb.org/images/Bangumi/a.jpg"))
+
+    def test_inventory_ambiguity(self):
+        self.show.pop("tmdb")
+        rows=[dict(key="tv:"+str(i),tmdb_id=i,title="星海",year=2000+i) for i in (1,2)]
+        def get(path):
+            if "/works?" in path:return dict(items=rows,inventory_token=["demo"])
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertNotIn("tmdb",self.show)
+        self.show.update(year=2002)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertEqual(self.show["tmdb"],"2")
+
+    def test_missing_title_recovery(self):
+        fid=p.uid(self.feed)
+        info=dict(unparsed={"key":"a"*40},episodes={})
+        self.state["checks"][fid]=info
+        page='<script id="mikan-data">'+json.dumps(dict(hash="a"*40,bangumiId=99,bangumiTitle="银河"))+'</script>'
+        with patch.object(p,"request",return_value=page.encode()) as request:
+            p.recover_title(self.state,fid,{"_proxy":""})
+            p.recover_title(self.state,fid,{"_proxy":""})
+            self.assertEqual(request.call_count,1)
+            self.assertNotIn("token",request.call_args.args[0])
+        x=self.state["series"][self.state["assignments"]["key"]]
+        self.assertEqual(x["name"],"银河")
+        self.assertEqual(x["latest"],0)
+
+    def test_personal_feed_to_cover_without_login(self):
+        anchor="b"*40
+        raw=("<rss><channel><item><title>[A] 星海 - 03 [1080p]</title><link>"+mikan.ROOT+"/Home/Episode/"+anchor+"</link></item></channel></rss>").encode()
+        def route(url,*args,**kwargs):
+            if url==self.feed:return raw
+            self.assertNotIn("token=",url)
+            if url==mikan.ROOT+"/Home/Episode/"+anchor:
+                return ('<script id="mikan-data">'+json.dumps(dict(hash=anchor,bangumiId=42,bangumiTitle="星海",subtitleGroupId=5))+'</script>').encode()
+            if url==mikan.ROOT+"/RSS/Bangumi?bangumiId=42&subgroupid=5":return raw
+            if url==mikan.ROOT+"/api/v1/bangumi/42":
+                return json.dumps(dict(id=42,title="星海",coverUrl="/images/Bangumi/a.jpg",dayOfWeek="星期三")).encode()
+            self.fail(url)
+        self.ctx["params"]=dict(feeds=self.feed,active=False)
+        with patch.object(p,"request",side_effect=route) as req:
+            p.run(self.ctx["params"],self.ctx)
+            wall=self.act("status")["wall"]
+            self.assertEqual(len(wall),1)
+            self.assertEqual(wall[0]["poster"],mikan.ROOT+"/images/Bangumi/a.jpg")
+            self.assertEqual(self.act("calendar")["weekly"][0][0],"星期三")
+            self.act("posters",id=wall[0]["id"])
+            self.assertEqual(req.call_count,4)
+
+    def test_old_poster_not_loaded(self):
+        self.show.update(poster="https://image.tmdb.org/t/p/w342/a.jpg",attempt=time.time())
+        p.save_state(self.state,self.ctx)
+        with patch.object(p,"request",side_effect=AssertionError("unexpected network")):
+            view=p.handle_page_action("status",{},self.ctx)
+            self.assertFalse(view["wall"][0]["poster"])
+            self.assertNotIn("image.tmdb.org",str(view))
+
+    def test_network_policy(self):
+        with patch.object(p,"build_opener",side_effect=AssertionError("blocked before network")):
+            for path in ("/api/media/search?q=abc","/api/media/details/tmdb/tv/1","/api/organize-history/recognize-test"):
+                self.assertRaises(RuntimeError,p.request,"https://example.org"+path,token="sample")
+            self.assertRaises(RuntimeError,p.request,"https://image.tmdb.org/t/p/w342/abc.jpg")
+        p.network_summary(self.ctx,{"mikan":2})
+        self.assertEqual(p.network_summary(self.ctx),{"mikan":2})
 
     def test_source_batch_atomic(self):
         self.state["sources"]={str(n):dict(url="https://example.org/"+str(n),enabled=True) for n in range(2)}
@@ -208,10 +273,11 @@ class Verification(unittest.TestCase):
     def test_preflight_conflict(self):
         task=dict(sid="s",season=1,ep=2,names={"1":"星海 S01E02.mkv"},settings={"target":{"path":"/in"}})
         check=p.preflight(dict(self.ctx["params"],preflight=True),self.state)
-        with patch.object(p,"request",return_value=dict(tmdb_id=42,season=1,episode=3)) as req:
+        with patch.object(p,"request",side_effect=AssertionError("unexpected network")):
+            check(task)
+            task["names"]["1"]="星海 - S01E03 1080p.mkv"
             self.assertRaises(ValueError,check,task)
-            self.assertTrue(req.call_args.args[0].endswith("/recognize-test"))
-        with patch.object(p,"request",return_value=dict(tmdb_id=42,season=1,episode=2)):
+            task["names"]["1"]="星海 - S01E02 1080p.mkv"
             check(task)
 
     def act(self,action="workspace",**payload):
