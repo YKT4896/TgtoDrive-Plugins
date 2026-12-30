@@ -278,7 +278,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         events=r.get("events",[])
         r["stalled"]=bool(events and not r["done"] and time.time()-events[-1][0]>86400)
     rows=[r for r in rows if r["hidden"]==(category=="hidden")]
-    rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["ignored"]))
+    rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
     if category=="orphan":
         rows=[r for r in rows if r["orphan"]]
         category=None

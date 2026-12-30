@@ -23,7 +23,7 @@ import socket
 import ssl
 import time
 import xml.etree.ElementTree as ET
-from contextlib import closing
+from contextlib import closing, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from urllib.error import HTTPError
@@ -875,6 +875,33 @@ def stock_start(show):
     return max([show.get("aired",0),show.get("latest",0),*show.get("inventory",[]),*follow.stock_gaps(show)])
 
 
+def search_entries(cfg,url,fetch,dates,sizes,covers=None):
+    """只缓存手动检索成功的原始响应，筛选、库存、去重和提交始终重新执行。"""
+    path=cfg.get("_search_db")
+    if not path:
+        raw=fetch()
+        return raw,list(entries(raw,True,dates,sizes,covers))
+    key=uid(cfg["_only"]+"|"+url)
+    now=time.time()
+    with suppress(sqlite3.Error),closing(sqlite3.connect(path,timeout=1)) as db,db:
+        db.execute("CREATE TABLE IF NOT EXISTS responses(id TEXT PRIMARY KEY,at REAL,raw BLOB)")
+        if cfg["active"]:
+            hit=db.execute("SELECT raw FROM responses WHERE id=? AND at BETWEEN ? AND ?",(key,now-900,now)).fetchone()
+            if hit:
+                with suppress(RuntimeError,ValueError):
+                    return hit[0],list(entries(hit[0],True,dates,sizes,covers))
+        db.execute("DELETE FROM responses WHERE id=? OR at<?",(key,now-900))
+    raw=fetch()
+    rows=list(entries(raw,True,dates,sizes,covers))
+    with suppress(sqlite3.Error),closing(sqlite3.connect(path,timeout=1)) as db,db:
+        db.execute("INSERT OR REPLACE INTO responses VALUES(?,?,?)",(key,now,raw))
+        # 控制高频检索占用的空间，先淘汰最早的响应。
+        db.execute("""DELETE FROM responses WHERE id IN (SELECT id FROM
+            (SELECT id,sum(length(raw)) OVER (ORDER BY at DESC,rowid DESC) AS bytes FROM responses)
+            WHERE bytes>33554432)""")
+    return raw,rows
+
+
 def execute(params, context, state):
     cfg = defaults()
     cfg.update(params)
@@ -886,6 +913,11 @@ def execute(params, context, state):
         raise ValueError("请选择有效网盘")
     feeds = combined(cfg, state)
     single = cfg.get("_only")
+    preview_rows={}
+    if single and cfg.get("_prechecked"):
+        cfg["_search_db"]=Path(context["data_dir"])/"manual-search.sqlite3"
+    if single:
+        state["checks"].get(single,{}).pop("preview",None)
     focused = cfg.get("_season")
     if single:
         feeds = [f for f in feeds if uid(f)==single]
@@ -972,7 +1004,11 @@ def execute(params, context, state):
     state["versions"]={} if not single and not cfg.get("_batch_feed") else state.get("versions",{})
     picks=state.setdefault("picks",{})
     extra_deadline=min(deadline-4,time.monotonic()+(80 if not single else 22))
+    reasons={}
     def log(title, reason):
+        group=reason.split(" · ")[0][:40]
+        if group not in reasons and len(reasons)>=30:group="其他"
+        reasons[group]=reasons.get(group,0)+1
         if len(records)<150:
             records.append([clean(title), reason])
         elif reason.startswith(("已受理","待核对","预览校验失败","115 校验失败")):
@@ -1038,8 +1074,7 @@ def execute(params, context, state):
                 dates,sizes,covers={},{},{}
                 plan=None
                 if not independent.get("mid"):
-                    raw = request(feed, proxy, timeout=8) if single else request(feed, proxy)
-                    items = list(entries(raw, True, dates,sizes,covers))
+                    raw,items=search_entries(cfg,feed,lambda:request(feed,proxy,timeout=8) if single else request(feed,proxy),dates,sizes,covers)
                 else:
                     key_sid=independent["sid"]
                     x=shows[key_sid]
@@ -1129,6 +1164,7 @@ def execute(params, context, state):
                 info = state["checks"].setdefault(uid(feed), {})
                 seen = set(info.get("seen", []))
                 new = [clean(t) for t, _, k in items if "seen" in info and k not in seen]
+                info.pop("preview",None)
                 info.update(name=independent["name"] if independent.get("mid") else "蜜柑 · 我的订阅" if personal(feed) else channel(raw), count=len(items), checked=stamp(), error="", matched=0,
                             stats=feed_stats(items,shows,relevant), latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
                             seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={}, unknown={}, packs={})
@@ -1322,7 +1358,9 @@ def execute(params, context, state):
                                 log(title,label)
                             if len(rows) < 100:
                                 rows.append([str(n), clean(title), kind, label + (" · "+disk if len(disks)>1 and kind!="分享" else "")])
-                            if not active or not enabled or status not in ("old", "queue") or (old and status == "old"):
+                            if not enabled or status not in ("old","queue") or (old and status=="old"):
+                                continue
+                            if not active and (not single or status!="queue"):
                                 continue
                             if status == "old":
                                 baseline += 1
@@ -1331,6 +1369,9 @@ def execute(params, context, state):
                                 category="manual"
                             if picked and historical_item:
                                 category="pick"
+                            if not active:
+                                preview_rows[jid]=((jid,clean(title),kind,link,scope),(time.time(),sizes.get(title,0),category))
+                                continue
                             db.execute("""INSERT INTO selection VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                                 mb=excluded.mb,category=CASE WHEN excluded.category='pick' THEN 'pick' ELSE selection.category END""",
                                 (jid,time.time(),sizes.get(title,0),category))
@@ -1378,6 +1419,14 @@ def execute(params, context, state):
         if (cfg["inventory"] and connected(cfg) and any(k not in known_before and not x.get("alias") for k,x in shows.items())
                 and time.monotonic()<deadline-3):
             state["stock"]=check_inventory(media_get(cfg,3),state,min(deadline-3,time.monotonic()+5))
+        if single and not active and not errors and single in state["checks"]:
+            preview=select_jobs([row for row,_ in preview_rows.values()],scope_rules,shows,done,blocked,cfg["smart"],
+                                lambda *_:None,db,cfg,picks,wanted,{k:v for k,(_,v) in preview_rows.items()}) if preview_rows else []
+            episodes={}
+            for _,title,*_ in preview:
+                if part:=series.parse(title):
+                    episodes[(shows.get(part[0],{}).get("alias",part[0]),part[3])]=title
+            state["checks"][single]["preview"]=dict(at=time.time(),count=len(episodes),keys=[uid(f"{k}:{n}") for k,n in list(episodes)[:100]],titles=[t[:140] for t in list(episodes.values())[:6]])
         if active:
             if retry and not focused:
                 with db:
@@ -1513,7 +1562,7 @@ def execute(params, context, state):
         holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
     summary = f"扫描 {scanned} 条 · 匹配 {matched} 个链接 · 已受理 {accepted} · 队列 {waiting} · 待核对 {len(holds)}" if active else f"只读预览 · 扫描 {scanned} 条 · 匹配 {matched} 个链接 · 未提交"
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
-        state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds))
+        state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds, reasons=reasons))
     partial=cfg.get("_batch_ids") and any(not state["checks"].get(k,{}).get("error") for k in context["_processed"])
     if errors and not partial and not (stage_error and single):
         print(summary, flush=True)
@@ -1803,18 +1852,19 @@ def site_results(sites,show,cfg,deadline,only=""):
         try:
             left=deadline-time.monotonic()
             if left<0.4:raise RuntimeError("站点超时")
-            if host==animehub.MIKAN:
-                path=animehub.search_url(site,show).removeprefix(mikan.ROOT)
-                raw=public_mikan(path,dict(cfg,_site_deadline=deadline))
-            else:
-                raw=request(animehub.search_url(site,show),proxy,timeout=min(left,3))
-            rows=list(entries(raw,True,dates,sizes))
+            url=animehub.search_url(site,show)
+            def fetch():
+                if host==animehub.MIKAN:
+                    return public_mikan(url.removeprefix(mikan.ROOT),dict(cfg,_site_deadline=deadline))
+                return request(url,proxy,timeout=min(left,3))
+            _,rows=search_entries(cfg,url,fetch,dates,sizes)
             if "page=rss" in site["path"] and show.get("original") and show["original"]!=show["name"]:
                 left=deadline-time.monotonic()
                 if left>0.5:
                     try:
-                        raw=request(animehub.search_url(site,dict(show,original="")),proxy,timeout=min(left,2))
-                        rows.extend(entries(raw,True,dates,sizes))
+                        alt=animehub.search_url(site,dict(show,original=""))
+                        _,more=search_entries(cfg,alt,lambda:request(alt,proxy,timeout=min(left,2)),dates,sizes)
+                        rows.extend(more)
                     except follow.ERRORS:pass
             return host,rows,dates,sizes
         except follow.ERRORS:
@@ -1845,8 +1895,9 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
         try:
             left=deadline-time.monotonic()
             if left<0.4:raise RuntimeError("单番 RSS 等待下次检查")
-            raw=request(source["custom_rss"],checked_proxy(cfg),timeout=min(3,left))
-            results.append(("单番 RSS",list(entries(raw,True,ds,sz)),ds,sz))
+            url=source["custom_rss"]
+            _,rows=search_entries(cfg,url,lambda:request(url,checked_proxy(cfg),timeout=min(3,left)),ds,sz)
+            results.append(("单番 RSS",rows,ds,sz))
         except follow.ERRORS:results.append(("单番 RSS",None,{},{}))
     names=set()
     for name in [show["name"],show.get("official",""),*show.get("mikan_aliases",[])]:
@@ -2031,9 +2082,9 @@ def extra_candidates(cfg,show,items,dates,sizes,log,deadline):
                 raise ValueError("无效模板")
             url=feed_url(template.replace("{keyword}",quote(title,safe="")))
             if personal(url):raise ValueError("不使用个人源")
-            raw=request(url,checked_proxy(cfg),timeout=min(3,left))
             extra_dates,extra_sizes={},{}
-            for t,links,identity in entries(raw,True,extra_dates,extra_sizes):
+            _,extra=search_entries(cfg,url,lambda:request(url,checked_proxy(cfg),timeout=min(3,left)),extra_dates,extra_sizes)
+            for t,links,identity in extra:
                 part=series.parse(clean(t))
                 if not part or part[2]!=show["season"] or series.norm(part[1]) not in names:continue
                 fresh={k:v for k,v in links.items() if k not in seen and v[0]=="磁力"}
@@ -2465,11 +2516,11 @@ def dashboard(params, state, context, page=0, query="", mode=None):
         c = state["checks"].get(key, {})
         cards.append(dict(id=key, retryAt=source.get("retry_at") if source.get("retry_count") else None, failedSites=source.get("failed_sites",[]), direct=bool(source.get("mid")), personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
                           rssOff=not source.get("mid") and not params.get("rss_enabled",True),waitingSite=not ready_source(state,source,params),enabled=source["enabled"], manual=source.get("manual", False),
-                          rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
+                          rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), preview=c.get("preview") if 0<=time.time()-c.get("preview",{}).get("at",0)<900 else None, count=c.get("count",0), matched=c.get("matched",0),
                           stats={k:v for k,v in c.get("stats",{}).items() if k!="ids"}, recent=c.get("recent",[])[:3 if len(sources)>30 else 10], error=c.get("error",""), new=c.get("new",0)))
     history = []
     for entry in state["history"][:20]:
-        history.append(dict(time=entry["time"], text=entry["text"], sent=entry["sent"][:5], errors=entry["errors"], count=len(entry.get("details",[]))))
+        history.append(dict(time=entry["time"], text=entry["text"], sent=entry["sent"][:5], errors=entry["errors"], reasons=sorted(entry.get("reasons",{}).items(),key=lambda v:-v[1])[:3], count=len(entry.get("details",[]))))
     with closing(catalog(context)) as db:
         for card in cards:
             if card["enabled"] and not card["error"]:
@@ -2562,7 +2613,10 @@ def dashboard(params, state, context, page=0, query="", mode=None):
                 history=history)
     # 优先保留卡片和库存核对信息。长标题和旧记录可从单独的详情操作读取。
     if len(json.dumps(result).encode())>930000:
-        for card in cards:card["recent"]=[]
+        for card in cards:
+            card["recent"]=[]
+            if card.get("preview"):
+                card["preview"]=dict(card["preview"],titles=card["preview"]["titles"][:1],keys=card["preview"]["keys"][:12])
         for item in result["wall"]:
             item["aliases"]=item["aliases"][:5]
             item["attached"]=item["attached"][:3]
@@ -3187,9 +3241,11 @@ def preference(rule,show):
                 quality=show.get("quality") or rule.get("quality","auto"))
 
 
-def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wanted):
+def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wanted,preview=None):
     best,skip,by_disk,history={},{},{},{}
     metadata={i:(t,mb,c) for i,t,mb,c in db.execute("SELECT * FROM selection")}
+    if preview is not None:
+        for jid,data in preview.items():metadata.setdefault(jid,data)
     for jid,title in db.execute("SELECT id,title FROM jobs WHERE status='done'"):
         parsed=series.parse(title)
         if parsed:
@@ -3239,7 +3295,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
                 continue
             if long_hold(show) or not allowed_episode(show,ep):
                 log(title,"长番请先确认范围" if long_hold(show) else "不在追番范围")
-                db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
+                if preview is None:db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
             upgrading=allow_upgrade(show,cfg,ep,sent.get(sid,set()))
             if ep in show.get("ignored",[]) or (sid,ep) in holds or ((progress["stopped"] or ep in progress["confirmed"]) and not upgrading):
@@ -3260,10 +3316,10 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             if (category=="fill" or (category=="manual" and sid not in wanted and not retry_id)) and cfg.get("inventory",True) and not picked and (
                 ep not in follow.missing(show) or (sid,ep) in cfg.get("_waiting",set())):
                 log(title,"TTD 尚未确认缺集或仍在处理，暂缓补集")
-                db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
+                if preview is None:db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
             if category=="fill" and not (auto_fill(show,cfg,ep) or cfg["backfill"] or sid in wanted or picked):
-                db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
+                if preview is None:db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
             if smart or show.get("independent") or category in ("fill","manual","pick"):
                 key=(sid,ep,disk)
@@ -3313,7 +3369,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
         for jid,title,*_ in candidates:
             if jid in skip:
                 log(title,skip[jid])
-                db.execute("UPDATE jobs SET status='absent',link='' WHERE id=? AND status='queue'",(jid,))
+                if preview is None:db.execute("UPDATE jobs SET status='absent',link='' WHERE id=? AND status='queue'",(jid,))
     return sorted((r for _,r in best.values()),key=lambda r:(r[4] in ("fill","manual"),r[5]))
 
 
@@ -3817,6 +3873,7 @@ def manage(action,payload,context,state,params):
                     if len(rows)>=20:break
                 return dict(rows=rows)
             for k in ids:
+                state["checks"].get(k,{}).pop("preview",None)
                 saved=state.setdefault("rules",{})
                 previous=saved.get(k,{})
                 saved[k]=dict(rule)
@@ -3826,6 +3883,11 @@ def manage(action,payload,context,state,params):
         else:
             try:
                 execute(dict(params,active=False,_only=key,_prechecked=payload.get("prechecked") is True),context,state)
+                if payload.get("brief") is True:
+                    with closing(catalog(context)) as db:
+                        pending=sum(1 for _ in due_lanes(db,key,book))+sum(1 for _ in pending_mikan_titles(state,key))
+                        failed=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(key,)).fetchone()[0]
+                    return dict(cards=[dict(id=key,pending=pending,failedHistory=failed)])
             finally:
                 save_state(state,context)
     else:

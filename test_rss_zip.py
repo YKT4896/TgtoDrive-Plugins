@@ -744,6 +744,57 @@ class Test(unittest.TestCase):
         self.assertEqual(len(items),2)
         self.assertNotIn("星海",remote.call_args.args[0])
 
+    def test_manual_search_filter_and_brief(self):
+        with self.independent("[A] 星海 - 01 1080P","[B] 星海 - 02 720P") as site:
+            self.ctx["params"].update(backfill=True)
+            result=self.act("scan",id=self.key,prechecked=True,brief=True)
+            self.assertEqual(result["cards"][0]["pending"],0)
+            self.assertNotIn("wall",result)
+            self.assertEqual(self.act("status")["cards"][0]["preview"]["count"],2)
+            self.act("rules",id=self.key,exclude="720P")
+            self.assertIsNone(self.act("status")["cards"][0]["preview"])
+            result=self.act("submit_scan",id=self.key,confirmed=True,prechecked=True)
+            self.assertEqual(result["accepted"],1)
+            self.assertEqual(site.call_count,1)
+
+    def test_manual_search_cache_unavailable(self):
+        cfg=dict(active=True,_only="sample",_search_db=Path(self.d.name))
+        raw,rows=m.search_entries(cfg,"rss",lambda:self.srv.feed,{},{})
+        self.assertEqual(raw,self.srv.feed)
+        self.assertEqual(len(rows),2)
+
+    def test_manual_search_failure(self):
+        cfg=dict(active=True,_only="sample",_search_db=Path(self.d.name)/"manual-search.sqlite3")
+        def fetch():return self.srv.feed
+        def read(url="rss",load=fetch):return m.search_entries(cfg,url,load,{},{})[0]
+        self.assertEqual(read(),self.srv.feed)
+        cfg["active"]=False
+        with self.assertRaises(RuntimeError):read(load=lambda:b"invalid")
+        cfg["active"]=True
+        self.feed(3)
+        self.assertEqual(read(),self.srv.feed)
+        self.feed(4)
+        self.assertEqual(read("new-site"),self.srv.feed)
+        self.assertNotEqual(read(),self.srv.feed)
+
+    def test_manual_search_reuse(self):
+        with self.independent("[A] 星海 - 01 1080P","[B] 星海 - 01 720P") as site:
+            self.ctx["params"].update(backfill=True)
+            scan=lambda:self.act("scan",id=self.key,prechecked=True)
+            submit=lambda:self.act("submit_scan",id=self.key,confirmed=True,prechecked=True)
+            self.assertEqual(scan()["cards"][0]["preview"]["count"],1)
+            self.assertEqual(site.call_count,1)
+            self.assertFalse(self.srv.calls)
+            self.assertEqual(submit()["accepted"],1)
+            self.assertEqual(submit()["accepted"],0)
+            self.assertEqual(site.call_count,1)
+            scan()
+            self.assertEqual(site.call_count,2)
+            with m.closing(m.sqlite3.connect(Path(self.d.name)/"manual-search.sqlite3")) as db,db:
+                db.execute("UPDATE responses SET at=at-901")
+            submit()
+            self.assertEqual(site.call_count,3)
+
     def test_independent_only_new_after_preview(self):
         with self.independent("[A] 星海 - 01 1080P"):
             self.act("scan",id=self.key)

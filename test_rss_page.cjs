@@ -112,6 +112,8 @@ if(process.env.RSS_RECOVERY_UI){
   window.order=[];
   window.TTD.call=async(a,p)=>{
    order.push(a);
+   if(a==='calendar')return {items:[['2099-01-01','远期新番',2,'show']]};
+   if(a==='scan')s.cards[0].preview={at:Date.now()/1000,titles:['星海 - 02'],keys:['show-2'],count:1};
    if(a==='task_list'){
     if(order.filter(v=>v===a).length===1)throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'});
     window.category=p.category;
@@ -133,16 +135,20 @@ if(process.env.RSS_RECOVERY_UI){
  await page.locator('.deletePlan').getByText(/库存确认缺集/).waitFor();
  await click('取消');await click('清空选择');
  await click('继续处理全部任务');await click('确认继续全部改名和移交');
- await page.locator('#panelError').getByText(/本次操作未执行/).waitFor();
+ await page.locator('#error').getByText(/本次操作未执行/).waitFor();
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
- await click('关闭面板');await click('我的订阅');await click('异常');
+ await click('我的订阅');await click('异常');
  await page.locator('#list').getByText(/预计重试/).waitFor();
  await page.locator('#sites').click();await page.getByText(/后台暂缓至/).waitFor();await click('关闭面板');
  await click('追更墙');await click('同步订阅');
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
- await click('检查并转存');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('提交中断'));
+ await page.locator('#matches summary').click();await page.locator('#matches').getByText('星海 - 02').waitFor();
+ await page.locator('.art .dot[data-color=green]').waitFor();
+ await click('转存已匹配资源（1）');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('提交中断'));
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='verify_stock').length),1);
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='scan').length),1);
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='submit_scan').length),1);
  await page.evaluate(()=>{
   const call=window.TTD.call;
@@ -152,8 +158,14 @@ if(process.env.RSS_RECOVERY_UI){
    return call(a,p)
   }
  });
- await click('检查并转存');
+ await page.locator('#sendNow').click();
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('移交目录已移动'));
+ await click('追番日历');await click('全部追番');await page.getByText(/远期新番/).waitFor();
+ await click('运行记录');await click('查看明细');await page.getByLabel('筛选明细').fill('无结果');
+ await page.getByText('没有匹配的明细').waitFor();await click('关闭面板');
+ await click('追番日历');await click('全部追番');
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='calendar').length),1);
+ await click('追更墙');
  assert((await page.textContent('#activity')).includes('排队 1'));
  await page.route('https://lain.bgm.tv/**',route=>route.request().url().includes('/r/400/pic/cover/l/aa/bb/0_')?route.abort():
    route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"/>'}));
@@ -164,6 +176,24 @@ if(process.env.RSS_RECOVERY_UI){
  await page.waitForFunction(()=>[...document.querySelectorAll('.discoverArt img')].filter(img=>img.naturalWidth>0).length===4);
  assert((await page.locator('.discoverArt img').first().getAttribute('src')).includes('tv/pic/cover/'));
  assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+ await page.locator('.discoverTile').first().click();
+ assert(await page.locator('.discoverBox details').first().evaluate(d=>d.open));
+ assert.strictEqual(await page.locator('.followButton').count(),4);
+ await click('关闭面板');
+ await page.evaluate(()=>{
+  window.demo.cards=Array.from({length:100},(_,i)=>({enabled:true,id:String(i),name:'订阅'+i,recent:[],rule:{},direct:i<66}));
+  document.querySelector('#refresh').onclick()
+ });
+ await click('我的订阅');await click('全部');
+ await page.getByLabel('订阅页码',{exact:true}).selectOption('3');
+ assert.strictEqual(await page.locator('#list article').count(),6);
+ await click('追更墙');await click('我的订阅');
+ assert.strictEqual(await page.getByLabel('订阅页码',{exact:true}).inputValue(),'3');
+ await page.locator('#find').fill('订阅92');
+ await click('追更墙');await click('我的订阅');
+ assert.strictEqual(await page.locator('#list article').count(),1);
+ assert.strictEqual(await page.locator('#find').inputValue(),'订阅92');
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  assert.deepStrictEqual(errors,[]);console.log(width,'recovery OK');
  await page.close();continue
 }
@@ -346,7 +376,7 @@ if(width===360){
  await click('停止后续批次');await page.evaluate(()=>window.finishBatch());
  await page.getByText(/未执行 507 项/).waitFor();
  assert.deepStrictEqual(await page.evaluate(()=>window.batches),[8]);
- await click('关闭面板');await page.evaluate(()=>window.large=false)
+ await click('追更墙');await page.evaluate(()=>window.large=false)
 }
 await page.evaluate(()=>window.many=true);
 await click('任务中心');await click('全选本页');
@@ -360,11 +390,11 @@ await page.waitForFunction(()=>window.removedJobs?.ids.length===32);
 await click('全选筛选结果');await page.getByLabel('任务页码').selectOption('30');await page.getByText('31–32 / 32',{exact:true}).waitFor();await page.getByText('已选 32 / 32',{exact:true}).waitFor();
 await click('清空选择');await click('只选失败');await page.getByText('已选 2 / 32',{exact:true}).waitFor();
 assert.strictEqual(await page.locator('.taskRow input:checked').count(),1);
-await page.locator('#panelClose').click();await page.evaluate(()=>window.many=false);
+await click('追更墙');await page.evaluate(()=>window.many=false);
 await click('任务中心');await page.getByText('下载失败',{exact:true}).waitFor();
-await page.locator('#panelBody input[type=checkbox]').check();await click('换源补集');
+await page.locator('#secondary input[type=checkbox]').check();await click('换源补集');
 assert(!await page.evaluate(()=>window.changed));await click('换源补集');
-await page.waitForFunction(()=>window.changed==='alternate');await page.locator('#panelClose').click();
+await page.waitForFunction(()=>window.changed==='alternate');await click('追更墙');
 assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
 await page.evaluate(()=>{
  const s=window.demo,ids=Array.from({length:53},(_,i)=>'archive'+i);
