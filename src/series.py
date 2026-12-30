@@ -61,6 +61,26 @@ def parse(title):
     return key, name[:100], season, n
 
 
+RANGE = re.compile(r"(?i)(?<![\w.])(?:EP?)?(\d{1,3})\s*[-~至]\s*(?:EP?)?(\d{1,3})(?![\d.p])")
+
+
+def collection(title):
+    """合集可作为发现栏目和展示范围的依据，不生成单集任务。"""
+    text=unicodedata.normalize("NFKC",title).replace("–","-").replace("—","-")
+    m=RANGE.search(text)
+    if not m or not 1<=int(m[1])<int(m[2])<=999:
+        return None
+    if not (text[:m.start()].endswith("[") or re.search(r"(?i)合集|全集|全\s*\d+\s*集|\b(?:fin|end|batch)\b",text[m.end():])):
+        return None
+    prefix=text[:m.start()].rstrip(" [.-_")
+    if re.search(r"(?i)\bS\d+$",prefix) and re.search(r"(?i)^S",text[m.end():]):
+        return None
+    parsed=parse(prefix+" - "+m[2])
+    if not parsed or parsed[3]!=int(m[2]):
+        return None
+    return (*parsed,int(m[1]))
+
+
 def rank(title, rule):
     words = [w.strip().casefold() for w in re.split(r"[,，]",rule.get("groups","")) if w.strip()]
     text = title.casefold()

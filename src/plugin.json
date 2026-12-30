@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "订阅 RSS，按字幕、画质和字幕组选片。支持 TTD 库存核对和自动补番，默认只追踪。",
+  "description": "订阅 RSS 或 Atom，每 6 小时检查。默认自动追新，补番需手动开启。",
   "heartbeat": {
     "cron": "0 */6 * * *"
   },
@@ -62,7 +62,7 @@
       "label": "OpenAPI 令牌",
       "type": "password",
       "default": "",
-      "help": "在「实用工具 → OpenAPI」创建访问令牌，复制后粘贴到这里。仅浏览订阅可留空。保存后管理员可在服务器上读取令牌，请勿分享。"
+      "help": "从 TTD「实用工具 → OpenAPI」复制，已有连接可留空。管理员可读取，请勿分享。"
     },
     {
       "name": "show_magnets",
@@ -73,10 +73,10 @@
     },
     {
       "name": "feeds",
-      "label": "个人 RSS 或其他订阅地址",
+      "label": "RSS 订阅地址",
       "type": "textarea",
       "placeholder": "粘贴蜜柑「我的订阅」里的完整 RSS 链接",
-      "help": "蜜柑个人 RSS 只填一次，建议留空标题筛选。不要填网站首页或登录后的网页地址。链接含私人令牌，请勿分享。其他源可每行填一个。"
+      "help": "蜜柑只填个人 RSS 即可。可每行填写一个地址，已在侧栏添加的无需再填。"
     },
     {
       "name": "include",
@@ -90,35 +90,6 @@
       "label": "排除任一关键词",
       "type": "text",
       "placeholder": "合集,繁日,720p"
-    },
-    {
-      "name": "target",
-      "type": "select",
-      "label": "默认磁链网盘",
-      "default": "auto",
-      "options": [
-        {
-          "value": "auto",
-          "label": "自动识别唯一可用网盘"
-        },
-        {
-          "label": "先预览，暂不下载磁链",
-          "value": "none"
-        },
-        {
-          "label": "115 网盘",
-          "value": "115"
-        },
-        {
-          "label": "123 云盘（不支持 ED2K）",
-          "value": "123"
-        },
-        {
-          "label": "光鸭",
-          "value": "guangya"
-        }
-      ],
-      "help": "多个网盘请到侧栏「保存位置」勾选。侧栏选择优先。"
     },
     {
       "name": "shares",
@@ -141,46 +112,21 @@
       ]
     },
     {
-      "name": "backfill",
-      "type": "switch",
-      "label": "另行转存全部历史资源（谨慎）",
-      "default": false,
-      "help": "包含未识别的旧资源。只补缺集请在快速开始开启自动补番。"
-    },
-    {
       "name": "limit",
       "type": "number",
-      "label": "每轮最多提交",
+      "label": "每轮任务上限",
       "min": 1,
       "max": 50,
       "step": 1,
-      "default": 5
-    },
-    {
-      "name": "proxy",
-      "type": "text",
-      "label": "手动指定 RSS 代理（高级）",
-      "help": "留空自动读取 TTD 的 HTTP 代理。未配置或不可用时按容器网络设置处理。"
-    },
-    {
-      "name": "retry",
-      "type": "text",
-      "label": "手动重试编号（可选）",
-      "help": "仅确认网盘未收到任务后填写待核对编号。每次失败生成新编号，旧编号不会再次触发。"
+      "default": 5,
+      "help": "追新和补番共用，每个网盘分别计数。自动补番每天最多受理 20 个任务。"
     },
     {
       "name": "active",
       "type": "switch",
-      "label": "开启自动转存",
-      "default": false,
-      "help": "默认关闭。打开并保存后，每 6 小时检查一次。首次只记录已有资源，从下次更新开始转存。"
-    },
-    {
-      "name": "diagnose",
-      "label": "仅测试连接",
-      "type": "switch",
-      "default": false,
-      "help": "通常保持关闭。开启并保存后，手动和定时任务都只测试连接，不会转存。"
+      "label": "自动转存",
+      "default": true,
+      "help": "每 6 小时追新。关闭后定时只检查，仍可手动转存一次。"
     },
     {
       "name": "api_port",
@@ -190,25 +136,11 @@
       "help": "仅在本体连接失败且改过内部端口时填写。使用插件内令牌时，默认连接本机 127.0.0.1:12366。"
     },
     {
-      "type": "switch",
-      "name": "smart",
-      "label": "同一季同一集只选一个版本",
-      "default": true,
-      "help": "仅对能识别季集的独立资源启用。可在侧栏按订阅设置字幕组和分辨率优先级。"
-    },
-    {
-      "type": "switch",
-      "name": "metadata",
-      "label": "通过本体匹配海报与季集信息",
-      "default": true,
-      "help": "仅匹配唯一同名结果，自动重试缺图剧集。"
-    },
-    {
       "name": "auto_fill",
       "label": "自动补番",
       "default": false,
       "type": "switch",
-      "help": "开启自动转存后生效。包含首次订阅中已发布的单集。未匹配库存时按历史记录估算，可能与盘内文件重复。"
+      "help": "转存时同时补缺集，包含首次发现的旧集。关闭时默认从下一次更新开始追。"
     },
     {
       "name": "upgrade",
@@ -227,7 +159,7 @@
     {
       "name": "quality",
       "label": "分辨率",
-      "default": "ttd",
+      "default": "1080",
       "type": "select",
       "options": [
         {
@@ -358,13 +290,7 @@
       "label": "优先字幕组",
       "default": "",
       "type": "text",
-      "help": "用逗号分隔，排在前面优先。也可在追更墙直接选择已识别的字幕组。"
-    },
-    {
-      "name": "same_group",
-      "label": "同等条件保持上一集字幕组",
-      "default": true,
-      "type": "switch"
+      "help": "留空沿用订阅。多个字幕组按优先顺序用逗号分隔。"
     },
     {
       "name": "group_only",
@@ -421,7 +347,7 @@
     {
       "name": "video_codec",
       "label": "编码",
-      "default": "ttd",
+      "default": "any",
       "type": "select",
       "options": [
         {
@@ -439,90 +365,6 @@
         {
           "value": "AV1",
           "label": "AV1"
-        },
-        {
-          "value": "any",
-          "label": "不限"
-        }
-      ]
-    },
-    {
-      "name": "dynamic_range",
-      "label": "动态范围",
-      "default": "ttd",
-      "type": "select",
-      "options": [
-        {
-          "value": "ttd",
-          "label": "跟随 TTD"
-        },
-        {
-          "value": "SDR",
-          "label": "SDR"
-        },
-        {
-          "value": "HDR",
-          "label": "HDR"
-        },
-        {
-          "value": "Dolby Vision",
-          "label": "Dolby Vision"
-        },
-        {
-          "value": "any",
-          "label": "不限"
-        }
-      ]
-    },
-    {
-      "name": "bit_depth",
-      "label": "色深",
-      "default": "ttd",
-      "type": "select",
-      "options": [
-        {
-          "value": "ttd",
-          "label": "跟随 TTD"
-        },
-        {
-          "value": "8bit",
-          "label": "8bit"
-        },
-        {
-          "value": "10bit",
-          "label": "10bit"
-        },
-        {
-          "value": "12bit",
-          "label": "12bit"
-        },
-        {
-          "value": "any",
-          "label": "不限"
-        }
-      ]
-    },
-    {
-      "name": "source_type",
-      "label": "片源",
-      "default": "ttd",
-      "type": "select",
-      "options": [
-        {
-          "value": "ttd",
-          "label": "跟随 TTD"
-        },
-        {
-          "value": "WEB-DL",
-          "label": "WEB-DL"
-        },
-        {
-          "value": "BDRip",
-          "label": "BDRip"
-        },
-        {
-          "value": "BluRay",
-          "label": "BluRay"
         },
         {
           "value": "any",
@@ -551,23 +393,10 @@
       "type": "text"
     },
     {
-      "name": "revision",
-      "label": "修正版优先",
-      "default": true,
-      "type": "switch"
-    },
-    {
       "name": "skip_raw",
       "label": "排除明确标记的生肉和无字幕资源",
       "default": true,
       "type": "switch"
-    },
-    {
-      "name": "skip_extra",
-      "label": "排除合集、特典、预告和宣传片",
-      "default": true,
-      "type": "switch",
-      "help": "仅限制自动选片，无法识别单集的磁链仍可在未知种子查看。"
     },
     {
       "name": "inventory",
@@ -582,13 +411,6 @@
       "default": false,
       "type": "switch",
       "help": "仅对已匹配 TMDB 的季集，向 TTD 已启用的其他资源插件检索。只接受同名同季同集公开磁链，不解锁、不扣分。"
-    },
-    {
-      "name": "fill_limit",
-      "label": "每轮补集上限",
-      "default": "5",
-      "type": "text",
-      "help": "自动补番每天最多受理 20 个任务（北京时间），同时受每轮总上限约束，优先处理新集。"
     }
   ],
   "ui": {
@@ -599,11 +421,11 @@
         "children": [
           {
             "type": "group",
-            "label": "快速开始",
+            "label": "基础设置",
             "children": [
               {
                 "type": "text",
-                "text": "保存后打开侧栏「RSS追更订阅」查看追更墙和保存位置。多个网盘可在侧栏勾选。已用侧栏配置的令牌优先。"
+                "text": "一个可用网盘时自动选择。多个网盘请到追更墙的「保存位置」选择。"
               },
               {
                 "type": "field",
@@ -619,28 +441,18 @@
                 "name": "token"
               },
               {
-                "type": "button",
-                "label": "测试连接",
-                "action": "run",
-                "params": {
-                  "diagnose": true
-                }
-              },
-              {
-                "type": "field",
-                "name": "active"
-              },
-              {
-                "type": "field",
-                "name": "auto_fill"
-              },
-              {
-                "type": "field",
-                "name": "upgrade"
-              },
-              {
-                "type": "field",
-                "name": "auto_stop"
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "active"
+                  },
+                  {
+                    "type": "field",
+                    "name": "auto_fill"
+                  }
+                ]
               },
               {
                 "type": "button",
@@ -651,27 +463,123 @@
           },
           {
             "type": "group",
-            "label": "筛选与补存",
+            "label": "资源偏好",
             "children": [
               {
-                "type": "field",
-                "name": "target"
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "quality"
+                  },
+                  {
+                    "type": "field",
+                    "name": "subtitle"
+                  },
+                  {
+                    "type": "field",
+                    "name": "groups"
+                  },
+                  {
+                    "type": "field",
+                    "name": "video_codec"
+                  },
+                  {
+                    "type": "field",
+                    "name": "mode"
+                  },
+                  {
+                    "type": "field",
+                    "name": "upgrade"
+                  }
+                ]
               },
               {
-                "type": "field",
-                "name": "include"
+                "type": "heading",
+                "text": "字幕和音轨"
               },
               {
-                "type": "field",
-                "name": "exclude"
-              },
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "dual"
+                  },
+                  {
+                    "type": "field",
+                    "name": "subtype"
+                  },
+                  {
+                    "type": "field",
+                    "name": "voice"
+                  },
+                  {
+                    "type": "field",
+                    "name": "group_only"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "高级设置",
+            "children": [
               {
-                "type": "field",
-                "name": "backfill"
-              },
-              {
-                "type": "field",
-                "name": "limit"
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "include"
+                  },
+                  {
+                    "type": "field",
+                    "name": "exclude"
+                  },
+                  {
+                    "type": "field",
+                    "name": "min_mb"
+                  },
+                  {
+                    "type": "field",
+                    "name": "max_mb"
+                  },
+                  {
+                    "type": "field",
+                    "name": "blacklist"
+                  },
+                  {
+                    "type": "field",
+                    "name": "hours"
+                  },
+                  {
+                    "type": "field",
+                    "name": "limit"
+                  },
+                  {
+                    "type": "field",
+                    "name": "auto_stop"
+                  },
+                  {
+                    "type": "field",
+                    "name": "inventory"
+                  },
+                  {
+                    "type": "field",
+                    "name": "search_fill"
+                  },
+                  {
+                    "type": "field",
+                    "name": "skip_raw"
+                  },
+                  {
+                    "type": "field",
+                    "name": "show_magnets"
+                  }
+                ]
               },
               {
                 "type": "field",
@@ -679,145 +587,7 @@
               },
               {
                 "type": "field",
-                "name": "show_magnets"
-              },
-              {
-                "type": "field",
-                "name": "smart"
-              },
-              {
-                "type": "field",
-                "name": "metadata"
-              }
-            ]
-          },
-          {
-            "type": "group",
-            "label": "资源偏好",
-            "children": [
-              {
-                "type": "field",
-                "name": "quality"
-              },
-              {
-                "type": "field",
-                "name": "subtitle"
-              },
-              {
-                "type": "field",
-                "name": "dual"
-              },
-              {
-                "type": "field",
-                "name": "subtype"
-              },
-              {
-                "type": "field",
-                "name": "voice"
-              },
-              {
-                "type": "field",
-                "name": "groups"
-              },
-              {
-                "type": "field",
-                "name": "same_group"
-              },
-              {
-                "type": "field",
-                "name": "group_only"
-              },
-              {
-                "type": "field",
-                "name": "mode"
-              },
-              {
-                "type": "field",
-                "name": "hours"
-              }
-            ]
-          },
-          {
-            "type": "group",
-            "label": "高级规则",
-            "children": [
-              {
-                "type": "field",
-                "name": "video_codec"
-              },
-              {
-                "type": "field",
-                "name": "dynamic_range"
-              },
-              {
-                "type": "field",
-                "name": "bit_depth"
-              },
-              {
-                "type": "field",
-                "name": "source_type"
-              },
-              {
-                "type": "field",
-                "name": "blacklist"
-              },
-              {
-                "type": "field",
-                "name": "min_mb"
-              },
-              {
-                "type": "field",
-                "name": "max_mb"
-              },
-              {
-                "type": "field",
-                "name": "revision"
-              },
-              {
-                "type": "field",
-                "name": "skip_raw"
-              },
-              {
-                "type": "field",
-                "name": "skip_extra"
-              },
-              {
-                "type": "field",
-                "name": "inventory"
-              },
-              {
-                "type": "field",
-                "name": "search_fill"
-              },
-              {
-                "type": "field",
-                "name": "fill_limit"
-              }
-            ]
-          },
-          {
-            "type": "group",
-            "label": "连接与帮助",
-            "children": [
-              {
-                "type": "text",
-                "text": "令牌验证失败时，请重新复制「实用工具 → OpenAPI」里的访问令牌。只有订阅源连接失败时，先检查订阅网址和代理。"
-              },
-              {
-                "type": "field",
                 "name": "api_port"
-              },
-              {
-                "type": "field",
-                "name": "proxy"
-              },
-              {
-                "type": "field",
-                "name": "retry"
-              },
-              {
-                "type": "field",
-                "name": "diagnose"
               }
             ]
           }

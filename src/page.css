@@ -109,3 +109,13 @@ header .primary{color:#063f40;background:#99f2d9}header .primary:hover{backgroun
 @media(max-width:550px){.ghost:nth-child(n+5){display:none}}
 @media(prefers-reduced-motion:reduce){.ghost div,.ghost i,#activity.busy:before{animation:none}}
 #retryLoad[hidden],#help[hidden]{display:none}
+
+#runTools{margin-left:auto;display:flex;align-items:center;gap:16px;padding:6px 0}
+#runTools button{margin:0}
+#runTools #sendNow,.tools .sendOnce{background:var(--accent);color:white;border:0;border-radius:10px;padding:9px 14px;font-weight:650}
+main.dark #runTools #sendNow,main.dark .tools .sendOnce{color:#092c2a}
+#runTools [hidden]{display:none}
+@media(max-width:760px){#runTools{width:100%;gap:12px;justify-content:flex-start}#runTools #refresh{margin-left:auto}#runTools #sendNow{padding:9px 11px}}
+
+nav{flex-wrap:wrap}
+.actions button{white-space:nowrap}

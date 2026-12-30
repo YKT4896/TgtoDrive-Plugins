@@ -24,20 +24,14 @@ function signals(){
   if(!disks.length)el(paths,'div','请在「保存位置」选择磁链网盘。');
  }
  const invalid=api?.targets?.filter(d=>targets.includes(d.id)&&!d.ready)||[];
- const paused=!feeds.length||state.diagnose;
- const ready=pass&&targets.length&&targets.every(k=>api.targets?.some(d=>d.id===k&&d.ready));
- const text=state.diagnose?'仅测试':!state.active?'自动转存 关闭':paused?'转存 已暂停':!ready?'转存 待确认':'转存至 '+targets.map(drive).join(' / ');
- signal('saveSignal',text,state.active&&!paused&&ready?'ok':'idle');
- const route=api?.route||state.route;
- if(state.strategy?.length)el(paths,'div','已读取 TTD 画质策略 · '+state.strategy.map(drive).join(' / '));
- if(route||state.stock)el(paths,'div',[route?'RSS · '+route:'',state.stock,state.autoFill?(state.active&&!state.diagnose?'自动补番已开启':'自动补番待启用转存'):''].filter(Boolean).join('　'));
+ signal('saveSignal',state.active?'自动转存 已开':'自动转存 已关',state.active?'ok':'idle');
+ signal('fillSignal',state.autoFill?'自动补番 已开':'自动补番 已关',state.autoFill?'ok':'idle');
  const problems=[];
  if(bad.length)problems.push(bad[0].detail||'订阅读取失败，请测试连接。');
  if(fail)problems.push(api.detail);
  if(invalid.length)problems.push(invalid.map(d=>drive(d.id)).join('、')+' 未配置，请在影视探索中设置目录。');
- if(state.diagnose)problems.push('当前只测试连接，定时追更已暂停。在「转存设置 → 连接与帮助」关闭「仅测试连接」可恢复追更。');
- else if(state.active&&!state.connected)problems.push('请打开保存位置，验证 OpenAPI 令牌。');
- else if(state.active&&!targets.length)problems.push('请在保存位置中选择网盘。');
+ if(!state.connected)problems.push('需要转存时，请在「设置」填写 OpenAPI 令牌。');
+ else if(pass&&!targets.length)problems.push('请在保存位置中选择网盘。');
  else if(state.active&&pass&&!api.targets?.length)problems.push('本体可访问，但未返回网盘配置。请打开保存位置核对目录。');
  $('issue').textContent=problems.join(' ');$('issue').hidden=!problems.length;
 }
@@ -91,7 +85,7 @@ $('test').onclick=async()=>{
  b.disabled=true;b.textContent='正在测试…';
  try{
   const current=await invoke('status');if(!current)return;
-  state={...state,cards:current.cards,connected:current.connected,active:current.active,targets:current.targets,autoDisk:current.autoDisk,pinned:current.pinned,target:current.target,shares:current.shares,diagnose:current.diagnose};
+  state={...state,cards:current.cards,connected:current.connected,active:current.active,targets:current.targets,autoDisk:current.autoDisk,pinned:current.pinned,target:current.target,shares:current.shares,autoFill:current.autoFill};
   const feeds=current.cards.filter(c=>c.enabled);
   if(!feeds.length)el(box,'p','还没有启用的订阅。添加订阅时可先测试链接。');
   for(const c of feeds)await check(box,c.name==='等待检查'?'订阅 '+(feeds.indexOf(c)+1):c.name,{id:c.id});
@@ -125,26 +119,25 @@ function selectedDisks(drives){
  const ready=drives.filter(x=>x.ready);
  return ready.length===1&&(!state.pinned||state.pinned===ready[0].id)?[ready[0].id]:[];
 }
-function wizard(){
+async function wizard(){
+ const latest=await invoke("status",{},$("wizard"));if(!latest)return;
+ render(latest);
  showPanel('保存位置');
- const more=el(body,'details');more.open=!state.connected;
- el(more,'summary',state.connected?'更换 OpenAPI 令牌':'连接 TgtoDrive');
- const token=input('OpenAPI 令牌','','password',more);
- token.placeholder=state.connected?'留空沿用已有令牌':'从「实用工具 → OpenAPI」复制';
- const advanced=el(more,'details');el(advanced,'summary','内部端口（通常不用改）');
- const port=input('内部端口','','text',advanced);port.placeholder='12366';
- note('令牌保存在服务端，管理员可读。',more);
- const read=btn(body,state.connected?'重新读取网盘':'验证并读取网盘',async e=>{
+ if(!state?.connected){
+  note('先在「设置 → 基础设置」填写 OpenAPI 令牌，保存后即可读取网盘。');
+  btn(body,'打开设置',()=>{panel.close();openSettings()},'primary');return
+ }
+ const read=btn(body,'重新读取网盘',async e=>{
   options.replaceChildren();
-  const values={token:token.value,port:port.value};
+  const values={};
   const r=await invoke('providers',values,e.currentTarget);
-  if(!r||!panel.open||!body.contains(options)||token.value!==values.token||port.value!==values.port)return;
-  more.open=false;
+  if(!r||!panel.open||!body.contains(options))return;
+
   el(options,'h3','磁链转存到');
   note('可多选，每个网盘分别保存一份。路径跟随 TTD「影视探索」。',options);
   const selected=new Set(selectedDisks(r.drives).filter(id=>r.drives.some(d=>d.id===id&&d.ready)));
   const ready=r.drives.filter(d=>d.ready);
-  if(!selected.size&&ready.length===1&&!state.active)selected.add(ready[0].id);
+  if(!selected.size&&ready.length===1&&!state.pinned)selected.add(ready[0].id);
   for(const d of r.drives){
    const b=btn(options,'',()=>{
     if(selected.has(d.id))selected.delete(d.id);else selected.add(d.id);
@@ -159,9 +152,9 @@ function wizard(){
   save.disabled=!selected.size;
  });
  const options=el(body,'div');
- token.oninput=port.oninput=()=>options.replaceChildren();
- if(state?.wizard)btn(body,'恢复快速开始中的配置',async e=>{
-  const b=e.currentTarget;if(!b.dataset.ask){b.dataset.ask='yes';b.textContent='确认清除侧栏的令牌和网盘选择';return}
+
+ if(state?.wizard)btn(body,'恢复自动选择网盘',async e=>{
+  const b=e.currentTarget;if(!b.dataset.ask){b.dataset.ask='yes';b.textContent='确认恢复自动选择';return}
   await update('disconnect',{},e);
  });
  if(state?.connected)read.click();
@@ -219,7 +212,7 @@ $('batch').onclick=batch;
 async function versions(x,offset=0){
  const r=await invoke('versions',{id:x.id,offset});if(!r)return;
  showPanel('选择版本 · '+x.name);
- note('每集可指定一个版本，下次开启转存且资源仍在时处理。手选可补旧集或更换已受理的版本，仍遵守过滤规则。再点取消。');
+ note('每集可指定一个版本，下次转存且资源仍在时处理。手选可补旧集或更换已受理的版本，仍遵守过滤规则。再点取消。');
  if(!r.items.length)note('暂无资源，请先检查订阅。');
  if(r.total>150){
   note('第 '+(offset+1)+'–'+(offset+r.items.length)+' 条，共 '+r.total+' 条');
@@ -265,6 +258,7 @@ function compact(xs){
 }
 function editSeason(x){
  showPanel(x.name+' · 第 '+x.season+' 季');
+ if(x.packs?.length)note('发现合集 '+x.packs.join('、')+' 集，补番仅使用独立单集。');
  if(x.resources)note(x.resources+' 个资源覆盖 '+x.found+' 集 · 通过筛选 '+x.suitable+' 集 · 可补 '+x.available.length+' 集');
  for(const msg of x.lanes||[])note(msg);
  if(x.stale)note('当前订阅未确认，保留上次记录。');
@@ -292,7 +286,7 @@ function editSeason(x){
  const stop=input('手动停追本季',x.stop,'checkbox');
  btn(body,'保存进度',e=>update('season',{id:x.id,subtitle:subtitle.value,preferred:preferred.value,quality:quality.value,owned:owned.value,total:total.value,ended:ended.checked,auto:auto.checked,stop:stop.checked},e),'primary');
  if(x.available.length&&!x.stopped){
-  note('当前订阅可补 '+compact(x.available)+' 集。仅使用已保存的进度，下轮检查时提交。');
+  note('当前订阅可补 '+compact(x.available)+' 集。仅使用已保存的进度，下次转存时提交。');
   const repair=btn(body,x.repair?'已安排补集':'安排补集',e=>update('repair',{id:x.id},e));repair.disabled=x.repair;
  }
  const alias=el(body,'details');el(alias,'summary','同一季的不同译名');
@@ -407,17 +401,19 @@ function renderWall(list){
   el(art,'span',x.complete?'已收齐':x.stopped?'已停追':x.ended?'已播完':x.repair?'待补集':'追更中 · 第 '+x.season+' 季');
   el(a,'strong',x.name);el(a,'small','更新至 '+Math.max(x.latest,x.aired||0)+(x.total?' / '+x.total:'')+' 集');
   const bar=el(a,'progress');bar.max=Math.max(1,x.latest,x.aired||0,x.ended?x.total||0:0);bar.value=Math.max(0,bar.max-x.gaps.length-(x.pending_check?.length||0));bar.setAttribute('aria-label','已确认或受理集数');
-  if(x.found!=null)el(a,'small','已找到 '+x.found+' 集'+(x.stale?' · 上次记录':''));
+  if(x.packs?.length)el(a,'small','合集 '+x.packs.join('、')+' 集');
+  if(x.found!=null)el(a,'small','单集资源覆盖 '+x.found+' 集'+(x.stale?' · 上次记录':''));
   if(x.gaps.length)el(a,'small','预计缺 '+x.gaps.length+' 集 · 可补 '+x.available.length+' 集','warn');
   else el(a,'small',x.complete?'已收齐':x.sent.length?'已受理 '+x.sent.length+' 集':'暂无缺集','ok');
   if(x.pending_check?.length)el(a,'small','待核对 '+x.pending_check.length+' 集','warn');
   if(x.preferred||x.groups?.length)el(a,'small',x.preferred||x.groups.join(' / '));
   const tools=el(card,'div','','actions');
-  const check=btn(tools,transfers()?'检查并转存':'检查',async e=>{
+  const check=btn(tools,'检查',async e=>{
    const b=e.currentTarget;
    await checkNow(state.cards.filter(c=>x.feeds?.includes(c.id)&&c.enabled),b,x.id)
   });
-  check.disabled=!x.feeds?.length;check.title='检查本季'+(transfers()?'并按规则转存本季资源':'，不提交下载');
+  check.disabled=!x.feeds?.length;check.title='只检查资源';
+  if(x.feeds?.length&&!x.stopped)btn(tools,'转存',e=>checkNow(state.cards.filter(c=>x.feeds.includes(c.id)&&c.enabled),e.currentTarget,x.id,true)).title='只检查并转存本季';
   btn(tools,'编辑',()=>editSeason(x));
  }
  if(extra){
@@ -443,7 +439,6 @@ async function logDetail(i,e){
 function activity(text,busy=false){
  $('activity').textContent=text;$('activity').classList.toggle('busy',busy);
 }
-function transfers(){return state?.active&&!state.diagnose}
 async function scan(c,b){
  activity('正在读取 '+c.name+'…',true);
  let s=await invoke('scan',{id:c.id},b);
@@ -457,37 +452,46 @@ async function scan(c,b){
   pending=r.pending;
   if(!pending||(total-pending)%5===0){s=await invoke('status');if(!s){activity('未能刷新历史，已保留进度');return}render(s)}
  }
- if(!scanning){activity('已检查订阅，未提交下载');await fillPosters()}
+ if(!scanning){activity('已添加订阅，首次预览完成');await fillPosters()}
  return s
 }
-async function checkNow(cards,b,season){
+async function checkNow(cards,b,season,send=false){
  if(scanning||!state)return;
- const send=transfers();
- scanning=true;b.disabled=true;clearTimeout(posterTimer);
+ const reasons=new Set();
+ scanning=true;b.disabled=true;$('all').disabled=$('sendNow').disabled=true;clearTimeout(posterTimer);
  let failed=0,used=0,fills=0,queued=0,miss=0,limited=false,stopped=false;
  try{
+  const latest=await invoke('status');
+  if(!latest){activity('读取设置失败，请重试');return}
+  render(latest);
+  cards=latest.cards.filter(c=>c.enabled&&(b===$('all')||b===$('sendNow')||cards.some(v=>v.id===c.id)));
+  if(!cards.length){activity('没有启用的订阅');return}
+  if(send&&!latest.connected){activity('请先在设置中填写 OpenAPI 令牌');return}
   for(const c of cards){
    const s=await scan(c);
-   if(!s){failed++;continue}
+   if(!s){failed++;reasons.add($('error').textContent||'订阅读取失败');continue}
    miss+=s.cards.find(v=>v.id===c.id)?.failedHistory||0;
    if(send&&!stopped){
-    activity('正在按已保存规则转存 · '+c.name,true);
+    activity('正在检查并转存 '+c.name+' · 已受理 '+used+' 个任务',true);
     const r=await invoke('submit_scan',{id:c.id,confirmed:true,used,fills,season});
     if(!r){failed++;stopped=true;break}
+    if(r.reason&&!r.accepted)reasons.add(r.reason);
     used+=r.accepted;fills+=r.fills;queued+=r.queued||0;limited||=r.limited;
    }
   }
   const reason=$('error').textContent;
   if(send||failed)render(await invoke('status'));
-  const msg=(failed?'部分检查未完成':'检查完成')+(send?' · 已确认受理 '+used+' 个任务':' · 未提交下载')+
+  const msg=(failed?'部分检查未完成':'检查完成')+(send?' · 已确认受理 '+used+' 个任务':' · 仅检查资源')+
+    (reasons.size?' · '+[...reasons].slice(0,2).join('，'):'')+
     (queued?' · 排队 '+queued:'')+(limited?' · 已达本轮上限':'')+(miss?' · '+miss+' 个栏目历史待核实':'')+
     (stopped?' · 提交中断，请先核对追更记录':'')+(reason?' · '+reason:'');
   activity(msg);TTD.notify(msg,failed||miss?'warning':'success');
  }finally{
-  scanning=false;b.disabled=false;$('all').disabled=!state.cards.some(c=>c.enabled);
+  scanning=false;b.disabled=false;$('sendNow').disabled=$('all').disabled=!state.cards.some(c=>c.enabled);
   if(logs==='wall')schedulePosters()
  }
 }
+$('sendNow').onclick=()=>checkNow([], $('sendNow'),undefined,true);
 $('all').onclick=()=>checkNow(state.cards.filter(c=>c.enabled),$('all'));
 $('wall').onclick=()=>{logs='wall';render(state)};
 
@@ -499,18 +503,17 @@ function render(s){
  $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs===true));$('wall').setAttribute('aria-pressed',String(logs==='wall'));$('all').disabled=!s.cards.some(c=>c.enabled);
  const enabled=s.cards.filter(c=>c.enabled);
  $('all').disabled=scanning||!enabled.length;
- $('all').textContent=transfers()?'立即检查并转存':'立即检查';
- $('all').hidden=!enabled.length||logs===false;
+ $('sendNow').disabled=$('all').disabled;
+ $('sendNow').hidden=$('all').hidden=!enabled.length||logs===false;
  const next=((Math.floor((Date.now()/3600000+8)/6)+1)*6)%24;
- $('summary').textContent=(s.totalShows||0)+' 部番剧 · '+enabled.length+' 个订阅启用 · 每 6 小时检查'+(enabled.length&&!s.diagnose?' · 下次 '+String(next).padStart(2,'0')+':00（北京时间）':'');
+ $('summary').textContent=(s.totalShows||0)+' 部番剧 · '+enabled.length+' 个 RSS 源启用 · 每 6 小时检查'+(enabled.length?' · 下次 '+String(next).padStart(2,'0')+':00（北京时间）':'');
  $('help').hidden=false;
- $('all').title=transfers()?'检查并按规则转存':'仅检查资源';
- if(!scanning&&!$('activity').textContent&&enabled.length)activity($('all').title);
+
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
  signals();
  if(logs==='wall'){renderWall(list);if(!filling)schedulePosters();return}
  if(logs){
-  if(!s.history.length)el(list,'div','还没有检查记录。可在转存设置中运行一次，或等下轮自动检查。','empty');
+  if(!s.history.length)el(list,'div','还没有检查记录。可在设置中运行一次，或等下轮自动检查。','empty');
   for(const [i,r] of s.history.entries()){
    const a=el(list,'article');el(a,'small',r.time+' · 北京时间');el(a,'h3',r.text);
    if(r.count)btn(a,'查看明细',e=>logDetail(i,e));
@@ -523,7 +526,7 @@ function render(s){
   if(subMode==='on'&&!c.enabled||subMode==='off'&&c.enabled||subMode==='bad'&&!c.error)continue;
   if(![c.name,...c.recent,c.rule?.groups].join(' ').toLowerCase().includes($('find').value.trim().toLowerCase()))continue;
   const a=el(list,'article');el(a,'span',!c.enabled?'暂停中':c.error?'检查失败':!c.checked?'等待首次检查':c.new?'新增 '+c.new+' 条':'已检查','badge');
-  el(a,'h3',c.name);el(a,'small',c.checked?c.checked+' · '+c.count+' 条内容 · '+c.matched+' 个匹配链接':'下轮自动检查，或在转存设置中立即运行');
+  el(a,'h3',c.name);el(a,'small',c.checked?c.checked+' · '+c.count+' 条内容 · '+c.matched+' 个匹配链接':'下轮自动检查，或在设置中立即运行');
   const tags=el(a,'div','','tags');
   el(tags,'span',c.rule?.groups||'不限字幕组');el(tags,'span',!c.rule?.quality?'跟随全局':c.rule.quality==='auto'?'最高画质':c.rule.quality+'P');
   if(c.rule?.targets?.length)el(tags,'span',c.rule.targets.map(drive).join(' / '));
@@ -531,9 +534,9 @@ function render(s){
   if(c.recent.length){
    el(a,'p',c.recent[0]);if(c.recent.length>1){const d=el(a,'details');el(d,'summary','查看更多标题');for(const t of c.recent.slice(1))el(d,'p',t,'muted')}
   }
-  if(c.enabled){const actions=el(a,'div','','tools');btn(actions,transfers()?'立即检查并转存':'立即检查',e=>checkNow([c],e.currentTarget));btn(actions,'筛选与偏好',()=>editRules(c))}
-  const f=el(a,'footer');el(f,'small',c.manual?'在转存设置中管理':'独立订阅');
-  if(c.manual)btn(f,'管理',()=>TTD.openSettings());
+  if(c.enabled){const actions=el(a,'div','','tools');btn(actions,'立即检查并转存',e=>checkNow([c],e.currentTarget,undefined,true),'sendOnce');btn(actions,'立即检查',e=>checkNow([c],e.currentTarget));btn(actions,'筛选与偏好',()=>editRules(c))}
+  const f=el(a,'footer');el(f,'small',c.manual?'在设置中管理':'独立订阅');
+  if(c.manual)btn(f,'管理',openSettings);
   else{
    btn(f,c.enabled?'暂停':'恢复',async e=>render(await invoke('toggle',{id:c.id,enabled:!c.enabled},e.currentTarget)));
    const del=btn(f,'移除',()=>{del.hidden=true;const cancel=btn(f,'取消',()=>{del.hidden=false;cancel.remove();ok.remove()});const ok=btn(f,'确认移除',async e=>render(await invoke('remove',{id:c.id},e.currentTarget)))});
@@ -542,7 +545,18 @@ function render(s){
  if(!logs&&!list.children.length)el(list,'div','没有符合条件的订阅','empty');
 }
 $('close').onclick=()=>dialog.close();$('plus').onclick=open;
-$('settings').onclick=()=>TTD.openSettings();
+let settingsPending=false;
+function openSettings(){
+ settingsPending=true;
+ TTD.openSettings();
+}
+function syncSettings(){
+ if(!settingsPending||scanning||document.hidden)return;
+ settingsPending=false;$('refresh').click()
+}
+window.addEventListener('focus',syncSettings);
+document.addEventListener('visibilitychange',syncSettings);
+$('settings').onclick=openSettings;
 $('help').onclick=()=>{$('manual').open=!$('manual').open};
 $('manual').ontoggle=()=>{$('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤'};
 $('subs').onclick=()=>{logs=false;$('find').value='';render(state)};$('logs').onclick=()=>{logs=true;render(state)};
@@ -571,16 +585,11 @@ TTD.root.querySelector('form').onsubmit=async e=>{
   if(!x.links)el(a,'p','可查看更新，当前没有支持自动转存的资源。','muted');
   if(x.personal)el(a,'p','已识别蜜柑个人订阅。以后直接在蜜柑选番，每 6 小时检查一次。','muted');
   if(x.globalFeed)el(a,'p','这是蜜柑全站更新。自动转存前请在筛选设置中填写片名。','warn');
-  if(state?.active)el(a,'p',state.backfill?'已开启补存，添加后可能下载旧资源。':'自动转存已开启，后续新资源将按设置处理。','warn');
-  const extra=el(a,'details');el(extra,'summary','字幕组与画质（可选）');
-  const groups=input('优先字幕组，按顺序填写','','text',extra);groups.placeholder='例如 喵萌奶茶屋,LoliHouse';
-  const quality=el(el(extra,'label','优先画质'),'select');
-  for(const [v,t] of [['','跟随全局'],['auto','最高画质'],['2160','4K'],['1440','1440P'],['1080','1080P'],['720','720P']])el(quality,'option',t).value=v;
-  draft.preferences=()=>({groups:groups.value,quality:quality.value});
+  if(state?.active)el(a,'p',state.autoFill?'已开启自动补番，添加后可能下载旧资源。':'自动转存已开启，后续新资源将按设置处理。','warn');
   b.textContent='确认添加';
  }else{
   const key=draft.key;
-  const s=await invoke('add',{url,key:draft.key,name:draft.name,...draft.preferences()},b);
+  const s=await invoke('add',{url,key:draft.key,name:draft.name},b);
   if(s){
    dialog.close();logs='wall';render(s);
    const card=s.cards.find(c=>c.id===key);if(card)await scan(card);
