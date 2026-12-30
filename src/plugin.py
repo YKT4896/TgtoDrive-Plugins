@@ -140,10 +140,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.15", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.16", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.15 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.16 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -1725,7 +1725,7 @@ def public_fetch(params):
 
 def bgm_list(query,quarter,state,params,context):
     fetch=public_fetch(params)
-    key="list2:"+uid(query+"|"+quarter)
+    key=("list2:" if query or quarter else "calendar3:")+uid(query+"|"+quarter)
     def get():
         rows=animehub.listing(fetch,query,quarter)[:300]
         if quarter and not query and rows and hub_sites(state).get(animehub.MIKAN,{}).get("enabled"):

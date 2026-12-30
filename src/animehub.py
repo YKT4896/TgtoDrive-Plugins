@@ -60,7 +60,12 @@ def number(value):
 
 
 def cover(value):
-    return value if isinstance(value, str) and re.fullmatch(
+    if not isinstance(value, str):
+        return ""
+    # Bangumi 旧版日历返回 HTTP，统一转为 HTTPS 后再校验域名和路径。
+    if value.startswith("http://lain.bgm.tv/"):
+        value = "https://" + value[7:]
+    return value if re.fullmatch(
         r"https://lain\.bgm\.tv/(?:r/[1-9][0-9]{1,3}/)?pic/cover/[\w/-]+\.(?:jpg|jpeg|png|webp)", value, re.I) else ""
 
 

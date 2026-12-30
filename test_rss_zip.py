@@ -144,7 +144,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.15")
+        self.assertEqual(manifest["version"],"0.1.16")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -376,6 +376,23 @@ class Test(unittest.TestCase):
         self.key=self.act("follow_show",mid="42")["id"]
         self.sid=m.uid("mikan:42")
         return patch.object(m,"public_mikan",side_effect=lambda *args:self.srv.feed)
+
+    def test_bgm_calendar_poster(self):
+        self.episodic()
+        self.ctx["params"].update(feeds="",inventory=False)
+        url="http://lain.bgm.tv/pic/cover/c/1c/b4/390200_Z9jPp.jpg"
+        item=dict(id=390200,name="测试",images=dict(common=url))
+        data=json.dumps([dict(weekday=dict(id=1),items=[item])])
+        with m.closing(m.catalog(self.ctx)) as db,db:
+            m.animehub.cache(db,"list2:"+m.uid("|"),lambda:[dict(mid="b390200",bgm="390200",poster="")])
+        with patch.object(m,"request",return_value=data) as get:
+            for _ in range(2):
+                row=self.act("browse",provider="bgm")["items"][0]
+                self.assertEqual(row["poster"],url.replace("http:","https:"))
+                self.assertEqual(row["weekday"],"星期一")
+            self.assertEqual(sum(call.args[0]==m.animehub.API+"/calendar" for call in get.call_args_list),1)
+        for bad in (url.replace(".tv/",".tv.evil.example/"),url.replace("cover","other"),None):
+            self.assertFalse(m.animehub.cover(bad))
 
     def test_bgm_resize(self):
         url="https://lain.bgm.tv/r/400/pic/cover/l/aa/bb/1234_name.jpg"
