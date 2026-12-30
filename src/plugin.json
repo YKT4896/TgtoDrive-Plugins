@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "个人 RSS 免登录追番，支持批量导入蜜柑单番和通用 RSS。每 6 小时检查订阅，任务中心跟踪 115 暂存、整理与补集。",
+  "description": "用个人 RSS 免登录追番，也支持通用 RSS 和 Atom。查看每集进度，按需补集，自动转存到所选网盘。",
   "heartbeat": {
     "cron": "*/3 * * * *"
   },
@@ -43,21 +43,17 @@
       "pick",
       "proxy_test",
       "history_check",
-      "account_login",
-      "account_sync",
-      "account_off",
       "stage_on",
       "stage_off",
       "stage_default",
       "stage_poll",
       "folders",
       "import_show",
-      "account_prepare",
-      "account_verify",
       "task_list",
       "task_change",
       "task_check",
-      "stage_verify"
+      "stage_verify",
+      "episodes"
     ],
     "image_origins": [
       "https://image.tmdb.org",
@@ -131,7 +127,7 @@
       "type": "switch",
       "label": "自动转存",
       "default": true,
-      "help": "每 6 小时追新。关闭后定时只检查，仍可手动转存一次。"
+      "help": "默认每 6 小时追新，可调整检查间隔。关闭后定时只检查，仍可手动转存一次。"
     },
     {
       "name": "api_port",
@@ -416,6 +412,34 @@
       "default": false,
       "type": "switch",
       "help": "仅对已匹配 TMDB 的季集，向 TTD 已启用的其他资源插件检索。只接受同名同季同集公开磁链，不解锁、不扣分。"
+    },
+    {
+      "name": "interval",
+      "type": "select",
+      "label": "自动检查间隔",
+      "default": "6",
+      "options": [
+        {
+          "label": "每 1 小时",
+          "value": "1"
+        },
+        {
+          "label": "每 3 小时",
+          "value": "3"
+        },
+        {
+          "label": "每 6 小时",
+          "value": "6"
+        },
+        {
+          "label": "每 12 小时",
+          "value": "12"
+        },
+        {
+          "label": "每 24 小时",
+          "value": "24"
+        }
+      ]
     }
   ],
   "ui": {
@@ -430,7 +454,7 @@
             "children": [
               {
                 "type": "text",
-                "text": "一个可用网盘时自动选择。多个网盘请到追更墙的「保存位置」选择。"
+                "text": "先粘贴 RSS。需要转存时填写 TTD 的 OpenAPI 令牌。只有一个可用网盘时自动选中，保存后可在追更墙核对位置。"
               },
               {
                 "type": "field",
@@ -458,6 +482,10 @@
                     "name": "auto_fill"
                   }
                 ]
+              },
+              {
+                "type": "field",
+                "name": "interval"
               },
               {
                 "type": "button",
@@ -530,7 +558,7 @@
           },
           {
             "type": "group",
-            "label": "高级设置",
+            "label": "更多设置",
             "children": [
               {
                 "type": "grid",
@@ -596,5 +624,6 @@
       }
     ]
   },
-  "entry": "plugin.py"
+  "entry": "plugin.py",
+  "author": "一颗糖"
 }

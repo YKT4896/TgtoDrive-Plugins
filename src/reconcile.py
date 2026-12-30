@@ -150,7 +150,7 @@ def index(context,shows):
     return result
 
 
-def page(context,state,offset=0,issues=False):
+def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None):
     shows=state.get("series",{})
     rows=[]
     known=tasks(context)
@@ -180,8 +180,18 @@ def page(context,state,offset=0,issues=False):
                     phase="库存已确认"
                 rows.append(dict(id=jid,title=title,phase=phase,sid=sid,ep=ep,ignored=ep in inv.get("ignored",[]),
                         issue=status in ("hold","failed"),note="TTD 直转，无法跟踪具体文件" if phase=="已受理" else ""))
+    if season:
+        rows=[r for r in rows if r["sid"]==season and (not episodes or r["ep"] in episodes)]
     rows.sort(key=lambda r:(not r["issue"],r["ignored"]))
     bad=sum(1 for r in rows if r["issue"])
+    if category:
+        def section(r):
+            if r["issue"]:return "issues"
+            if r["phase"] in ("已入库","库存已确认","已换源","已归档"):return "done"
+            if r["phase"] in ("已下载","已移交","已改名","等待整理","待改名","待移交"):return "organize"
+            if r["phase"]=="已受理":return "verify"
+            return "working"
+        rows=[r for r in rows if section(r)==category]
     if issues:
         rows=[r for r in rows if r["issue"]]
     return dict(rows=rows[offset:offset+30],count=len(rows),issues=bad,offset=offset)
