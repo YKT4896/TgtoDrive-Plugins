@@ -1015,6 +1015,7 @@ def execute(params, context, state):
                             db.executemany("UPDATE jobs SET status='absent' WHERE id=?",[(jid,) for jid,t in queued if belongs(t)])
                 initial_ids=set(independent.get("initial",[]))
                 site_baseline=set(independent.get("site_baseline",[]))
+                recorded=set()
                 for title, links, ident in items+extras:
                     text = title.casefold()
                     if any(w in text for w in exclude) or (include and not any(all(w in text for w in group) for group in include)) or not series.allowed(title,rule):
@@ -1105,6 +1106,7 @@ def execute(params, context, state):
                             jid = key + ":" + ("share" if kind == "分享" else dest)
                             old = db.execute("SELECT status,scope FROM jobs WHERE id=?", (jid,)).fetchone()
                             previous=old[0] if old else ""
+                            if old and key in site_baseline:recorded.add(key)
                             if old and (old[0] == "absent" or (old[0] == "skip" and old[1] != scope)):
                                 old = None
                             if episode and forced and show["retry_episodes"][str(ep)] not in ("",jid):
@@ -1161,11 +1163,14 @@ def execute(params, context, state):
                             db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)
                                        ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,link=excluded.link,status=excluded.status""",
                                        (jid, scope, clean(title), kind, link if status == "queue" else "", status))
+                            if key in site_baseline:recorded.add(key)
                 if active and focused and not chosen and focused in info["episodes"]:
                     db.executemany("INSERT OR IGNORE INTO season_sources VALUES(?,?)",[(sc,focused) for sc,_ in routes.values()])
                 if active and not focused:
                     independent.pop("initial",None)
-                    independent.pop("site_baseline",None)
+                    # 首次预览的资源可能因站点掉线或短暂空结果缺席，入账后才移除保护。
+                    if site_baseline:
+                        independent["site_baseline"]=sorted(site_baseline-recorded)
                     db.executemany("INSERT OR IGNORE INTO sources VALUES(?)", [(sc,) for sc,_ in routes.values()])
         marks = ",".join("?" for _ in scopes) or "NULL"
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
@@ -1651,7 +1656,7 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             dates[title]=ds.get(title,"")
             sizes[title]=sz.get(title,0)
     source["known_sites"]=sorted(known & (set(sites)|{uid(source.get("custom_rss",""))}))
-    source["site_baseline"]=sorted(baseline & seen)
+    source["site_baseline"]=sorted(baseline)
     source["failed_sites"]=failures
     extra_candidates(cfg,show,items,dates,sizes,log,min(deadline,time.monotonic()+3))
     if not items and len(failures)==len(results):

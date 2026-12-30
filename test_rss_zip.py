@@ -432,6 +432,27 @@ class Test(unittest.TestCase):
             self.assertEqual(self.act("sites",op="test",host="example.org")["items"][1]["count"],1)
             self.assertEqual(len(self.act("sites",op="remove",host="example.org")["items"]),1)
 
+    def test_hub_preview_survives_partial_outage(self):
+        self.independent("[A] 星海 - 01 1080P")
+        real=m.request
+        online=True
+        def route(url,*args,**kw):
+            if url.startswith("https://example.org/"):
+                if not online:raise RuntimeError("offline")
+                return self.srv.feed
+            return real(url,*args,**kw)
+        with patch.object(m,"request",side_effect=route),patch.object(m,"public_mikan",return_value=b"<rss><channel/></rss>"):
+            self.act("sites",op="add",url="example.org/rss.xml?keyword=x")
+            self.assertEqual(self.act("scan",id=self.key)["cards"][0]["count"],1)
+            online=False
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
+            online=True
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
+            self.assertFalse(self.srv.calls)
+            self.episodic("[A] 星海 - 01 1080P","[A] 星海 - 02 1080P")
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],1)
+            self.assertTrue(self.srv.calls[0][1]["link"].endswith("2"))
+
     def test_hub_batch(self):
         self.independent()
         cards=dict(items=[dict(id=i,title="番剧"+str(i)) for i in range(43,48)])
