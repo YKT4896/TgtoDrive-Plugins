@@ -28,6 +28,12 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  }
  if(a==='stage_default')return {id:'1',path:'/115闪推'};
  if(a==='stage_on'){s.stage={enabled:true,stage:{path:'/RSS追更暂存'},target:{path:'/115闪推'}};return s}
+ if(a==='sites'){
+  if(p.op==='search'){window.siteQuery=p;return {count:1,items:[{host:'example.org',title:'星海 - 01 1080P'}],failed:[]}}
+  if(p.op==='add')window.siteAdded=true;
+  if(p.op==='preset')window.preset=p.value;
+  return {items:window.siteAdded?[{host:'example.org',enabled:true,checked:'今天',count:3}]:[],preset:window.preset||''}
+ }
  if(a==='show_info')return {description:'公开番剧简介',total:'12'};
  if(a==='browse'){window.searchArgs=p;return {items:[{mid:'3887',name:'星海',weekday:'星期三'},{mid:'4110',name:'雪女',weekday:'星期一'}]}}
  if(a==='follow_show'){(window.followed??=[]).push(p.mid);return {id:p.mid,existing:false}}
@@ -90,7 +96,7 @@ await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
 assert((await page.locator('#settings').boundingBox()).height<54);
-assert.strictEqual(await page.textContent('h1'),'RSS追更订阅');
+assert.strictEqual(await page.textContent('h1'),'番剧追更');
 assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
 assert((await page.textContent('#summary')).includes('6 小时'));
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
@@ -181,7 +187,19 @@ await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;w
 await page.waitForFunction(()=>!document.querySelector('#all').disabled);
 assert.strictEqual(await page.evaluate(()=>window.sent),1);
 assert(await page.evaluate(()=>!window.demo.active));
+await click('资源站');
+await page.getByLabel('资源站官网').fill('example.org');await click('识别并添加');
+await page.getByText('example.org',{exact:true}).first().waitFor();
+await page.getByLabel('搜索范围').selectOption('example.org');
+await page.getByLabel('资源片名').fill('星海');await click('试搜资源');
+await page.getByText('星海 - 01 1080P',{exact:false}).first().waitFor();
+assert.strictEqual(await page.evaluate(()=>window.siteQuery.host),'example.org');
+await page.getByLabel('全局偏好').selectOption('small');await click('保存预设');
+assert.strictEqual(await page.evaluate(()=>window.preset),'small');
+assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+await click('关闭面板');
 await click('发现番剧');await click('周三');
+assert.strictEqual(await page.evaluate(()=>window.searchArgs.provider),'bgm');
 assert.strictEqual(await page.locator('.discoverTile').count(),1);
 assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
 await page.locator('.discoverBox summary').click();await page.getByText(/公开番剧简介/).waitFor();

@@ -85,7 +85,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.9")
+        self.assertEqual(manifest["version"],"0.1.10")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -160,8 +160,8 @@ class Test(unittest.TestCase):
         with self.assertRaises(ValueError): m.feed_url("https://mikanani.me/RSS/MyBangumi?token=")
 
     def test_connection_checks(self):
-        self.assertEqual(m.manifest()["name"],"RSS追更订阅")
-        self.assertEqual(m.manifest()["sidebar"]["label"],"RSS追更订阅")
+        self.assertEqual(m.manifest()["name"],"番剧追更")
+        self.assertEqual(m.manifest()["sidebar"]["label"],"番剧追更")
         url=self.base+"/news?token=must-hide"
         r=self.go(diagnose=True,backfill=True,feeds=url+"\n"+self.base+"/fail")
         self.assertEqual([c["status"] for c in r["checks"].values()],["通过","失败","通过"])
@@ -315,6 +315,135 @@ class Test(unittest.TestCase):
         self.key=self.act("follow_show",mid="42")["id"]
         self.sid=m.uid("mikan:42")
         return patch.object(m,"public_mikan",side_effect=lambda *args:self.srv.feed)
+
+    def test_hub_mapping(self):
+        self.episodic()
+        self.ctx["params"].update(feeds="",inventory=False,_proxy="")
+        card=dict(id=98,type=2,name_cn="星海",name="Star",date="2025-04-06",
+                  rating=dict(score=8.5),images=dict(common="https://lain.bgm.tv/pic/cover/c/ab/cd/98.jpg"))
+        month=[dict(type="tv",title="Star",titleTranslate={"zh-Hans":["星海"]},begin="2025-04-05T19:00:00Z",
+                    sites=[dict(site="bangumi",id="98"),dict(site="mikan",id="42")])]
+        def get(url,*args,**kw):
+            self.assertFalse(kw.get("token"))
+            self.assertNotIn("tmdb",url)
+            if "calendar" in url:return json.dumps([dict(weekday=dict(id=7),items=[card])])
+            if "search" in url:return json.dumps(dict(data=[card]))
+            if url.endswith(".json"):return json.dumps(month)
+            if url.endswith("/subjects"):return json.dumps([dict(card,relation="续集")])
+            return json.dumps(dict(card,total_episodes=12))
+        with patch.object(m,"request",side_effect=get):
+            self.assertEqual(self.act("browse",provider="bgm")["items"][0]["weekday"],"星期日")
+            self.assertEqual(self.act("browse",provider="bgm",query="星海")["items"][0]["mid"],"b98")
+            self.assertEqual(self.act("show_info",mid="b98")["related"][0]["relation"],"续集")
+            result=self.act("follow_show",mid="b98")
+            self.assertEqual(result["id"],m.uid(m.direct_url("42")))
+            self.assertTrue(self.act("follow_show",mid="b98")["existing"])
+            show=self.act("status")["wall"][0]
+            self.assertEqual(show["bgm"],"98")
+            self.assertEqual(show["bangumi"],"42")
+            self.assertTrue(show["poster"].startswith("https://lain.bgm.tv/"))
+        with patch.object(m,"request",side_effect=RuntimeError("offline")):
+            self.assertEqual(self.act("show_info",mid="b98")["score"],"8.5")
+            self.assertEqual(self.act("browse",provider="bgm")["items"][0]["status"],"已追番")
+
+    def test_hub_without_mikan(self):
+        self.episodic("[A] 星海 - 01 1080P","[B] 星海 S02E03","[C] 其他 - 03")
+        self.ctx["params"].update(feeds="",inventory=False,_proxy="")
+        def get(url,*args,**kw):
+            if "api.bgm.tv" in url:return json.dumps(dict(data=[dict(id=9,name="星海")]))
+            self.assertIn("example.org",url)
+            return self.srv.feed
+        with patch.object(m,"request",side_effect=get):
+            self.act("sites",op="remove",host="mikanani.me")
+            self.act("sites",op="add",url="https://example.org/rss.xml?keyword=abc")
+            self.act("browse",query="星海",provider="bgm")
+            key=self.act("follow_show",mid="b9")["id"]
+            self.assertEqual(self.act("scan",id=key)["wall"][0]["resources"],1)
+            self.assertEqual(self.act("probe",id=key)["status"],"通过")
+            self.assertEqual(self.act("workspace",op="list_export")["shows"][0]["mid"],"b9")
+            self.assertFalse(self.srv.calls)
+
+    def test_hub_fallback(self):
+        self.independent("[A] 星海 - 01 1080P")
+        self.ctx["params"]["_proxy"]=""
+        with patch.object(m,"request",return_value=self.srv.feed),patch.object(m,"public_mikan",side_effect=RuntimeError("down")):
+            self.act("sites",op="add",url="example.org/topics/rss/rss.xml?keyword=abc")
+            s=self.act("scan",id=self.key)
+            self.assertEqual(s["cards"][0]["failedSites"],["mikanani.me"])
+            self.assertEqual(s["wall"][0]["resources"],1)
+            self.assertEqual(self.act("sites",op="search",query="星海")["failed"],["mikanani.me"])
+            self.act("sites",op="toggle",host="example.org")
+            self.assertEqual(self.act("probe",id=self.key)["status"],"失败")
+
+    def test_hub_patterns(self):
+        for path in m.animehub.PATTERNS:
+            host,paths=m.animehub.site_input("https://example.org"+path.replace("{keyword}","test"))
+            self.assertEqual(paths,[path])
+        for url in ["https://user:secret@a.org","127.0.0.1","localhost","api.tmdb.org","https://example.org:1234"]:
+            with self.assertRaises(ValueError):m.animehub.site_input(url)
+        self.assertEqual(m.animehub.site_input("mikanani.me/Home/Bangumi/42")[0],"mikanani.me")
+        raw=b'<rss xmlns:nyaa="urn:nyaa"><channel><item><nyaa:infoHash>'+b'f'*40+b'</nyaa:infoHash></item></channel></rss>'
+        self.assertEqual(len(next(m.entries(raw))[1]),1)
+
+    def test_hub_rules(self):
+        self.independent()
+        self.act("sites",op="preset",value="quality")
+        self.assertEqual(m.effective({},self.ctx)["quality"],"2160")
+        prefs=dict(pattern="特典|RAW",ladder="720,2160",video_codec="H265",mode="wait",hours="6")
+        self.act("season",id=self.sid,quality="1080",advanced=prefs,rss="https://example.org/rss?key=secret")
+        row=self.act("status")["wall"][0]
+        self.assertNotIn("secret",json.dumps(row))
+        self.assertTrue(row["hasRss"])
+        rule=m.preference(m.defaults(),row)
+        self.assertIsNone(m.follow.evaluate("星海 RAW",rule)[0])
+        self.assertGreater(m.follow.evaluate("星海 720P",rule)[0],m.follow.evaluate("星海 4K",rule)[0])
+        for bad in [dict(pattern="(a+)+"),dict(pattern="["),dict(ladder="720,720"),dict(hours="0")]:
+            with self.assertRaises(ValueError):self.act("season",id=self.sid,advanced=bad)
+        self.assertEqual(self.act("status")["wall"][0]["advanced"],prefs)
+
+    def test_hub_new_site_baseline_and_new_release(self):
+        with self.independent("[A] 星海 - 01 1080P"):
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
+        self.episodic("[A] 星海 - 01 1080P","[B] 星海 - 02 1080P")
+        real=m.request
+        def route(url,*args,**kwargs):
+            if url.startswith("https://example.org/"):return self.srv.feed
+            return real(url,*args,**kwargs)
+        with patch.object(m,"request",side_effect=route),patch.object(m,"public_mikan",side_effect=RuntimeError("offline")):
+            self.act("sites",op="add",url="example.org/rss.xml?keyword=foo")
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
+            self.episodic("[A] 星海 - 01 1080P","[B] 星海 - 02 1080P","[B] 星海 - 03 1080P")
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],1)
+            self.assertTrue(self.srv.calls[0][1]["link"].endswith("3"))
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
+
+    def test_hub_dedupe_and_probe(self):
+        self.independent("[A] 星海 - 01 1080P")
+        self.ctx["params"].update(_proxy="")
+        hits=[]
+        def request(url,*args,**kwargs):
+            hits.append(url)
+            return self.srv.feed if "Frieren" in url or "keyword=" in url and not "%E8%8A%99" in url else b"<rss><channel/></rss>"
+        with patch.object(m,"request",side_effect=request),patch.object(m,"public_mikan",return_value=self.srv.feed):
+            self.act("sites",op="add",url="example.org/rss.xml?keyword=foo")
+            self.assertEqual(len(hits),2)
+            self.assertEqual(self.act("sites",op="search",query="星海")["count"],1)
+            self.assertEqual(self.act("scan",id=self.key)["cards"][0]["count"],1)
+            self.assertEqual(self.act("sites",op="test",host="example.org")["items"][1]["count"],1)
+            self.assertEqual(len(self.act("sites",op="remove",host="example.org")["items"]),1)
+
+    def test_hub_batch(self):
+        self.independent()
+        cards=dict(items=[dict(id=i,title="番剧"+str(i)) for i in range(43,48)])
+        with patch.object(m,"public_mikan",return_value=json.dumps(cards).encode()):
+            self.act("browse")
+            for row in cards["items"]:self.act("follow_show",mid=row["id"])
+        with patch.object(m,"public_mikan",return_value=self.srv.feed) as calls:
+            m.run(self.ctx["params"],self.ctx)
+            self.assertEqual(calls.call_count,4)
+            self.assertEqual(len(m.load_state(self.ctx)["feed_queue"]),2)
+            m.run(self.ctx["params"],self.ctx)
+            self.assertEqual(calls.call_count,6)
 
     def test_independent_lifecycle(self):
         with self.independent("[A] 星海 - 01 1080P","[B] Star Sky - 02 720P"):

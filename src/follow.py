@@ -58,6 +58,8 @@ def match(k,want,x):
 
 def evaluate(title,r,mb=0,previous=""):
     t=title.casefold()
+    if r.get("pattern") and re.search(r["pattern"],title[:140],re.I):
+        return None,False,"命中单番排除正则"
     x=specs(title)
     if r.get("locked_group") and group(title).casefold()!=r["locked_group"].casefold():
         return None,False,"与锁定字幕组不符"
@@ -112,8 +114,8 @@ def evaluate(title,r,mb=0,previous=""):
         return None,False,"未满足严格偏好"
     same=int(bool(previous and r.get("same_group") and group(title)==previous))
     # 用户选择降级顺序时，先比较字幕档位，再比较画质，最后比较同档的组与版本。
-    if r.get("fallback"):
-        order=list(dict.fromkeys([r.get("quality"),r["fallback"],"1080","720","2160","1440","480"]))
+    if r.get("fallback") or r.get("ladder"):
+        order=list(dict.fromkeys([r.get("quality"),*r.get("ladder","").split(","),r.get("fallback"),"1080","720","2160","1440","480"]))
         q=x["quality"]
         tier=len(order)-order.index(q) if q and q in order else 0
         if r.get("quality")=="auto":tier=int(q or 0)
@@ -123,6 +125,7 @@ def evaluate(title,r,mb=0,previous=""):
         backup=match("subtitle",r["sub_order"],x["subtitle"])
         g=(hits[0]*2+int(backup and hits[0]<2),*g[1:])
     score=(*g,*hits,same,x["revision"] if r.get("revision") else 0,*ranks,int(x["quality"] or 0))
+    if r.get("_small"):score+=(-mb if mb else -1e9,)
     summary=" · ".join(v for v in [group(title),x["quality"]+"P" if x["quality"] else "",
         {"both":"简繁","sc":"简体","tc":"繁体"}.get(x["subtitle"]),x["video_codec"]] if v)
     return score,ok,summary or "可用候选"

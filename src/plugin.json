@@ -1,21 +1,21 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.9",
-  "name": "RSS追更订阅",
+  "version": "0.1.10",
+  "name": "番剧追更",
   "timeout": 280,
-  "description": "在发现番剧中搜索或按播出日追番，支持备用 RSS。查看每集进度，按需补集，自动转存到所选网盘。",
+  "description": "按季度和播出日发现番剧，添加资源站官网即可试搜。按偏好选源、核对 TTD 库存并转存，兼容旧 RSS。",
   "heartbeat": {
     "cron": "*/3 * * * *"
   },
   "sidebar": {
-    "label": "RSS追更订阅",
+    "label": "番剧追更",
     "icon": "📡",
     "page_html": "page.html",
     "page_css": "page.css",
     "page_js": "page.js",
     "actions": [
-      "browse", "show_info", "episode_number", "follow_show", "source_batch", "control", "libraries", "verify_stock", "calendar",
+      "sites", "browse", "show_info", "episode_number", "follow_show", "source_batch", "control", "libraries", "verify_stock", "calendar",
       "account_off",
       "status",
       "preview",
@@ -59,7 +59,7 @@
       "episodes"
     ],
     "image_origins": [
-      "https://mikanani.me"
+      "https://mikanani.me", "https://lain.bgm.tv"
     ]
   },
   "media_sources": [
