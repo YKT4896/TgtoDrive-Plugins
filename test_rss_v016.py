@@ -382,6 +382,7 @@ class Verification(unittest.TestCase):
 
     def test_archive_and_view(self):
         self.show.update(next_air=["2099-01-01",3])
+        self.state["checks"][p.uid(self.feed)]=dict(episodes={"s":[1]})
         p.save_state(self.state,self.ctx)
         self.assertEqual(self.act("calendar")["items"][0][-1],"s")
         self.assertTrue(p.future_episode(self.show,3))

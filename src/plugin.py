@@ -140,10 +140,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.10", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.11", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.10 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.11 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -179,7 +179,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         else:
             detail = "无法建立连接"
         if token:
-            raise RuntimeError("TgtoDrive 本体接口" + detail + "，请在「更多设置」核对本体内部端口") from None
+            raise RuntimeError("TgtoDrive 本体接口" + detail + "，请在「高级设置」核对本体内部端口") from None
         route = "指定代理" if proxy else "容器代理设置" if urlsplit(url).scheme in proxies else "直连"
         raise RuntimeError(f"{route} · {detail}。请重试或点「测试连接」查看 RSS 和 TTD 的网络状态。") from None
     if len(data) > 4194304:
@@ -277,7 +277,7 @@ def credentials(params):
     if token:
         port = (params.get("api_port") or "").strip() or "12366"
         if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
-            raise ValueError("请在「更多设置」填入 1 到 65535 的内部端口，通常留空即可")
+            raise ValueError("请在「高级设置」填入 1 到 65535 的内部端口，通常留空即可")
         base = f"http://127.0.0.1:{int(port)}"
     else:
         # 旧版令牌只用于原有地址，不允许表单更改它的发送目标。
@@ -465,7 +465,7 @@ def source_probe(params,state,url):
 
 def connection_report(params, state):
     urls = [s.strip() for s in params.get("feeds", "").splitlines() if s.strip()]
-    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"])
+    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"] and ready_source(state,s,params))
     urls = list(dict.fromkeys(urls))
     more=max(0,len(urls)-20)
     urls=urls[:20]  # 避免整批超时
@@ -801,7 +801,7 @@ def execute(params, context, state):
     if not feeds and active and not state["sources"] and not context.get("_heartbeat"):
         raise ValueError("请先到「发现番剧」追番或添加备用 RSS")
     if not feeds:
-        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「发现番剧」添加或到「我的订阅」恢复。"}], "accepted": 0}
+        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「发现番剧」添加或到「设置 → 高级设置 → 来源管理」恢复。"}], "accepted": 0}
     if len(feeds) > 100:
         raise ValueError("独立追番和备用订阅合计不能超过 100 个")
     proxy = checked_proxy(cfg)
@@ -819,7 +819,7 @@ def execute(params, context, state):
     if active and not selected and not shares:
         raise ValueError("请先选择离线目标或分享网盘")
     if active and any(set(state.get("rules",{}).get(uid(f),{}).get("targets",[]))-set(selected) for f in feeds):
-        raise ValueError("订阅的网盘已取消，请在「我的订阅 → 筛选与偏好」重新选择")
+        raise ValueError("订阅的网盘已取消，请在「设置 → 高级设置 → 来源管理 → 筛选与偏好」重新选择")
     if active and cfg.get("_targets"):
         ready = {v["id"] for v in drives(media_get(cfg)("/api/media/providers")) if v["ready"]}
         if not set(selected) <= ready:
@@ -921,6 +921,12 @@ def execute(params, context, state):
                     items=list(bind_series(items,independent,shows))
                     if not active and "initial" not in independent:
                         independent["initial"]=[k for _,_,k in items]
+                excluded=set(state.get("excluded",{}).get(uid(feed),[]))
+                if excluded:
+                    def keep_item(item):
+                        part=series.parse(clean(item[0])) or series.collection(clean(item[0]))
+                        return not part or part[0] not in excluded
+                    items=[item for item in items if keep_item(item)]
                 extras=[]
                 mid=parse_qs(urlsplit(feed).query).get("bangumiId",[""])[0]
                 single_id=mid if urlsplit(feed).hostname in MIKAN and urlsplit(feed).path.lower()=="/rss/bangumi" and re.fullmatch(r"\d{1,10}",mid) else ""
@@ -1175,7 +1181,8 @@ def execute(params, context, state):
         marks = ",".join("?" for _ in scopes) or "NULL"
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
         submitted = []
-        if not single and cfg["metadata"] and hub_sites(state).get(animehub.MIKAN,{}).get("enabled"):
+        if not single and cfg["metadata"] and (hub_sites(state).get(animehub.MIKAN,{}).get("enabled")
+                or any(personal(f) for f in feeds)):
             enrich(state,cfg,min(deadline-5,time.monotonic()+2) if cfg.get("_batch_feed") else min(deadline-15,time.monotonic()+32))
         merge_mikan_titles(shows)
         for sid in list(state["versions"]):
@@ -1428,9 +1435,14 @@ def manual(params):
     return list(dict.fromkeys(feed_url(s.strip()) for s in params.get("feeds", "").splitlines() if s.strip()))
 
 
+def ready_source(state,source,params):
+    return not source.get("mid") or bool(source.get("custom_rss") or str(params.get("extra_sites") or "").strip()
+        or any(v["enabled"] for v in hub_sites(state).values()))
+
+
 def combined(params, state):
     urls = manual(params)
-    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"])
+    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"] and ready_source(state,s,params))
     return list(dict.fromkeys(urls))
 
 
@@ -1527,7 +1539,8 @@ def bgm_info(mid,params,context):
 
 
 def hub_sites(state):
-    return state.get("sites",{animehub.MIKAN:dict(host=animehub.MIKAN,path="/RSS/Classic",enabled=True)})
+    # v0.1.10 保存预设时可能顺带写入未检测的默认蜜柑。
+    return {k:v for k,v in state.get("sites",{}).items() if k!=animehub.MIKAN or v.get("checked") or v.get("explicit") or not v.get("enabled")}
 
 
 def site_action(payload,state,params,context):
@@ -1554,7 +1567,9 @@ def site_action(payload,state,params,context):
         path,count=animehub.probe(host,paths,get)
         sites[host]=dict(host=host,path=path,enabled=sites.get(host,{}).get("enabled",True),
                          checked=stamp(),count=count)
-    elif op=="toggle":sites[host]["enabled"]=not sites[host]["enabled"]
+    elif op=="toggle":
+        sites[host]["enabled"]=not sites[host]["enabled"]
+        sites[host]["explicit"]=True
     elif op=="remove":del sites[host]
     elif op=="search":
         query=str(payload.get("query","")).strip()
@@ -2157,7 +2172,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     for key, source in sources.items():
         c = state["checks"].get(key, {})
         cards.append(dict(id=key, failedSites=source.get("failed_sites",[]), direct=bool(source.get("mid")), personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
-                          enabled=source["enabled"], manual=source.get("manual", False),
+                          waitingSite=not ready_source(state,source,params),enabled=source["enabled"], manual=source.get("manual", False),
                           rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
                           stats={k:v for k,v in c.get("stats",{}).items() if k!="ids"}, recent=c.get("recent",[])[:3 if len(sources)>30 else 10], error=c.get("error",""), new=c.get("new",0)))
     history = []
@@ -2171,6 +2186,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
                 card["failedHistory"]=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(card["id"],)).fetchone()[0]
     items=wall(state,params,context)
     totalShows=len(items)
+    wall_items=items
     alerts=[]
     seen=set(state.get("seen_alerts",[]))
     for x in items:
@@ -2240,7 +2256,8 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     page=min(max(0,page),max(0,(len(items)-1)//24))
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
-    result=dict(alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+    result=dict(siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
+                trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -2371,9 +2388,126 @@ def _handle(action,payload,context):
         return page_action(action,payload,context)
 
 
+def linked_feeds(state,params,db):
+    """暂停的来源仍拥有其记录。旧表单已清空的地址不参与保护。"""
+    book=state.get("series",{})
+    configured=set(state["sources"])|{uid(url) for url in manual(params)}
+    refs={}
+    def add(sid,fid):
+        if sid in book and fid in configured:
+            refs.setdefault(book[sid].get("alias",sid),set()).add(fid)
+    for fid in configured:
+        add(state["sources"].get(fid,{}).get("sid"),fid)
+        info=state["checks"].get(fid,{})
+        for field in ("episodes","packs"):
+            for sid in info.get(field,{}):add(sid,fid)
+        for sid in info.get("stats",{}).get("ids",[]):add(sid,fid)
+        for digest in info.get("unknown",{}):add(state.get("assignments",{}).get(digest),fid)
+    for sid,fid in db.execute("SELECT sid,feed FROM resources UNION SELECT sid,feed FROM lanes UNION SELECT sid,feed FROM tracks"):
+        add(sid,fid)
+    return refs
+
+
+def drop_feed(state,db,fid):
+    for table in ("resources","lanes","tracks"):
+        db.execute("DELETE FROM "+table+" WHERE feed=?",(fid,))
+    for field in ("sources","checks","rules","excluded"):
+        state.get(field,{}).pop(fid,None)
+    state["feed_queue"]=[k for k in state.get("feed_queue",[]) if k!=fid]
+
+
+def delete_shows(payload,state,params,context):
+    book=state.get("series",{})
+    mode=payload.get("kind","selected")
+    fid=payload.get("feed","")
+    with closing(catalog(context)) as db,db:
+        refs=linked_feeds(state,params,db)
+        roots={k for k,v in book.items() if not v.get("alias")}
+        if mode=="orphans":
+            chosen=roots-set(refs)
+        elif mode=="source":
+            if fid not in state["sources"] or state["sources"][fid]["url"] in manual(params):
+                raise ValueError("来源已变更，请刷新")
+            chosen={k for k in roots if fid in refs.get(k,())}
+        elif mode=="selected":
+            ids=payload.get("ids")
+            if not isinstance(ids,list) or not ids or any(not isinstance(k,str) or k not in roots for k in ids):
+                raise ValueError("请选择仍存在的番剧")
+            chosen=set(ids)
+        else:raise ValueError("请选择清理范围")
+        protected={k for k in chosen if len(refs.get(k,()))>1}
+        targets=chosen-protected
+        def labels(keys):
+            return [f"{book[k]['name']} · 第 {book[k]['season']} 季" for k in sorted(keys)]
+        members={k for k,x in book.items() if x.get("alias",k) in targets}
+        plan=[mode,fid,sorted(members),[(k,sorted(refs.get(k,())),book[k]["name"],book[k]["season"]) for k in sorted(chosen)]]
+        token=uid(json.dumps(plan))
+        if not payload.get("confirmed"):
+            return dict(token=token,remove=labels(targets),keep=labels(protected))
+        if payload["confirmed"] is not True or payload.get("token")!=token:
+            raise ValueError("番剧或来源已变化，请重新预览")
+        removed={fid} if mode=="source" else set()
+        removed.update(f for f,s in state["sources"].items() if s.get("sid") in members)
+        for f in removed:drop_feed(state,db,f)
+        # 只保留 RSS 的匹配指纹，防止下次同步重新导入已删除的番剧。
+        for k in targets:
+            for f in refs.get(k,set())-removed:
+                old=set(state.get("excluded",{}).get(f,[]))
+                old.update(s for s in members if book[s].get("alias",s)==k)
+                state.setdefault("excluded",{})[f]=sorted(old)
+        for k in members:
+            x=book.pop(k)
+            for field in ("versions","today","picks","stock_matches"):
+                state.get(field,{}).pop(k,None)
+            for table in ("resources","lanes","tracks"):
+                db.execute("DELETE FROM "+table+" WHERE sid=?",(k,))
+            for mid in (x.get("bangumi"),"b"+x["bgm"] if x.get("bgm") else None):
+                if mid:
+                    db.execute("DELETE FROM discovery WHERE mid=?",(mid,))
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_cache'").fetchone():
+                        db.execute("DELETE FROM public_cache WHERE key=?",(mid,))
+        if members:
+            state.pop("undo",None)
+            state.pop("inventory_cache",None)
+            state["repair"]=[k for k in state.get("repair",[]) if k not in members]
+            state["assignments"]={d:k for d,k in state.get("assignments",{}).items() if k not in members}
+            configured=set(state["sources"])|{uid(url) for url in manual(params)}
+            for f,info in list(state["checks"].items()):
+                related=set(info.get("episodes",{}))|set(info.get("packs",{}))|set(info.get("stats",{}).get("ids",[]))
+                if f not in configured and related & members and not (related-members):
+                    if not db.execute("SELECT 1 FROM resources WHERE feed=?",(f,)).fetchone():
+                        drop_feed(state,db,f)
+                        continue
+                for field in ("episodes","packs"):
+                    for k in members:info.get(field,{}).pop(k,None)
+                stats=info.get("stats",{})
+                if "ids" in stats:stats["ids"]=[k for k in stats["ids"] if k not in members]
+                def retained(t):
+                    part=series.parse(t) or series.collection(t)
+                    return not part or part[0] not in members
+                info["magnets"]=[r for r in info.get("magnets",[]) if retained(r[0])]
+                info["recent"]=[t for t in info.get("recent",[]) if retained(t)]
+                if not retained(info.get("latest","")):info["latest"]=""
+            path=Path(context["data_dir"])/"mikan.sqlite3"
+            if path.exists():
+                with closing(sqlite3.connect(path)) as jobs,jobs:
+                    pending=[]
+                    for jid,title in jobs.execute("SELECT id,title FROM jobs WHERE status='queue'"):
+                        part=series.parse(title)
+                        if part and part[0] in members:pending.append((jid,))
+                    jobs.executemany("UPDATE jobs SET status='absent',link='' WHERE id=?",pending)
+        view_mode=payload.get("mode","all")
+        if view_mode=="archived" and not any(x.get("archived") and not x.get("alias") for x in book.values()):
+            view_mode="all"
+            state.setdefault("view",{})["mode"]="all"
+        save_state(state,context)
+    return dict(dashboard(params,state,context,mode=view_mode),deleted=len(targets))
+
+
 def page_action(action,payload,context):
     state = load_state(context)
     params = effective(context["params"], context)
+    if action=="delete_shows":return delete_shows(payload,state,params,context)
     if action=="sites":return site_action(payload,state,params,context)
     if action=="show_info":
         if re.fullmatch("b[1-9][0-9]{0,9}",str(payload.get("mid",""))):
@@ -2423,10 +2557,13 @@ def page_action(action,payload,context):
         save_state(state,context)
         return dashboard(params,state,context)
     if action=="calendar":
+        enabled={uid(f) for f in combined(params,state)}
+        with closing(catalog(context)) as db:
+            active={sid for sid,refs in linked_feeds(state,params,db).items() if refs & enabled}
         items=sorted([x["next_air"][0],x.get("official") or x["name"],x["next_air"][1],k]
-                     for k,x in state.get("series",{}).items() if x.get("next_air") and not x.get("alias") and not x.get("stop"))
+                     for k,x in state.get("series",{}).items() if k in active and x.get("next_air") and not x.get("alias") and not x.get("stop"))
         weekly=sorted(([x["weekday"],x.get("official") or x["name"],k] for k,x in state.get("series",{}).items()
-                      if x.get("weekday") and not any(x.get(f) for f in ("alias","stop","ended","unfollowed","archived"))
+                      if k in active and x.get("weekday") and not any(x.get(f) for f in ("alias","stop","ended","unfollowed","archived"))
                       and not x.get("next_air") and not (x.get("total") and x["latest"]>=x["total"])),key=lambda row:"一二三四五六日天".find(row[0][-1]))
         return dict(items=items[:200],weekly=weekly[:200])
     if action=="import_show":
@@ -2663,11 +2800,7 @@ def page_action(action,payload,context):
             raise ValueError("请在设置中修改此订阅")
         if action == "remove":
             with closing(catalog(context)) as db,db:
-                db.execute("DELETE FROM resources WHERE feed=?",(key,))
-                db.execute("DELETE FROM lanes WHERE feed=?",(key,))
-                db.execute("DELETE FROM tracks WHERE feed=?",(key,))
-            del state["sources"][key]
-            state["checks"].pop(key, None)
+                drop_feed(state,db,key)
             save_state(state, context)
             return dashboard(params, state, context)
         if type(payload.get("enabled")) != bool:
@@ -3044,6 +3177,7 @@ def recover_title(state,fid,params):
         if len(existing)>1:return
         part=series.parse(data["title"]+" - 01")
         sid=existing[0] if existing else uid("mikan:"+data["mid"])
+        if sid in state.get("excluded",{}).get(fid,[]):return
         x=book.setdefault(sid,dict(name=data["title"],season=part[2] if part else 1,latest=0))
         mikan.apply(x,data)
         state.setdefault("assignments",{})[key]=sid
@@ -3126,8 +3260,10 @@ def wall(state,params,context):
         if sid and ep and ("失败" in t["phase"] or "待核对" in t["phase"] or t["phase"]=="文件缺失"):
             issues.setdefault(sid,{})[ep]=t["phase"]
     notes={}
-    show_feeds={}
     with closing(catalog(context)) as db:
+        refs=linked_feeds(state,params,db)
+        active={uid(f) for f in combined(params,state)}
+        show_feeds={k:values & active for k,values in refs.items()}
         for f in combined(params,state):
             direct=state["sources"].get(uid(f),{}).get("sid")
             if direct:show_feeds.setdefault(direct,set()).add(uid(f))
@@ -3167,7 +3303,8 @@ def wall(state,params,context):
         show["poster"]=mikan.cover(show.get("poster")) or animehub.cover(show.get("poster"))
         show["hasRss"]=any(s.get("sid")==k and s.get("custom_rss") for s in state["sources"].values())
         show["rangeHold"]=long_hold(show)
-        if show.get("independent") and not show_feeds.get(k):
+        show["orphan"]=not refs.get(k)
+        if not show_feeds.get(k):
             show["source_off"]=True
         show["canCover"]=bool(show.get("bangumi") or show.get("mikan_hash"))
         if show.get("official"):

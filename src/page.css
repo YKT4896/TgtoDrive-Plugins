@@ -297,3 +297,14 @@ button.discoverTile{display:flex;flex-direction:column;align-items:stretch;justi
 .discoverTile:disabled .discoverTag{color:inherit}
 
 #panelBody .discoverBox{min-width:0;overflow-wrap:anywhere}#panelBody .discoverBox button{width:100%;margin:0}#panelBody .discoverBox details{margin:6px 0;font-size:13px}#panelBody .discoverBox p{max-height:180px;overflow:auto}
+#sites{margin-left:auto;white-space:nowrap}
+#signals [hidden],#siteHint[hidden]{display:none}
+#extras>summary{font-weight:600;color:var(--accent);cursor:pointer}
+#extras[open]{flex:1 0 100%;min-width:0}
+#extras[open] .tools{margin:6px 0}
+#siteHint:not([hidden]){display:flex;align-items:center;gap:12px;margin:12px 0}
+#siteHint button{color:var(--accent)}
+main button.danger{color:#b83232;border-color:currentColor}
+main.dark button.danger{color:#ff9b92}
+#panelBody .batchList>div{padding:6px;overflow-wrap:anywhere}
+@media(max-width:600px){header #sites{grid-column:1/3;margin:0;width:100%}header #plus{grid-column:3}}

@@ -18,6 +18,11 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='submit_scan'){window.sent=(window.sent||0)+1;return {accepted:1,fills:0,queued:0}}
  if(a==='unknown')return {count:1,items:[{id:'one',source:'来源',title:'测试合集'}],shows:[]};
  if(a==='posters'){window.filled=(window.filled||0)+1;return s}
+ if(a==='delete_shows'){
+  if(!p.confirmed)return {remove:p.ids,keep:[],token:'archive-preview'};
+  window.deleted=p;
+  return Object.assign(s,{wall:[],wallIds:[],wallCount:0,counts:{archived:0,all:0}})
+ }
  if(a==='batch')window.lastBatch=p;
  if(a==='workspace'&&p.op==='view'){s.view=p;return s}
  if(a==='workspace'&&p.op==='preview')return {name:'示例 S01E08 1080p.mkv'};
@@ -30,7 +35,7 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='stage_on'){s.stage={enabled:true,stage:{path:'/RSS追更暂存'},target:{path:'/115闪推'}};return s}
  if(a==='sites'){
   if(p.op==='search'){window.siteQuery=p;return {count:1,items:[{host:'example.org',title:'星海 - 01 1080P'}],failed:[]}}
-  if(p.op==='add')window.siteAdded=true;
+  if(p.op==='add'){window.siteAdded=true;s.siteCount=1}
   if(p.op==='preset')window.preset=p.value;
   return {items:window.siteAdded?[{host:'example.org',enabled:true,checked:'今天',count:3}]:[],preset:window.preset||''}
  }
@@ -78,11 +83,11 @@ if(width===360){
  assert(await busy.locator('#stockCheck').isDisabled());
  assert.strictEqual(await busy.textContent('#error'),'');
  await busy.waitForFunction(()=>window.calls===2,null,{timeout:4500});
- await busy.locator('#extras summary').click();
+ await busy.locator('#extras > summary').click();
  await busy.locator('#stockCheck').click();
  await busy.getByText(/影视发现 → 库存管理 → 添加服务器/).last().waitFor({timeout:2500});
  await busy.locator('#panelClose').click();
- await busy.locator('#connectMikan').click();
+ await busy.locator('#advanced > summary').click();await busy.locator('#connectMikan').click();
  await busy.getByText('独立追番说明',{exact:true}).waitFor({timeout:2000});
  assert.strictEqual(await busy.locator('input[type=password]').count(),0);
  await busy.close();
@@ -95,21 +100,21 @@ assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
 await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
-assert((await page.locator('#settings').boundingBox()).height<54);
+assert(await page.locator('#settings').isHidden());assert(await page.locator('header #sites').isVisible());
 assert.strictEqual(await page.textContent('h1'),'番剧追更');
 assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
-assert((await page.textContent('#summary')).includes('6 小时'));
+assert((await page.textContent('#summary')).includes('已启用 0 个资源站'));assert(await page.getByText('先添加资源站',{exact:true}).isVisible());
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
-await page.locator('#extras summary').click();await click('新手设置');await click('一键自检');await page.getByLabel('脱敏诊断信息').waitFor();
+await page.locator('#extras > summary').click();await click('新手设置');await click('一键自检');await page.getByLabel('脱敏诊断信息').waitFor();
 await page.locator('#panel .diagnosis').getByText('本体可访问').waitFor();
 assert(await page.locator('#refresh').isHidden());
 await click('关闭面板');await click('保存位置');await click('打开设置');
 await page.evaluate(()=>window.demo.connected=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('保存位置');
 assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
 await click('保存设置');await page.locator('#moreOptions summary').click();await page.locator('#locations').getByText(/Video/).waitFor();
-await click('添加备用 RSS');await page.fill('#url','https://example.org/rss');await click('测试此链接');
+await page.locator('#advanced > summary').click();await click('添加备用 RSS');await page.fill('#url','https://example.org/rss');await click('测试此链接');
 await page.locator('#single').getByText('已读取订阅').waitFor();
-await click('预览内容');await click('确认添加');await page.locator('.cover').first().waitFor();await click('我的订阅');
+await click('预览内容');await click('确认添加');await page.locator('.cover').first().waitFor();await click('来源管理');
 await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');
 await click('同步订阅');await page.waitForFunction(()=>window.verified>0);
 assert(!await page.evaluate(()=>window.sent));
@@ -118,7 +123,7 @@ await page.getByLabel('第 2 集 可补集').click();await click('查看版本')
 await click('剧集管理');await page.getByLabel('第 3 集 暂无合适资源').click();await click('标记已拥有');
 assert.deepStrictEqual(await page.evaluate(()=>window.marked),[3]);
 await click('运行记录');await click('查看明细');await page.getByText('同集另有优先版本').waitFor();
-await click('关闭面板');await click('我的订阅');
+await click('关闭面板');await click('来源管理');
 await click('测试连接');await page.locator('#checks').getByText('本体可访问').waitFor();
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 已连通');
 assert.strictEqual(await page.textContent('#rssSignal'),'订阅 上次正常');
@@ -158,11 +163,11 @@ assert.strictEqual(await page.textContent('#apiSignal'),'本体 连接失败');
 assert((await page.textContent('#rssSignal')).includes('异常'));
 await page.evaluate(()=>{window.failed=false;window.unset=true});
 await click('测试连接');await page.locator('#issue').getByText(/未配置/).waitFor();
-await click('我的订阅');await click('测试连接');
+await click('来源管理');await click('测试连接');
 assert.strictEqual(await page.locator('#checks .probe').count(),2);
 assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await click('收起结果');
-await click('暂停');await click('恢复');await click('运行记录');await click('我的订阅');
-await click('设置');assert(await page.evaluate(()=>window.opened));
+await click('暂停');await click('恢复');await click('运行记录');await click('来源管理');
+await click('基础设置');assert(await page.evaluate(()=>window.opened));
 assert(!await page.evaluate(()=>window.sent));
 await page.evaluate(()=>window.demo.active=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('追更墙');
 await click('同步订阅');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
@@ -187,7 +192,7 @@ await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;w
 await page.waitForFunction(()=>!document.querySelector('#all').disabled);
 assert.strictEqual(await page.evaluate(()=>window.sent),1);
 assert(await page.evaluate(()=>!window.demo.active));
-await click('资源站');
+await click('管理资源站 · 0');
 await page.getByLabel('资源站官网').fill('example.org');await click('识别并添加');
 await page.getByText('example.org',{exact:true}).first().waitFor();
 await page.getByLabel('搜索范围').selectOption('example.org');
@@ -235,7 +240,25 @@ await page.locator('#panelBody input[type=checkbox]').check();await click('换�
 assert(!await page.evaluate(()=>window.changed));await click('换源补集');
 await page.waitForFunction(()=>window.changed==='alternate');await page.locator('#panelClose').click();
 assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-await click('我的订阅');await click('移除');await click('确认移除');await click('查看设置步骤');
+await page.evaluate(()=>{
+ const s=window.demo,ids=Array.from({length:53},(_,i)=>'archive'+i);
+ Object.assign(s,{mode:'archived',counts:{archived:53,all:0},wallCount:53,wallIds:ids,
+  wall:ids.slice(0,24).map(id=>({...s.wall[0],id,name:id,season:1,archived:true}))});
+ return document.querySelector('#refresh').onclick()
+});
+await click('追更墙');
+await page.getByRole('button',{name:'已归档 53',pressed:true}).waitFor();
+for(const confirm of [false,true]){
+ await click('批量管理');await click('全选筛选结果');await click('删除所选');
+ await page.getByText('将删除 53 部',{exact:true}).waitFor();
+ assert(await page.evaluate(()=>document.querySelector('#panelBody').scrollWidth<=innerWidth));
+ if(!confirm){await click('取消');assert(!await page.evaluate(()=>window.deleted))}
+ else await click('确认删除 53 部')
+}
+const removed=await page.evaluate(()=>window.deleted);
+assert.deepStrictEqual(removed.ids,Array.from({length:53},(_,i)=>'archive'+i));
+assert.strictEqual(removed.mode,'archived');assert.strictEqual(removed.token,'archive-preview');
+await click('来源管理');await click('移除');await click('确认移除');await click('查看设置步骤');
 assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));assert.deepStrictEqual(errors,[]);console.log(width,'OK')
 }
 }finally{await b.close()}

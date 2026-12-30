@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "name": "番剧追更",
   "timeout": 280,
   "description": "按季度和播出日发现番剧，添加资源站官网即可试搜。按偏好选源、核对 TTD 库存并转存，兼容旧 RSS。",
@@ -15,7 +15,7 @@
     "page_css": "page.css",
     "page_js": "page.js",
     "actions": [
-      "sites", "browse", "show_info", "episode_number", "follow_show", "source_batch", "control", "libraries", "verify_stock", "calendar",
+      "delete_shows", "sites", "browse", "show_info", "episode_number", "follow_show", "source_batch", "control", "libraries", "verify_stock", "calendar",
       "account_off",
       "status",
       "preview",
@@ -94,7 +94,7 @@
     },
     {
       "name": "feeds",
-      "label": "RSS 订阅地址",
+      "label": "备用 RSS 订阅地址",
       "type": "textarea",
       "placeholder": "选填，填写单条 RSS 或 Atom 地址",
       "help": "在侧栏「发现番剧」追番即可留空。升级后可清空旧个人订阅地址以停止读取。"
@@ -144,7 +144,7 @@
       "label": "订阅代理（通常留空）",
       "type": "text",
       "default": "",
-      "help": "留空优先使用 TTD 全局代理，蜜柑还可使用容器环境代理。手动填写容器可达的 http://主机:端口，不带账号密码。保存后到更多操作 → 测试连接。"
+      "help": "留空优先使用 TTD 全局代理，蜜柑还可使用容器环境代理。手动填写容器可达的 http://主机:端口，不带账号密码。保存后到设置 → 高级设置 → 测试连接。"
     },
     {
       "name": "api_port",
@@ -428,7 +428,7 @@
       "label": "核对 TTD 已同步的 Emby 库存",
       "default": true,
       "type": "switch",
-      "help": "TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并保存同步。回到插件「更多操作 → 核对 Emby」。未核实库存时暂缓自动补旧集。关闭后按插件记录判断，可能重复下载。"
+      "help": "TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并保存同步。回到插件「设置 → 核对 Emby」。未核实库存时暂缓自动补旧集。关闭后按插件记录判断，可能重复下载。"
     },
     {
       "name": "search_fill",
@@ -478,15 +478,7 @@
             "children": [
               {
                 "type": "text",
-                "text": "先在侧栏「发现番剧」选择番剧。需要转存时填写 TTD 的 OpenAPI 令牌。只有一个可用网盘时自动选中，保存后可在追更墙核对位置。"
-              },
-              {
-                "type": "field",
-                "name": "feeds"
-              },
-              {
-                "type": "text",
-                "text": "无需蜜柑账号。备用 RSS 和独立追番可以分别暂停。"
+                "text": "先到「管理资源站」添加官网，再去「发现番剧」追番。需要转存时填写 TTD 的 OpenAPI 令牌。只有一个可用网盘时自动选中，保存后可在追更墙核对位置。"
               },
               {
                 "type": "field",
@@ -509,17 +501,12 @@
               {
                 "type": "field",
                 "name": "interval"
-              },
-              {
-                "type": "button",
-                "label": "保存设置",
-                "action": "save"
               }
             ]
           },
           {
             "type": "group",
-            "label": "资源偏好",
+            "label": "追番偏好",
             "children": [
               {
                 "type": "grid",
@@ -581,8 +568,9 @@
           },
           {
             "type": "group",
-            "label": "更多设置",
+            "label": "高级设置",
             "children": [
+              {"type": "field", "name": "feeds"},
               {
                 "type": "grid",
                 "columns": 2,

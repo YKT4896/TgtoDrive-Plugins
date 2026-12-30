@@ -85,7 +85,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.10")
+        self.assertEqual(manifest["version"],"0.1.11")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -193,7 +193,7 @@ class Test(unittest.TestCase):
     def test_new_user_openapi(self):
         manifest=m.manifest()
         self.assertEqual(manifest["inputs"][0]["type"], "password")
-        self.assertEqual(manifest["ui"]["components"][0]["children"][0]["children"][3]["name"],"token")
+        self.assertEqual(manifest["ui"]["components"][0]["children"][0]["children"][1]["name"],"token")
         with patch.dict(os.environ,TGTO_OPENAPI_TOKEN="",TGTO_OPENAPI_BASE_URL=""):
             params=dict(token="  Bearer fake  ",api_port=str(self.srv.server_port))
             self.assertEqual(m.credentials({"token":"fake"}),("http://127.0.0.1:12366","fake"))
@@ -307,6 +307,8 @@ class Test(unittest.TestCase):
     def independent(self,*titles):
         self.episodic(*titles)
         self.ctx["params"].update(feeds="",inventory=False,metadata=False)
+        with patch.object(m,"public_mikan",return_value=b'<rss><channel><item><link>https://mikanani.me/Home/Episode/'+b'1'*40+b'</link></item></channel></rss>'):
+            self.act("sites",op="add",url="mikanani.me")
         raw=json.dumps(dict(items=[dict(id=42,title="星海",dayOfWeek="星期三",seasons=[dict(year=2025,season="春")])])).encode()
         with patch.object(m,"public_mikan",return_value=raw) as request:
             self.assertEqual(self.act("browse",quarter="2025春")["items"][0]["mid"],"42")
@@ -354,7 +356,7 @@ class Test(unittest.TestCase):
             self.assertIn("example.org",url)
             return self.srv.feed
         with patch.object(m,"request",side_effect=get):
-            self.act("sites",op="remove",host="mikanani.me")
+            self.assertEqual(self.act("sites",op="list")["items"],[])
             self.act("sites",op="add",url="https://example.org/rss.xml?keyword=abc")
             self.act("browse",query="星海",provider="bgm")
             key=self.act("follow_show",mid="b9")["id"]
@@ -452,6 +454,99 @@ class Test(unittest.TestCase):
             self.episodic("[A] 星海 - 01 1080P","[A] 星海 - 02 1080P")
             self.assertEqual(self.go(feeds="",inventory=False)["accepted"],1)
             self.assertTrue(self.srv.calls[0][1]["link"].endswith("2"))
+
+    def delete_confirm(self,**args):
+        plan=self.act("delete_shows",**args)
+        return self.act("delete_shows",**args,confirmed=True,token=plan["token"])
+
+    def test_delete_orphan_after_clearing_manual(self):
+        self.episodic("[A] 星海 - 01 1080P")
+        self.ctx["params"].update(inventory=False,metadata=False)
+        row=self.act("scan",id=self.key)["wall"][0]
+        self.ctx["params"]["feeds"]=""
+        s=self.act("status")
+        self.assertEqual((s["siteCount"],s["orphanCount"],s["counts"]["live"]),(0,1,0))
+        self.assertTrue(s["wall"][0]["stopped"])
+        self.assertFalse(self.act("calendar")["weekly"])
+        self.assertFalse(self.delete_confirm(kind="orphans")["wall"])
+        self.assertFalse(m.load_state(self.ctx)["series"])
+        with m.closing(m.catalog(self.ctx)) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM resources WHERE sid=?",(row["id"],)).fetchone())
+
+    def test_delete_archived_cross_page(self):
+        self.episodic()
+        book={str(i):dict(name="番"+str(i),season=1,latest=3,archived=True) for i in range(53)}
+        book["other"]=dict(name="保留",season=1,latest=1)
+        m.save_state(dict(series=book,sources={},checks={},history=[],picks={"2":{"1":"hash"}},today={"2":[1]}),self.ctx)
+        view=self.act("status",mode="archived")
+        self.assertEqual(len(view["wall"]),24)
+        self.assertEqual(len(view["wallIds"]),53)
+        result=self.delete_confirm(ids=view["wallIds"],mode="archived")
+        self.assertEqual((result["deleted"],result["mode"]),(53,"all"))
+        self.assertEqual([x["id"] for x in result["wall"]],["other"])
+        s=m.load_state(self.ctx)
+        self.assertEqual(list(s["series"]),["other"])
+        self.assertEqual((s["today"],s["picks"]),({},{}))
+
+    def test_delete_direct_and_alias_preserves_history(self):
+        with self.independent("[A] 星海 - 01 1080P"):
+            self.assertEqual(self.go(feeds="",inventory=False,backfill=True)["accepted"],1)
+            self.assertGreater(len(m.load_state(self.ctx)["series"]),1)
+            plan=self.act("delete_shows",ids=[self.sid])
+            self.assertEqual(len(plan["remove"]),1)
+            with self.assertRaises(ValueError):self.act("delete_shows",ids=[self.sid],confirmed=True,token="wrong")
+            r=self.delete_confirm(ids=[self.sid])
+            self.assertFalse(r["cards"])
+            self.assertFalse(m.load_state(self.ctx)["series"])
+            self.assertTrue(self.act("task_list")["rows"])
+            with m.closing(m.catalog(self.ctx)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM resources").fetchone()[0],0)
+                self.assertFalse(db.execute("SELECT 1 FROM discovery WHERE mid='42'").fetchone())
+            self.assertEqual(len(self.srv.calls),1)
+
+    def test_delete_rss_does_not_recreate(self):
+        self.episodic("[A] 星海 - 01 1080P","[B] 银河 - 02")
+        self.ctx["params"].update(inventory=False,metadata=False)
+        wall=self.act("scan",id=self.key)["wall"]
+        sid=next(x["id"] for x in wall if x["name"]=="星海")
+        self.delete_confirm(ids=[sid])
+        self.episodic("[A] 星海 - 02 1080P","[B] 银河 - 03")
+        self.assertEqual([x["name"] for x in self.act("scan",id=self.key)["wall"]],["银河"])
+        self.assertNotIn(sid,m.load_state(self.ctx)["series"])
+
+    def test_delete_shared_paused_protection(self):
+        self.episodic("[A] 星海 - 01 1080P","[B] 银河 - 02")
+        self.ctx["params"].update(inventory=False,metadata=False)
+        wall=self.act("scan",id=self.key)["wall"]
+        sid=next(x["id"] for x in wall if x["name"]=="星海")
+        other=self.base+"/second"
+        s=m.load_state(self.ctx)
+        s["sources"]={self.key:dict(url=self.base,enabled=True),m.uid(other):dict(url=other,enabled=False)}
+        s["checks"][m.uid(other)]=dict(episodes={sid:[1]})
+        self.ctx["params"]["feeds"]=""
+        m.save_state(s,self.ctx)
+        plan=self.act("delete_shows",kind="source",feed=self.key)
+        self.assertEqual(len(plan["keep"]),1)
+        r=self.delete_confirm(kind="source",feed=self.key)
+        self.assertEqual(r["deleted"],1)
+        self.assertEqual(r["wall"][0]["id"],sid)
+        self.assertEqual(r["orphanCount"],0)
+        self.assertTrue(r["wall"][0]["stopped"])
+
+    def test_sites_explicit_only(self):
+        self.independent()
+        s=m.load_state(self.ctx)
+        self.assertEqual(self.act("status")["siteCount"],1)
+        s["sites"]["mikanani.me"].pop("checked")
+        m.save_state(s,self.ctx)
+        with patch.object(m,"request",side_effect=AssertionError("unexpected request")):
+            self.assertEqual(self.act("sites",op="list")["items"],[])
+            view=self.act("status")
+            self.assertTrue(view["cards"][0]["waitingSite"])
+            self.assertEqual(view["counts"]["live"],0)
+            self.assertEqual(view["orphanCount"],0)
+            self.assertFalse(m.combined(self.ctx["params"],s))
+        self.assertNotIn('"action": "save"',json.dumps(m.manifest()))
 
     def test_hub_batch(self):
         self.independent()
