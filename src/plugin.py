@@ -10,13 +10,15 @@ import json
 import os
 import re
 import sqlite3
+import socket
+import ssl
 import time
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, parse_qs
-from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Request
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Request, getproxies_environment
 
 MIKAN = {"mikanani.me", "www.mikanani.me", "mikanime.tv"}
 DRIVES = {"115", "123", "guangya"}
@@ -44,6 +46,10 @@ def feed_url(url):
     u = address(url)
     if u.hostname in MIKAN:
         root = "https://" + u.hostname
+        if u.path.lower().rstrip("/") == "/rss/mybangumi" and not any(
+            k.lower() == "token" and any(v.strip() for v in values) for k, values in parse_qs(u.query).items()
+        ):
+            raise ValueError("个人 RSS 缺少令牌。请在蜜柑「我的订阅」重新复制完整的 RSS 链接。")
         mid = re.fullmatch(r"/Home/Bangumi/(\d+)/?", u.path, re.I)
         if u.path.lower().rstrip("/") == "/home/mybangumi":
             raise ValueError("这是我的订阅页面。请登录后复制页面中的 RSS 链接，或直接粘贴单部番剧的网址。")
@@ -57,10 +63,20 @@ def feed_url(url):
     return u._replace(fragment="").geturl()
 
 
+def personal(url):
+    u = urlsplit(url)
+    return u.hostname in MIKAN and u.path.lower().rstrip("/") == "/rss/mybangumi"
+
+
 def request(url, proxy="", token="", body=None):
-    proxies = {"http": proxy, "https": proxy} if proxy else {}
+    proxies = {}
+    if not token:
+        if proxy:
+            proxies = {"http": proxy, "https": proxy}
+        elif urlsplit(url).hostname in MIKAN:
+            proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.2", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.0.3", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -70,12 +86,34 @@ def request(url, proxy="", token="", body=None):
             mime = res.headers.get_content_type()
     except HTTPError as exc:
         exc.close()
+        if not token and personal(url) and exc.code in (301,302,303,307,308,401,403):
+            raise RuntimeError(f"蜜柑返回 HTTP {exc.code}。请检查网络访问限制，或在「我的订阅」重新复制个人 RSS。") from None
         raise RuntimeError(f"HTTP {exc.code}，请检查地址、权限及服务状态") from None
-    except Exception:
-        raise RuntimeError("连接失败或超时，请检查容器网络、代理和证书") from None
+    except Exception as exc:
+        cause = getattr(exc, "reason", exc)
+        if isinstance(cause, socket.gaierror):
+            detail = "域名解析失败，请检查容器 DNS 和代理地址"
+        elif isinstance(cause, ssl.SSLCertVerificationError):
+            detail = "证书验证失败，请检查容器时间和证书"
+        elif isinstance(cause, ssl.SSLError):
+            detail = "安全连接失败，请检查网络和代理"
+        elif isinstance(cause, TimeoutError):
+            detail = "连接超时"
+        elif isinstance(cause, ConnectionRefusedError):
+            detail = "连接被拒绝"
+        elif isinstance(cause, ConnectionResetError):
+            detail = "连接被重置"
+        else:
+            detail = "无法建立连接"
+        if token:
+            raise RuntimeError("TgtoDrive 本体接口" + detail + "，请核对本体地址和端口") from None
+        route = "指定代理" if proxy else "容器代理设置" if urlsplit(url).scheme in proxies else "直连"
+        raise RuntimeError(f"{route} · {detail}。请在「连接与帮助」检查订阅代理，地址须能从容器访问。") from None
     if len(data) > 4194304:
         raise RuntimeError("响应超过 4 MiB")
     if not token:
+        if personal(url) and (mime == "text/html" or data.lstrip().lower().startswith(b"<html")):
+            raise RuntimeError("蜜柑返回了网页，请检查访问限制并重新复制个人 RSS 完整链接")
         return data
     try:
         if mime == "application/json" or mime.endswith("+json"):
@@ -244,7 +282,8 @@ def execute(params, context, state):
         """)
         for n, feed in enumerate(feeds, 1):
             scope = hashlib.sha256(json.dumps([feed, include, exclude, target, sorted(shares)]).encode()).hexdigest()
-            scopes.append(scope)
+            if not personal(feed):
+                scopes.append(scope)
             first = not db.execute("SELECT 1 FROM sources WHERE id=?", (scope,)).fetchone()
             if time.monotonic() >= deadline:
                 errors.append("检查超时，请减少订阅源")
@@ -254,8 +293,8 @@ def execute(params, context, state):
                 items = list(entries(raw, True))
                 info = state["checks"].setdefault(uid(feed), {})
                 seen = set(info.get("seen", []))
-                new = [clean(t) for t, _, k in items if seen and k not in seen]
-                info.update(name=channel(raw), count=len(items), checked=stamp(), error="", matched=0,
+                new = [clean(t) for t, _, k in items if "seen" in info and k not in seen]
+                info.update(name="蜜柑 · 我的订阅" if personal(feed) else channel(raw), count=len(items), checked=stamp(), error="", matched=0,
                             latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
                             seen=[k for _,_,k in items], new=len(new), magnets=[])
                 if new:
@@ -266,6 +305,10 @@ def execute(params, context, state):
                 continue
             scanned += len(items)
             with db:
+                if active and personal(feed):
+                    scopes.append(scope)
+                    # 个人源变动时，只提交当前仍在该订阅中的资源。保留记录，重新出现可恢复。
+                    db.execute("UPDATE jobs SET status='absent' WHERE scope=? AND status='queue'", (scope,))
                 for title, links, _ in items:
                     text = title.casefold()
                     if any(w in text for w in exclude) or (include and not any(all(w in text for w in group) for group in include)):
@@ -283,7 +326,7 @@ def execute(params, context, state):
                         enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
                         jid = key + ":" + ("share" if kind == "分享" else dest)
                         old = db.execute("SELECT status,scope FROM jobs WHERE id=?", (jid,)).fetchone()
-                        if old and old[0] == "skip" and old[1] != scope:
+                        if old and (old[0] == "absent" or (old[0] == "skip" and old[1] != scope)):
                             old = None
                         status = old[0] if old else ("old" if first and not backfill else "queue")
                         if status == "old" and backfill:
@@ -302,7 +345,7 @@ def execute(params, context, state):
                                    (jid, scope, clean(title), kind, link if status == "queue" else "", status))
                 if active:
                     db.execute("INSERT OR IGNORE INTO sources VALUES(?)", (scope,))
-        marks = ",".join("?" for _ in scopes)
+        marks = ",".join("?" for _ in scopes) or "NULL"
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
         submitted = []
         if active:
@@ -453,7 +496,7 @@ def dashboard(params, state):
     cards = []
     for key, source in sources.items():
         c = state["checks"].get(key, {})
-        cards.append(dict(id=key, name=c.get("name") or source.get("name") or "等待检查",
+        cards.append(dict(id=key, name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
                           enabled=source["enabled"], manual=source.get("manual", False),
                           checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
                           recent=c.get("recent",[]), error=c.get("error",""), new=c.get("new",0)))
@@ -494,7 +537,7 @@ def handle_page_action(action, payload, context):
         if action == "preview":
             raw = request(url, params.get("proxy","").strip())
             items = list(entries(raw))
-            return dict(name=channel(raw), count=len(items), links=sum(len(v) for _,v in items),
+            return dict(name="蜜柑 · 我的订阅" if personal(url) else channel(raw), personal=personal(url), count=len(items), links=sum(len(v) for _,v in items),
                         examples=[clean(t) for t,_ in items[:5]], key=key,
                         globalFeed=urlsplit(url).hostname in MIKAN and urlsplit(url).path.lower().rstrip("/") == "/rss/classic")
         if payload.get("key") != key:

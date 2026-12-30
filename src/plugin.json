@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "name": "RSS 追更 · 自动转存",
   "timeout": 280,
-  "description": "打开侧栏「RSS 追更」添加订阅。支持 RSS、Atom 和蜜柑单番。先预览，选好网盘并开启自动转存后，每 5 分钟检查一次。",
+  "description": "蜜柑只需添加一次个人 RSS，以后在蜜柑网站订阅番剧即可。也支持其他 RSS 和 Atom。每 5 分钟检查更新。",
   "heartbeat": {
     "cron": "*/5 * * * *"
   },
@@ -18,7 +18,8 @@
       "status",
       "preview",
       "add",
-      "toggle", "remove"
+      "toggle",
+      "remove"
     ]
   },
   "media_sources": [
@@ -38,10 +39,10 @@
     },
     {
       "name": "feeds",
-      "label": "直接填写订阅地址（可选）",
+      "label": "个人 RSS 或其他订阅地址",
       "type": "textarea",
-      "placeholder": "https://example.org/feed.xml",
-      "help": "推荐在侧栏「RSS 追更」添加。已在侧栏添加的无需重复填写。这里可以批量添加，每行一个，移除时请在这里删掉对应行并保存。"
+      "placeholder": "粘贴蜜柑「我的订阅」里的完整 RSS 链接",
+      "help": "蜜柑个人 RSS 只填一次，建议留空标题筛选。不要填网站首页或登录后的网页地址。链接含私人令牌，请勿分享。其他源可每行填一个。"
     },
     {
       "name": "include",
@@ -121,7 +122,7 @@
       "name": "proxy",
       "type": "text",
       "label": "订阅专用 HTTP 代理（可选）",
-      "help": "仅当容器访问订阅超时时填写容器可达的 http://主机:端口，不含账号密码。主程序接口始终直连。"
+      "help": "蜜柑留空时使用容器的 HTTPS_PROXY（如有）。连接失败时可填容器可达的 HTTP 代理，例如 http://局域网地址:端口。电脑上的 127.0.0.1 通常无法在容器内使用。"
     },
     {
       "name": "retry",
@@ -148,8 +149,13 @@
             "label": "快速开始",
             "children": [
               {
+                "type": "link",
+                "label": "打开蜜柑 · 我的订阅",
+                "href": "https://mikanani.me/Home/MyBangumi"
+              },
+              {
                 "type": "text",
-                "text": "在侧栏「RSS 追更」添加订阅，也可以直接在这里粘贴RSS、Atom 或蜜柑单番网址。"
+                "text": "登录蜜柑，复制个人 RSS 到下方，点「只看预览」。以后直接在蜜柑订阅或退订，无需逐部添加。"
               },
               {
                 "type": "field",

@@ -28,7 +28,7 @@ function render(s){
  $('summary').textContent=enabled+' 个订阅启用 · 每 5 分钟检查';
  const targets=[...new Set([s.target,...s.shares].filter(k=>k!=='none').map(drive))];
  $('tip').textContent=!total?'先添加一个订阅':!enabled?'所有订阅已暂停':!s.active?'正在追更 · 仅查看更新':!s.connected?'自动转存需要连接 TgtoDrive':'自动转存已开启 · '+(targets.join(' / ')||'未选择网盘');
- $('hint').textContent=!total?'复制网站的 RSS 或 Atom 链接，先预览再添加。也支持蜜柑单番网址。':!enabled?'恢复订阅后会在下一轮继续检查。':!s.active?'想把资源保存到网盘？点击「转存设置」选择网盘并开启自动转存。':!s.connected?'尚未检测到本体地址或令牌，请先完成连接设置。':s.backfill?'正在补存订阅中仍可见的历史资源。':'首次只记录已有资源，之后有新资源再转存。';
+ $('hint').textContent=!total?'添加一次蜜柑个人 RSS，以后直接在蜜柑选番。也支持其他 RSS 和 Atom。':!enabled?'恢复订阅后会在下一轮继续检查。':!s.active?'想把资源保存到网盘？点击「转存设置」选择网盘并开启自动转存。':!s.connected?'尚未检测到本体地址或令牌，请先完成连接设置。':s.backfill?'正在补存订阅中仍可见的历史资源。':'首次只记录已有资源，之后有新资源再转存。';
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
  if(logs){
   if(!s.history.length)el(list,'div','还没有检查记录。可在转存设置中运行一次，或等下轮自动检查。','empty');
@@ -70,6 +70,7 @@ TTD.root.querySelector('form').onsubmit=async e=>{
   draft=x;const a=$('sample');el(a,'h3',x.name);el(a,'small',x.count+' 条内容 · '+x.links+' 个资源链接（筛选前）');
   for(const t of x.examples)el(a,'p',t);
   if(!x.links)el(a,'p','可查看更新，当前没有支持自动转存的资源。','muted');
+  if(x.personal)el(a,'p','已识别蜜柑个人订阅。以后直接在蜜柑选番，每 5 分钟检查一次。','muted');
   if(x.globalFeed)el(a,'p','这是蜜柑全站更新。自动转存前请在筛选设置中填写片名。','warn');
   if(state?.active)el(a,'p',state.backfill?'已开启补存，添加后可能下载旧资源。':'自动转存已开启，后续新资源将按设置处理。','warn');
   b.textContent='确认添加';
