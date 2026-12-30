@@ -349,24 +349,34 @@ def poll(c,context,deadline,verify=None,force=False):
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         now=time.time()
         tasks=[t for t in tasks if force or t.get("retry_after",0)<=now]
-        tasks.sort(key=lambda t:bool(t.get("errors")))
+        download={"下载中","提交待核对","下载待核对"}
+        # 先处理已下载的文件。离线列表异常不影响已有文件的改名与移交。
+        tasks.sort(key=lambda t:t["phase"] in download)
         completed={}
-        needed={t["hash"] for t in tasks if t["phase"] in ("下载中","提交待核对","下载待核对")}
-        if any(t["phase"] in ("下载中","提交待核对","下载待核对") for t in tasks):
-            page=1
-            while time.monotonic()<deadline and not control.blocked(context):
-                r=checked(c.clouddownload_task_list(page,timeout=5))
-                for row in r.get("tasks",[]):
-                    completed[str(row.get("info_hash","")).lower()]=int(row.get("status",0))
-                if needed<=completed.keys() or page>=int(r.get("page_count",1)):
-                    break
-                page+=1
+        needed={t["hash"] for t in tasks if t["phase"] in download}
+        loaded=unavailable=False
         for t in tasks:
             if time.monotonic()>=deadline or control.blocked(context):
                 break
+            if t["phase"] in download and not loaded:
+                loaded=True
+                page=1
+                try:
+                    while time.monotonic()<deadline and not control.blocked(context):
+                        r=checked(c.clouddownload_task_list(page,timeout=4))
+                        for row in r.get("tasks",[]):
+                            completed[str(row.get("info_hash","")).lower()]=int(row.get("status",0))
+                        if needed<=completed.keys() or page>=int(r.get("page_count",1)):
+                            break
+                        page+=1
+                except Exception:
+                    unavailable=True
+                if time.monotonic()>=deadline or control.blocked(context):break
             t["note"]=""
             failed=True
             try:
+                if t["phase"] in download and unavailable and t["hash"] not in completed:
+                    raise RuntimeError("115 下载列表暂不可读，保留原任务等待重试")
                 advance(c,db,t,completed,verify,lambda:control.blocked(context))
                 failed=False
             except (ValueError,RuntimeError) as exc:

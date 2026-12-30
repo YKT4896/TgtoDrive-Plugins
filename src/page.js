@@ -65,7 +65,7 @@ function signals(){
  $('setup').textContent=state.cards.length?'追更设置':'新手设置';
  $('rssSignal').hidden=!bad.length;
  if(state.pollError)problems.push(state.pollError);
- const pending=Object.entries(counts).reduce((n,[k,v])=>n+(['已入库','已归档','已换源'].includes(k)?0:v),0);
+ const pending=Object.entries(counts).reduce((n,[k,v])=>n+(['已入库','已归档','已换源','已忽略'].includes(k)?0:v),0);
  $('tasks').hidden=false;
  $('tasks').textContent=pending?'任务中心 · '+pending:'任务中心';
  if(state.stage?.enabled)el(paths,'div','115 自动改名 · '+state.stage.stage.path+' → '+state.stage.target.path);
@@ -105,11 +105,22 @@ function btn(parent,text,fn,cls=''){
 // 页面请求串行，同一读取尚未完成时复用结果，写操作不自动重放。
 let pendingCall=null,queuedCalls=0;
 function requestAction(action,payload={}){
- const key=['status','wall_page','task_list','browse','probe','calendar','show_info','libraries','log'].includes(action)?JSON.stringify([action,payload]):null;
+ const read=['status','wall_page','task_list','browse','probe','calendar','show_info','libraries','log'].includes(action)||(action==='sites'&&payload.op==='list')||(action==='workspace'&&payload.op==='show');
+ const key=read?JSON.stringify([action,payload]):null;
  if(key&&pendingCall?.key===key)return pendingCall.promise;
  const prior=pendingCall?.promise;
  const item={key};queuedCalls++;
- item.promise=(prior?prior.catch(()=>{}):Promise.resolve()).then(()=>TTD.call(action,payload)).finally(()=>{
+ item.promise=(prior?prior.catch(()=>{}):Promise.resolve()).then(async()=>{
+  // 首页刷新有自己的退避。其他只读请求仅在宿主明确拒绝执行时短暂重试。
+  const delays=key&&action!=='status'?[350,850]:[];
+  for(let n=0;;n++){
+   try{return await TTD.call(action,payload)}
+   catch(e){
+    if(e.code!=='PLUGIN_BUSY'||n>=delays.length||document.hidden)throw e;
+    await new Promise(resolve=>setTimeout(resolve,delays[n]))
+   }
+  }
+ }).finally(()=>{
   queuedCalls--;if(pendingCall===item)pendingCall=null
  });
  pendingCall=item;return item.promise
@@ -121,6 +132,7 @@ async function invoke(action,payload={},button){
  catch(e){
   if(e.code==='PLUGIN_BUSY'){
    if(action==='status'&&button===$('refresh'))return {busy:true};
+   err.textContent='TTD 正忙，本次操作未执行。已保留当前页面，请稍后重试。';
    return
   }
   err.textContent=e.code==='PLUGIN_TIMEOUT'?'页面操作超时，请查看任务记录后再操作。':e.message||'暂时无法操作，请稍后再试。'
@@ -383,8 +395,14 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  if(query)btn(controls,'清空搜索',()=>{search.value='';resetSearch()});
  btn(controls,group?'取消分组':'按番剧分组',()=>tasksPanel(0,issues,sid,episodes,chosen,query,!group,'',disk));
  const tabs=el(body,'div','','tools taskTabs');
- for(const [k,v] of [[false,'全部任务'],['working','下载中'],['organize','整理中'],['verify','已提交待核实'],['done','已完成'],[true,'需核对 '+list.issues],['failed','下载失败或缺失'],['organize_failed','整理失败'],['stalled','超过一天未推进'],['orphan','失去关联'],['hidden','已隐藏']])
-  btn(tabs,v,()=>tasksPanel(0,k,sid,episodes,new Map(),query,group,'',disk)).setAttribute('aria-pressed',String(issues===k));
+ const groups=[[false,'全部任务'],[true,'需核对 '+list.issues],['working','下载中'],['organize','整理中'],['verify','已提交待核实'],['done','已完成'],['failed','下载失败或缺失'],['organize_failed','整理失败'],['stalled','超过一天未推进'],['orphan','失去关联'],['hidden','已隐藏']];
+ const filterTasks=k=>tasksPanel(0,k,sid,episodes,new Map(),query,group,'',disk);
+ if(matchMedia('(max-width:640px)').matches){
+  const menu=el(tabs,'select');menu.setAttribute('aria-label','任务分类');
+  for(const [k,v] of groups)el(menu,'option',v).selected=issues===k;
+  menu.onchange=()=>filterTasks(groups[menu.selectedIndex][0])
+ }else for(const [k,v] of groups)
+  btn(tabs,v,()=>filterTasks(k)).setAttribute('aria-pressed',String(issues===k));
  const actions=el(body,'div','','tools');
  btn(actions,'刷新列表',()=>again());
  btn(actions,'继续处理全部任务',async e=>{
@@ -545,6 +563,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   el(label,'span',row.title);if(row.orphan)el(box,'small','失去关联 · 可清理记录','warn');
   if(row.drive)el(box,'small',drive(row.drive)+(row.events?.length?' · 最近变化 '+relative(row.events.at(-1)[0]):''));
   el(box,'small',(row.ignored?'已忽略 · ':'')+row.phase+(row.note?' · '+row.note:''),row.issue?'warn':'muted');
+  if(row.nextCheck>Date.now()/1000&&row.issue)el(box,'small',state.control?.auto===false?'自动检查已暂停':'预计重试 '+when(row.nextCheck));
   const d=el(box,'details');el(d,'summary','处理记录与文件名');
   for(const [at,phase] of row.events||[])el(d,'small',when(at)+' · '+(phase==='已入库'?'TTD 已整理':phase));
   if(!row.events?.length)note('没有早期步骤记录，以当前状态为准。',d);
@@ -1507,11 +1526,6 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false){
    if(!stock||stock.stockPending){activity(stock?.stock||'库存核对失败，请稍后重试');return}
    render(stock)
   }
-  if(!send&&Object.keys(latest.tasks?.counts||{}).length){
-   activity('正在核对 115 文件与 TTD 整理结果…',true);
-   const checked=await invoke('task_check',{advance:false});
-   if(checked)render(checked);else reasons.add('网盘待核对')
-  }
   if(interrupted)return;
   if(!cards.length){activity('没有启用的订阅');return}
   if(send&&!latest.connected){activity('请先在设置中填写 OpenAPI 令牌');return}
@@ -1592,6 +1606,7 @@ async function manageSites(){
    el(line,'strong',site.host==='mikanani.me'?'蜜柑计划 · '+site.host:site.host);
    note([site.enabled?'启用中':'已暂停',site.checked&&('检测到 '+site.count+' 条 · '+site.checked),site.ms!=null&&site.ms+' ms'].filter(Boolean).join(' · '),line);
    const tools=el(line,'div','','tools');
+   if(site.resume_at>Date.now()/1000)note('连续失败，后台暂缓至 '+when(site.resume_at)+'。可立即检测。',line);
    if(site!==data.items[0])btn(tools,'优先使用',e=>change('first',e.currentTarget,{host:site.host}));
    for(const [op,label] of [['test','重新检测'],['toggle',site.enabled?'暂停站点':'启用站点'],['remove','移除站点']]){
     const b=btn(tools,label,()=>{
@@ -1771,7 +1786,7 @@ function render(s){
  }else if(!s.cards.length){
   const a=el(list,'div','','empty');el(a,'h3','订阅列表还是空的');el(a,'p','资讯可以看最新标题，磁链、ED2K 和支持的网盘分享可以自动转存。','muted');btn(a,'去选番',discoverShows,'primary')
  }else for(const c of s.cards){
-  if(subMode==='direct'&&!c.direct||subMode==='rss'&&c.direct||subMode==='on'&&(!c.enabled||c.rssOff)||subMode==='off'&&c.enabled&&!c.rssOff||subMode==='bad'&&!c.error)continue;
+  if(subMode==='direct'&&!c.direct||subMode==='rss'&&c.direct||subMode==='on'&&(!c.enabled||c.rssOff)||subMode==='off'&&c.enabled&&!c.rssOff||subMode==='bad'&&!c.error&&!c.failedSites?.length)continue;
   if(![c.name,...c.recent,c.rule?.groups].join(' ').toLowerCase().includes($('find').value.trim().toLowerCase()))continue;
   const a=el(list,'article');el(a,'span',!c.enabled?'暂停中':c.rssOff?'备用 RSS 已关闭':c.waitingSite?'等待添加资源站':c.error?'检查失败':!c.checked?'等待首次检查':c.new?'新增 '+c.new+' 条':'已检查','badge');
   el(a,'h3',c.name);if(c.shows)el(a,'strong',c.shows+' 张追更卡片');el(a,'small',c.checked?c.checked+' · '+c.count+' 条近期更新':'下轮自动检查，或在设置中立即运行');
@@ -1780,6 +1795,7 @@ function render(s){
   if(c.rule?.targets?.length)el(tags,'span',c.rule.targets.map(drive).join(' / '));
   if(c.failedSites?.length)note('暂不可用 · '+c.failedSites.join('、'),a);
   if(c.error)el(a,'p',c.error,'warn');
+  if(c.enabled&&!c.rssOff&&!c.waitingSite&&c.retryAt>Date.now()/1000&&s.control?.auto!==false)note('预计重试 '+when(c.retryAt)+' · 可手动同步',a);
   const stats=c.stats;
   if(stats?.notes){
    el(a,'p','本次识别 '+stats.titles+' 部作品 · '+stats.episodes+' 个单集 · '+stats.unique+' 个不同资源链接（重复 '+stats.duplicates+' 个）');

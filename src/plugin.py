@@ -1694,6 +1694,8 @@ def site_action(payload,state,params,context):
     elif op=="toggle":
         sites[host]["enabled"]=not sites[host]["enabled"]
         sites[host]["explicit"]=True
+        sites[host].pop("resume_at",None)
+        sites[host].pop("failures",None)
     elif op=="remove":del sites[host]
     elif op=="search":
         query=str(payload.get("query","")).strip()
@@ -1759,7 +1761,19 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
     sites=hub_sites(state)
     only=state.get("rules",{}).get(uid(source["url"]),{}).get("sites",[])
     if only:sites={k:v for k,v in sites.items() if k in only}
-    results=site_results(sites,show,cfg,deadline)
+    # 连续失败的站点只在后台暂缓，手动检查始终可以立即试用。
+    now=time.time()
+    cooling={h for h,s in sites.items() if cfg.get("_batch_feed") and s.get("enabled") and s.get("resume_at",0)>now}
+    results=site_results({h:s for h,s in sites.items() if h not in cooling},show,cfg,deadline)
+    for host,rows,_,_ in results:
+        site=sites[host]
+        if rows is not None:
+            site.pop("failures",None)
+            site.pop("resume_at",None)
+        elif cfg.get("_batch_feed"):
+            site["failures"]=min(7,site.get("failures",0)+1)
+            if site["failures"]>=3:
+                site["resume_at"]=now+min(21600,900*2**(site["failures"]-3))
     if cfg.get("rss_enabled",True) and source.get("custom_rss"):
         ds,sz={},{}
         try:
@@ -1801,9 +1815,13 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             sizes[title]=sz.get(title,0)
     source["known_sites"]=sorted(known & (set(sites)|{uid(source.get("custom_rss",""))}))
     source["site_baseline"]=sorted(baseline)
-    source["failed_sites"]=failures
+    source["failed_sites"]=failures+sorted(cooling)
+    if not source["failed_sites"]:
+        source.pop("retry_at",None)
+        source.pop("retry_count",None)
     extra_candidates(cfg,show,items,dates,sizes,log,min(deadline,time.monotonic()+3))
     if not items and len(failures)==len(results):
+        if cooling and not results:raise RuntimeError("资源站连续失败，已安排稍后重试，也可手动检测")
         raise RuntimeError("无可用资源站，请在「资源站」中启用或重新检测")
     return items
 
@@ -2179,6 +2197,11 @@ def cadence(show,hours,now):
     return base if since<129600 else max(base,10800)
 
 
+def retry_source(source,now,hours):
+    count=min(6,source.get("retry_count",0)+1)
+    source.update(retry_count=count,retry_at=now+min(hours*3600,21600,900*2**(count-1)))
+
+
 def run_cycle(params,context):
     if params.get("_only") or params.get("diagnose"):
         return full_run(params,context)
@@ -2267,7 +2290,9 @@ def run_cycle(params,context):
             if source.get("mid"):
                 source["polled"]=now
                 source.pop("retry_at",None)
-                if latest["checks"].get(key,{}).get("error") or source.get("failed_sites"):source["retry_at"]=now+900
+                if latest["checks"].get(key,{}).get("error") or source.get("failed_sites"):
+                    retry_source(source,now,hours)
+                else:source.pop("retry_count",None)
         latest["feed_queue"]=queue
         save_state(latest,context)
         if current and (latest.pop("continue_queue",False) or (p.get("inventory",True) and latest.get("inventory_cache",{}).get("pending"))):
@@ -2281,7 +2306,7 @@ def run_cycle(params,context):
         for key in context.get("_processed") or [current]:
             if key in queue:queue.remove(key)
             if failed["sources"].get(key,{}).get("mid"):
-                failed["sources"][key]["retry_at"]=time.time()+900
+                retry_source(failed["sources"][key],time.time(),hours)
             else:failed["next_attempt"]=time.time()+900
         failed["feed_queue"]=queue
         save_state(failed,context)
@@ -2326,7 +2351,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     cards = []
     for key, source in sources.items():
         c = state["checks"].get(key, {})
-        cards.append(dict(id=key, failedSites=source.get("failed_sites",[]), direct=bool(source.get("mid")), personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
+        cards.append(dict(id=key, retryAt=source.get("retry_at") if source.get("retry_count") else None, failedSites=source.get("failed_sites",[]), direct=bool(source.get("mid")), personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
                           rssOff=not source.get("mid") and not params.get("rss_enabled",True),waitingSite=not ready_source(state,source,params),enabled=source["enabled"], manual=source.get("manual", False),
                           rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
                           stats={k:v for k,v in c.get("stats",{}).items() if k!="ids"}, recent=c.get("recent",[])[:3 if len(sources)>30 else 10], error=c.get("error",""), new=c.get("new",0)))
@@ -2339,7 +2364,8 @@ def dashboard(params, state, context, page=0, query="", mode=None):
                 card["pending"]=sum(1 for _ in due_lanes(db,card["id"],state.get("series",{})))
                 if card["personal"]:card["pending"]+=sum(1 for _ in pending_mikan_titles(state,card["id"]))
                 card["failedHistory"]=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(card["id"],)).fetchone()[0]
-    items=wall(state,params,context)
+    ledger=reconcile.tasks(context)
+    items=wall(state,params,context,ledger)
     totalShows=len(items)
     wall_items=items
     alerts=[]
@@ -2416,7 +2442,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
     result=dict(siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
                 siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
-                tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",True) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
+                tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",True) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
                 autoDisk=params.get("_auto",False), pinned=state.get("auto_disk",""), metadata=params.get("metadata",True),
@@ -2466,10 +2492,15 @@ def task_check(context,state,params,force=False,advance=True):
         return False
     deadline=time.monotonic()+(7 if force else 6)
     c=cloud(params)
-    if advance and pending:
+    # 两类任务同时积压时轮换优先级，避免慢下载一直占满核对时间。
+    first=due and advance and pending and not force and state.get("check_first",False)
+    if due and pending and advance and not force:state["check_first"]=not first
+    if first:
+        reconcile.check(c,context,media_get(params,3),time.monotonic()+3)
+    if advance and pending and time.monotonic()<deadline:
         staging.poll(c,context,deadline,preflight(params,state),force=force)
         reconcile.sync_failures(context)
-    if due:
+    if due and not first and time.monotonic()<deadline:
         reconcile.check(c,context,media_get(params,3),deadline,force)
     return True
 
@@ -2486,16 +2517,23 @@ def safe_action(action,payload,context,state,params):
             result=reconcile.delete_records(context,state,payload)
             if "deleted" not in result:return result
             save_state(state,context)
-            return dict(result,tasks=staging.overview(context))
+            return dict(result,tasks=reconcile.overview(reconcile.tasks(context),state.get("series",{})))
         if action=="task_change":
-            skipped=reconcile.manage(context,state,payload.get("ids"),payload.get("op"),payload.get("confirmed"),payload.get("partial") is True)
+            wake=set()
+            skipped=reconcile.manage(context,state,payload.get("ids"),payload.get("op"),payload.get("confirmed"),payload.get("partial") is True,wake)
+            if wake:
+                with closing(catalog(context)) as db:
+                    refs=linked_feeds(state,params,db)
+                wanted={f for sid in wake if not state["series"][sid].get("stop") for f in refs.get(sid,())}
+                due=[uid(url) for url in combined(params,state) if uid(url) in wanted]
+                state["feed_queue"]=list(dict.fromkeys(due+state.get("feed_queue",[])))
             save_state(state,context)
             return dict({} if payload.get("brief") else dashboard(params,state,context),skippedJobs=skipped or {})
         elif action=="task_check" and "ids" in payload:
             ids=payload["ids"]
             if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
                 raise ValueError("请选择 1 至 500 项")
-            known=reconcile.tasks(context)
+            known=reconcile.tasks(context,ids)
             targets={k for k in ids if known.get(k,{}).get("phase") in reconcile.ARCHIVE}
             checked=[]
             if targets:
@@ -3421,14 +3459,14 @@ def resource_index(state,params,context,only=None):
     return result
 
 
-def wall(state,params,context):
+def wall(state,params,context,known=None):
     path=Path(context["data_dir"])/"mikan.sqlite3"
     done,held,disks={},set(),{}
     if path.exists():
         with closing(sqlite3.connect(path)) as db:
             (done,held),disks=series.by_provider(db,state.get("series",{}),DRIVES)
     index=resource_index(state,params,context)
-    known=reconcile.tasks(context)
+    if known is None:known=reconcile.tasks(context)
     verified=reconcile.index(context,state.get("series",{}),known)
     issues={}
     ongoing={reconcile.position(t,state.get("series",{})) for t in known.values() if t["phase"] not in reconcile.TERMINAL}

@@ -2,7 +2,7 @@ const {chromium}=require('playwright'),assert=require('assert'),fs=require('fs')
 (async()=>{
 const b=await chromium.launch({channel:'chrome',headless:true});
 try{
-for(const width of (process.env.RSS_STOCK_UI?[360,1280]:[360,1280,1680,2100])){
+for(const width of (process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI?[360,1280]:[360,1280,1680,2100])){
 const page=await b.newPage({viewport:{width,height:780}});
 page.setDefaultTimeout(3500);
 const errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -104,6 +104,46 @@ assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
 await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
+if(process.env.RSS_RECOVERY_UI){
+ await page.evaluate(()=>{
+  const s=window.demo,call=window.TTD.call;
+  Object.assign(s,{connected:true,inventoryEnabled:true,siteCount:1,tasks:{counts:{下载中:1}},
+   cards:[{id:'example',name:'星海',enabled:true,recent:[],failedSites:['example.org'],retryAt:Date.now()/1000+900}]});
+  window.order=[];
+  window.TTD.call=async(a,p)=>{
+   order.push(a);
+   if(a==='task_list'){
+    if(order.filter(v=>v===a).length===1)throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'});
+    window.category=p.category;
+    return {count:1,issues:1,rows:[{id:'demo',title:'星海',phase:'待移交',nextCheck:Date.now()/1000+360,issue:true}]}
+   }
+   if(a==='task_check'||a==='submit_scan')throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'});
+   if(a==='sites')return {items:[{host:'example.org',enabled:true,resume_at:Date.now()/1000+900}]};
+   return call(a,p)
+  };
+  document.querySelector('#refresh').onclick()
+ });
+ await click('任务中心 · 1');
+ await page.locator('.taskRow').getByText(/预计重试/).waitFor();
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_list').length),2);
+ if(width===360)await page.getByLabel('任务分类').selectOption({label:'失去关联'});
+ else await click('失去关联');
+ await page.waitForFunction(()=>window.category==='orphan');
+ await click('继续处理全部任务');await click('确认继续全部改名和移交');
+ await page.locator('#panelError').getByText(/本次操作未执行/).waitFor();
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await click('关闭面板');await click('我的订阅');await click('异常');
+ await page.locator('#list').getByText(/预计重试/).waitFor();
+ await page.locator('#sites').click();await page.getByText(/后台暂缓至/).waitFor();await click('关闭面板');
+ await click('追更墙');await click('同步订阅');
+ await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
+ await click('检查并转存');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('提交中断'));
+ assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='submit_scan').length),1);
+ assert.deepStrictEqual(errors,[]);console.log(width,'recovery OK');
+ await page.close();continue
+}
 if(process.env.RSS_STOCK_UI){
  await page.evaluate(()=>{const s=window.demo;Object.assign(s,{inventoryEnabled:true,stockSynced:Date.now()/1000,stockDue:Date.now()/1000+21600,stockServer:'测试库',connected:true,cards:[{id:'example',name:'星海',enabled:true}]});const call=window.TTD.call;window.order=[];window.TTD.call=async(a,p)=>{window.order.push(a);if(a==='submit_scan')window.payload=p;return call(a,p)};document.querySelector('#refresh').onclick()});
  await page.getByText(/预计核对/).first().waitFor();

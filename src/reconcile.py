@@ -77,6 +77,13 @@ def inspect_file(c,t,get,now):
         t.update(phase="已入库",verified=now)
     elif result=="failed":
         t.update(phase="整理失败",note="TTD 未识别或整理失败，文件仍在网盘，请核对原文件")
+    elif t["phase"]=="移交待核对":
+        # 移动超时后只读核验目标文件 ID 与名称，绝不重发移动。
+        moved={k:n for k,n,file in staging.listing(c,t["settings"]["target"]["id"]) if file}
+        if t["names"].items()<=moved.items():
+            t.update(phase="已移交",note="")
+        else:
+            t["note"]="移动结果未确认，请核对中转目录和整理记录"
     elif t["phase"]!="已入库":
         t["note"]="文件存在，尚无匹配的整理记录"
 
@@ -97,7 +104,12 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
     now=time.time()
     changed=False
     with closing(staging.database(context)) as db:
-        rows=db.execute("SELECT body FROM handoff ORDER BY updated").fetchall()
+        if targets is not None:
+            if not targets:return False
+            marks=",".join("?" for _ in targets)
+            rows=db.execute(f"SELECT body FROM handoff WHERE id IN ({marks}) ORDER BY updated",tuple(targets)).fetchall()
+        else:
+            rows=db.execute("SELECT body FROM handoff WHERE phase IN ("+",".join("?" for _ in ARCHIVE)+") ORDER BY updated",tuple(ARCHIVE)).fetchall()
         for raw, in rows:
             t=json.loads(raw)
             if targets is not None and t["id"] not in targets:continue
@@ -113,7 +125,13 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
                 if checked is not None:checked.append(t["id"])
             except Exception:
                 t["note"]="115 文件身份暂时无法核实，请检查网盘连接和账号"
-            t["next_check"]=now+(86400 if t["phase"]=="已入库" and not t.get("note") else 180)
+            if t.get("note") and not t.get("missing_since"):
+                t["check_errors"]=min(6,t.get("check_errors",0)+1) if old==t["phase"] else 1
+                delay=min(3600,180*2**(t["check_errors"]-1))
+            else:
+                t.pop("check_errors",None)
+                delay=86400 if t["phase"]=="已入库" and not t.get("note") else 180
+            t["next_check"]=now+delay
             staging.put(db,t,t["phase"])
             if t["phase"] in FAILED:
                 release(context,t)
@@ -122,11 +140,17 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
     return changed
 
 
-def tasks(context):
+def tasks(context,ids=None):
     if not (Path(context["data_dir"])/"handoff.sqlite3").exists():
         return {}
     with closing(staging.database(context)) as db:
-        return {key:json.loads(body) for key,body in db.execute("SELECT id,body FROM handoff ORDER BY updated DESC")}
+        if ids is not None:
+            if not ids:return {}
+            marks=",".join("?" for _ in ids)
+            rows=db.execute(f"SELECT id,body FROM handoff WHERE id IN ({marks})",tuple(ids))
+        else:
+            rows=db.execute("SELECT id,body FROM handoff ORDER BY updated DESC")
+        return {key:json.loads(body) for key,body in rows}
 
 
 def sync_failures(context,known=None):
@@ -157,6 +181,28 @@ def index(context,shows,known=None):
     return result
 
 
+def display_phase(t,shows):
+    if t["phase"]=="已入库":
+        sid,ep=position(t,shows)
+        show=shows.get(sid,{})
+        if not follow.verified(show) or ep not in show.get("inventory",[]):
+            return "已整理，待核实"
+    return t["phase"]
+
+
+def overview(known,shows):
+    counts={}
+    rows=[]
+    active={position(t,shows) for t in known.values() if t["phase"] not in TERMINAL}
+    for t in known.values():
+        phase=display_phase(t,shows)
+        if phase in FAILED and position(t,shows) in active:phase="已换源"
+        counts[phase]=counts.get(phase,0)+1
+        if phase not in ("已归档","已换源","已忽略") and t.get("note") and len(rows)<10:
+            rows.append([t["stem"],phase,t["note"],t.get("sid",""),t["ep"]])
+    return dict(counts=counts,rows=rows)
+
+
 def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30):
     shows=state.get("series",{})
     rows=[]
@@ -165,11 +211,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     replaced={position(t,shows) for t in known.values() if t["phase"] not in TERMINAL}
     for t in known.values():
         sid,ep=position(t,shows)
-        phase=t["phase"]
-        if phase=="已入库":
-            show=shows.get(sid,{})
-            if not follow.verified(show) or ep not in show.get("inventory",[]):
-                phase="已整理，待核实"
+        phase=display_phase(t,shows)
         if phase=="已归档":
             continue
         if phase in FAILED and (sid,ep) in replaced:
@@ -177,6 +219,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         ignored=ep in shows.get(sid,{}).get("ignored",[])
         rows.append(dict(id=t["id"],title=t["stem"],original=list(t.get("original",{}).values())[:5],phase=phase,note=t.get("note",""),
                          files=list(t.get("names",{}).values())[:5],events=t.get("events",[]),checkable=t["phase"] in ARCHIVE,ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
+                         nextCheck=t.get("next_check" if t["phase"] in ARCHIVE else "retry_after",0) if t["phase"] not in TERMINAL else 0,
                          issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
     if jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
@@ -295,7 +338,7 @@ def delete_records(context,state,payload):
         return dict(deleted=len(plan),protected=protected)
 
 
-def manage(context,state,ids,op,confirmed,partial=False):
+def manage(context,state,ids,op,confirmed,partial=False,wake=None):
     if op in ("hide","unhide"):
         if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
             raise ValueError("请选择已完成的记录")
@@ -375,6 +418,7 @@ def manage(context,state,ids,op,confirmed,partial=False):
                     staging.put(db,t,"已归档")
                 jobs.execute("UPDATE jobs SET status='absent',ticket=NULL WHERE id=?",(jid,))
             if op in ("alternate","retry"):
+                if wake is not None:wake.add(sid)
                 state.get("picks",{}).get(sid,{}).pop(str(ep),None)
                 show.setdefault("retry_episodes",{})[str(ep)]="" if op=="alternate" else jid
             show.pop("inventory_time",None)

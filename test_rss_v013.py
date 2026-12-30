@@ -104,6 +104,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(r.page(self.ctx,p.load_state(self.ctx),query="其他")["count"],0)
         res=p.handle_page_action("task_change",dict(op="retry",ids=["gone",task["id"]],confirmed=True,partial=True),self.ctx)
         self.assertIn("gone",res["skippedJobs"])
+        self.assertEqual(p.load_state(self.ctx)["feed_queue"],[p.uid(self.feed)])
         self.assertEqual(self.submit(),1)
 
     def test_hide_keeps_ledger(self):
@@ -159,6 +160,59 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.submit(),0)
         self.op("restore")
         self.assertEqual(self.submit(),1)
+
+    def test_download_list_failure_does_not_block_ready(self):
+        self.submit();self.file()
+        with patch.object(self.c,"fs_move",return_value=dict(state=False)):
+            self.check()
+        ready=next(iter(r.tasks(self.ctx).values()))
+        self.assertEqual(ready["phase"],"待移交")
+        with r.closing(s.database(self.ctx)) as db:
+            s.put(db,dict(ready,id="another:115",hash="f"*40),"下载中")
+        with patch.object(self.c,"clouddownload_task_list",side_effect=TimeoutError()):
+            self.check()
+        tasks=r.tasks(self.ctx)
+        self.assertEqual(tasks[ready["id"]]["phase"],"已移交")
+        self.assertGreater(tasks["another:115"]["retry_after"],time.time())
+        self.assertIn("下载列表",tasks["another:115"]["note"])
+        self.assertEqual(self.c.moves,1)
+
+    def test_uncertain_move_confirmed_without_resending(self):
+        self.submit();self.file()
+        move=self.c.fs_move
+        def timeout(*args,**kw):
+            move(*args,**kw)
+            raise TimeoutError()
+        with patch.object(self.c,"fs_move",side_effect=timeout):
+            self.check()
+        self.assertEqual(self.task()["phase"],"移交待核对")
+        with patch.object(r,"pick_history",return_value=None):
+            self.check()
+        self.assertEqual(self.task()["phase"],"已移交")
+        self.assertEqual(self.c.moves,1)
+        self.check()
+        self.assertEqual(self.task()["phase"],"已整理，待核实")
+        self.assertEqual(p.handle_page_action("status",{},self.ctx)["tasks"]["counts"],{"已整理，待核实":1})
+
+    def test_targeted_check(self):
+        self.submit();self.file();self.check()
+        key=self.task()["id"]
+        with r.closing(s.database(self.ctx)) as db:
+            s.put(db,dict(r.tasks(self.ctx)[key],id="other:115"),"已移交")
+        result=p.handle_page_action("task_check",dict(ids=[key],brief=True),self.ctx)
+        self.assertEqual(result["checkedIds"],[key])
+        self.assertEqual(r.tasks(self.ctx)["other:115"]["phase"],"已移交")
+        self.assertEqual(r.tasks(self.ctx)[key]["phase"],"已入库")
+
+    def test_history_backoff_and_recovery(self):
+        self.submit();self.file();self.check()
+        self.status="failed"
+        self.check();self.check()
+        self.assertGreater(self.task()["nextCheck"],time.time()+350)
+        self.status="success"
+        self.check()
+        self.assertEqual(self.task()["phase"],"已整理，待核实")
+        self.assertFalse(self.task()["issue"])
 
     def test_missing_twice(self):
         self.submit();self.file()

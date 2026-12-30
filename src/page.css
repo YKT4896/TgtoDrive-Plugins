@@ -328,7 +328,8 @@ main.dark button.danger{color:#ff9b92}
 #panelBody .discoverBox details[open]{max-height:260px;overflow:auto}
 @media(max-width:640px){
  #panelBody .taskFilters .tools{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
- #panelBody .taskTabs{display:flex;overflow:auto;flex-wrap:nowrap;padding-bottom:5px}
+ #panelBody .taskTabs{display:flex;flex-wrap:wrap;padding-bottom:5px}
+ #panelBody .taskTabs select{width:100%;min-width:0}
  #panelBody .taskTabs button{flex:none}
  #panelBody .localPager button:first-child{max-width:100%}
  #panelBody .localPager button,#panelBody .localPager select{font-size:12px;padding:6px}

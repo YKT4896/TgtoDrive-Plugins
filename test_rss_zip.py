@@ -683,6 +683,25 @@ class Test(unittest.TestCase):
             self.assertEqual(self.go(feeds="",inventory=False)["accepted"],1)
             self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
 
+    def test_site_cooldown_and_manual_recovery(self):
+        self.independent("星海 - 01 1080P")
+        state=m.load_state(self.ctx)
+        source=state["sources"][self.key]
+        cfg=dict(self.ctx["params"],_batch_feed=self.key)
+        def read(options):
+            return m.read_independent(source,state["series"][self.sid],options,state,m.time.monotonic()+5,lambda *_:None,{},{})
+        with patch.object(m,"public_mikan",side_effect=RuntimeError("offline")) as site:
+            for _ in range(4):
+                with self.assertRaises(RuntimeError):read(cfg)
+            self.assertEqual(site.call_count,3)
+        for delay in (900,1800,3600,7200,14400,21600,21600):
+            m.retry_source(source,100,6)
+            self.assertEqual(source["retry_at"],100+delay)
+        with patch.object(m,"public_mikan",return_value=self.srv.feed):
+            self.assertTrue(read(self.ctx["params"]))
+        self.assertNotIn("retry_at",source)
+        self.assertNotIn("resume_at",state["sites"][m.animehub.MIKAN])
+
     def test_independent_error_recovery(self):
         self.independent()
         with patch.object(m,"public_mikan",side_effect=RuntimeError("offline")):
