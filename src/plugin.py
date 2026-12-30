@@ -9,6 +9,7 @@ import base64
 import series
 import mikan_account
 import staging
+import reconcile
 import follow
 import hashlib
 import json
@@ -93,7 +94,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.2", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.3", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -669,6 +670,12 @@ def execute(params, context, state):
         part=series.parse(title)
         return part and shows.get(part[0],{}).get("alias",part[0])==focused
     wanted = set(state.get("repair", []))
+    repairs=wanted|{k for k,x in shows.items() if x.get("retry_episodes")}
+    ledger=reconcile.tasks(context)
+    failed_tasks={jid:t for jid,t in ledger.items() if t["phase"] in reconcile.FAILED}
+    cfg["_inflight"]={reconcile.position(t,shows) for t in ledger.values() if t["phase"] not in reconcile.TERMINAL|{"已入库"}}
+    cfg["_failed"]=failed_tasks
+    failed_eps={reconcile.position(t,shows) for t in failed_tasks.values()}
     strategies=follow.strategies(media_get(cfg,3)) if active else {}
     if active:
         state["strategy"]=list(strategies)
@@ -756,9 +763,9 @@ def execute(params, context, state):
                         if item.get("bangumi") in account["entries"]:
                             item["account_feed"]=fid
                 if active:
-                    extras=list(cached_extras(lib,fid,shows,relevant,cfg,wanted,picks,sizes))
-                    if (cfg["auto_fill"] or wanted) and time.monotonic()<extra_deadline:
-                        extras.extend(historical(dict(cfg,_personal=personal(feed),_single=bool(single_id)),relevant+extras,shows,done,wanted,sizes,extra_deadline,log))
+                    extras=list(cached_extras(lib,fid,shows,relevant,cfg,repairs,picks,sizes))
+                    if (cfg["auto_fill"] or repairs) and time.monotonic()<extra_deadline:
+                        extras.extend(historical(dict(cfg,_personal=personal(feed),_single=bool(single_id)),relevant+extras,shows,done,repairs,sizes,extra_deadline,log))
                 if bound:
                     allowed=set(account["entries"])
                     def subscribed(t):
@@ -863,10 +870,14 @@ def execute(params, context, state):
                             if len(variants)<600:
                                 variants[digest]=dict(title=clean(title),ep=ep,kind=kt,mb=round(sizes.get(title,0),1))
                         progress = series.progress(show,done.get(sid,set()))
-                        if progress["stopped"] or ep in progress["confirmed"]:
+                        if ep in show.get("ignored",[]) or progress["stopped"] or ep in progress["confirmed"]:
                             log(title,"已停追或已拥有")
                             continue
-                        repair = sid in wanted or cfg["auto_fill"]
+                        forced=str(ep) in show.get("retry_episodes",{})
+                        repair = sid in wanted or cfg["auto_fill"] or forced
+                        if episode in failed_eps and not repair:
+                            log(title,"等待补集或手动重试")
+                            continue
                     if not links and len(rows) < 100:
                         rows.append([str(n), clean(title), "资讯", "仅阅读"])
                     if focused and (not episode or sid!=focused):
@@ -889,6 +900,15 @@ def execute(params, context, state):
                             previous=old[0] if old else ""
                             if old and (old[0] == "absent" or (old[0] == "skip" and old[1] != scope)):
                                 old = None
+                            if episode and forced and show["retry_episodes"][str(ep)] not in ("",jid):
+                                continue
+                            if previous=="failed" or (jid in failed_tasks and previous=="absent"):
+                                t=failed_tasks.get(jid)
+                                if not (episode and repair and t and t.get("attempt",1)<2 and not forced
+                                        and disk=="115" and state.get("stage",{}).get("enabled")
+                                        and t["settings"]["account"]==state["stage"].get("account")):
+                                    continue
+                                old=None
                             picked=episode and picks.get(sid,{}).get(str(ep))==key
                             historical_item=ident in history_keys or first or previous=="old" or (previous=="absent" and db.execute("SELECT 1 FROM selection WHERE id=? AND category IN ('fill','manual')",(jid,)).fetchone() is not None)
                             if ident in history_keys and not (repair or picked):
@@ -922,12 +942,14 @@ def execute(params, context, state):
                             if status == "old":
                                 baseline += 1
                             category=("manual" if episode and sid in wanted else "fill") if historical_item and repair and (not backfill or ident in history_keys) and not picked else "new"
+                            if episode and forced:
+                                category="manual"
                             if picked and historical_item:
                                 category="pick"
                             db.execute("""INSERT INTO selection VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                                 mb=excluded.mb,category=CASE WHEN excluded.category='pick' THEN 'pick' ELSE selection.category END""",
                                 (jid,time.time(),sizes.get(title,0),category))
-                            if (previous=="old" or ident in history_keys or (previous=="absent" and historical_item and repair)) and status=="queue":
+                            if (previous in ("old","failed") or (episode and forced) or ident in history_keys or (previous=="absent" and historical_item and repair)) and status=="queue":
                                 db.execute("UPDATE selection SET category=? WHERE id=?",(category,jid))
                             db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)
                                        ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,link=excluded.link,status=excluded.status""",
@@ -1007,6 +1029,9 @@ def execute(params, context, state):
                         continue
                     attempted.add((provider,sid,ep))
                 use_stage=(provider=="115" and kind=="磁力" and state.get("stage",{}).get("enabled"))
+                if jid in failed_tasks and not use_stage:
+                    log(title,"原任务使用暂存，请核对改名设置")
+                    continue
                 if use_stage:
                     if not parsed or sid not in shows:
                         log(title,"无法确认季集，未提交自动改名任务")
@@ -1049,6 +1074,8 @@ def execute(params, context, state):
                     break
                 with db:
                     db.execute("UPDATE jobs SET status='done',link='',ticket=NULL WHERE id=?", (jid,))
+                if parsed and sid in shows:
+                    shows[sid].get("retry_episodes",{}).pop(str(ep),None)
                 accepted += 1
                 if category=="fill":
                     fills+=1
@@ -1186,7 +1213,9 @@ def sync_account(state,params,context,fid,login=None,background=False):
         result=mikan_account.sync(context,credentials(params)[1],checked_proxy(params),feed,previous,login,background)
     except Exception as exc:
         msg="蜜柑连接失败，请检查网络、登录信息和个人 RSS"
-        if isinstance(exc,RuntimeError) and str(exc).startswith(("会话失效","登录失效","未读到蜜柑","蜜柑名单格式")):
+        if isinstance(exc,mikan_account.Problem):
+            msg=str(exc)
+        elif isinstance(exc,RuntimeError) and str(exc).startswith(("会话失效","登录失效","未读到蜜柑","蜜柑名单格式")):
             msg=str(exc)
         if login is None:
             previous["error"]=msg
@@ -1273,17 +1302,29 @@ def cloud_action(action,payload,context,state,params):
     try:
         if action=="folders":
             return staging.browse(c,str(payload.get("id") or "0"))
+        if action=="stage_verify":
+            settings=state.get("stage",{})
+            if not settings.get("stage"):
+                raise ValueError("请先启用暂存")
+            staging.validate(c,settings)
+            return dict(verified=True)
         if action=="stage_default":
             v=media_get(params)("/api/media/providers")["transfer"]["targets"]["115"]
             return staging.default_target(c,v)
         if action=="stage_poll":
             staging.poll(c,context,time.monotonic()+7)
+            reconcile.sync_failures(context)
             state.pop("poll_error",None)
             save_state(state,context)
         elif action=="stage_on":
             if payload.get("confirmed") is not True:
                 raise ValueError("请先确认暂存目录未被监控")
-            state["stage"]=staging.setup(c,str(payload.get("stage")),str(payload.get("target")))
+            target=str(payload.get("target"))
+            stage=str(payload.get("stage"))
+            existing=state.get("stage",{})
+            if stage=="auto" and existing.get("stage",{}).get("path")=="/RSS追更暂存" and staging.account(c)==existing.get("account"):
+                stage=existing["stage"]["id"]
+            state["stage"]=staging.setup(c,stage,target)
             save_state(state,context)
     except Exception as exc:
         if isinstance(exc,(RuntimeError,ValueError)) and str(exc).startswith(("已有同名","暂存与","请先确认","目录已","TTD 未","无法唯一","无法确认")):
@@ -1299,20 +1340,21 @@ def run(params,context):
     # 本体不区分定时心跳和手动运行。侧栏的立即检查始终绕过此门控。
     p=effective(params,context)
     state=load_state(context)
-    progress=staging.overview(context)
     summary="暂无待移交任务"
-    if any(v for k,v in progress["counts"].items() if k!="已移交"):
-        try:
-            staging.poll(cloud(p),context,time.monotonic()+35)
-            summary="已检查 115 暂存任务"
+    try:
+        if task_check(context,state,p):
+            summary="已检查 115 下载和整理进度"
             state.pop("poll_error",None)
-        except Exception:
-            summary=state["poll_error"]="115 暂存检查失败，请核对授权"
+    except Exception:
+        summary=state["poll_error"]="115 暂存检查失败，请核对授权"
+    if state.get("poll_error") or summary=="已检查 115 下载和整理进度":
         save_state(state,context)
     tick=int((time.time()+28800)//21600)
-    if state.get("last_tick")==tick and not state.get("continue_queue"):
+    next_attempt=state.get("next_attempt",0)
+    if state.get("last_tick")==tick and not state.get("continue_queue") and not (next_attempt and next_attempt<=time.time()):
         return dict(ui=[dict(type="text",text=summary+"，每 6 小时检查订阅，立即执行请到追更墙。")],accepted=0)
     state["last_tick"]=tick
+    state.pop("next_attempt",None)
     state.pop("continue_queue",None)
     a=state.get("account",{})
     if a.get("fid") in {uid(f) for f in combined(p,state)} and (a.get("tick")!=tick or a.get("error")):
@@ -1322,7 +1364,13 @@ def run(params,context):
         except RuntimeError:
             pass
     save_state(state,context)
-    return full_run(dict(params,_budget=max(25,int(started+250-time.monotonic()))),context)
+    try:
+        return full_run(dict(params,_budget=max(25,int(started+250-time.monotonic()))),context)
+    except (RuntimeError,ValueError):
+        failed=load_state(context)
+        failed["next_attempt"]=time.time()+900
+        save_state(failed,context)
+        raise
 
 
 def full_run(params, context):
@@ -1398,26 +1446,108 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
                 history=history)
 
 
+
+def account_action(action,payload,context,state,params):
+    a=state.get("account",{})
+    if action=="account_off":
+        for name in ("account.enc","login.enc"):
+            (Path(context["data_dir"])/name).unlink(missing_ok=True)
+        state.pop("account",None)
+        with closing(catalog(context)) as db,db:
+            db.execute("UPDATE lanes SET active=0 WHERE feed=? AND lane LIKE 'account-%'",(a.get("fid"),))
+        save_state(state,context)
+        return dashboard(params,state,context)
+    if action=="account_sync":
+        if a.get("fid") and a["fid"]!=payload.get("id"):
+            raise ValueError("请先核实当前关联账号")
+        try:
+            sync_account(state,params,context,payload.get("id"))
+        finally:
+            save_state(state,context)
+        return dashboard(params,state,context)
+    feeds=[f for f in combined(params,state) if personal(f)]
+    key=payload.get("id")
+    if key:
+        feeds=[f for f in feeds if uid(f)==key]
+        if not feeds:
+            raise ValueError("所选个人订阅已停用，请刷新")
+    if a.get("fid") and a["fid"]!=key:
+        raise ValueError("请先断开已有账号")
+    if not feeds and len(combined(params,state))>=20:
+        raise ValueError("订阅已满，请先腾出一个位置")
+    if not connected(params):
+        raise ValueError("请先在基础设置保存 OpenAPI 令牌")
+    result=mikan_account.login_step(context,credentials(params)[1],checked_proxy(params),action,payload,feeds)
+    if action!="account_verify":
+        return result
+    feed=feed_url(result)
+    fid=uid(feed)
+    if feed not in combined(params,state):
+        if fid in state["sources"]:
+            raise ValueError("此个人订阅已暂停，请手动恢复")
+        state["sources"][fid]=dict(url=feed,enabled=True,name="蜜柑 · 我的订阅")
+    state["account"]=dict(a,fid=fid,entries=a.get("entries",{}),error="登录成功，名单尚未同步")
+    save_state(state,context)
+    return dict(fid=fid)
+
+
+def task_check(context,state,params,force=False,advance=True):
+    ledger=reconcile.tasks(context)
+    now=time.time()
+    pending=any(t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE for t in ledger.values())
+    due=any(t["phase"] in reconcile.ARCHIVE and (force or t.get("next_check",0)<=now) for t in ledger.values())
+    reconcile.sync_failures(context)
+    if not due and not (pending and advance):
+        return False
+    deadline=time.monotonic()+(8 if force else 40)
+    c=cloud(params)
+    if advance and pending:
+        staging.poll(c,context,deadline)
+        reconcile.sync_failures(context)
+    if due:
+        reconcile.check(c,context,media_get(params,3),deadline,force)
+    return True
+
+
+def safe_action(action,payload,context,state,params):
+    try:
+        if action.startswith("account_"):
+            return account_action(action,payload,context,state,params)
+        if action=="task_list":
+            return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True)
+        if action=="task_change":
+            reconcile.manage(context,state,payload.get("ids"),payload.get("op"),payload.get("confirmed"))
+            save_state(state,context)
+        elif action=="task_check":
+            task_check(context,state,params,True,payload.get("advance") is True)
+            state.pop("poll_error",None)
+            save_state(state,context)
+        else:
+            return cloud_action(action,payload,context,state,params)
+        return dashboard(params,state,context)
+    except mikan_account.Problem as exc:
+        return dict(problem=str(exc))
+    except ImportError:
+        return dict(problem="容器缺少依赖，请检查 requests、cryptography 或 p115client")
+    except OSError:
+        return dict(problem="连接或数据目录读写失败，请核对网络和持久卷")
+    except (ValueError,RuntimeError) as exc:
+        tb=exc.__traceback__
+        while tb.tb_next:
+            tb=tb.tb_next
+        if tb.tb_frame.f_code.co_filename in (__file__,staging.__file__,reconcile.__file__) and not str(exc).isascii():
+            return dict(problem=str(exc)[:150])
+        return dict(problem="操作未完成，请核对账号、网络及目录")
+    except Exception:
+        return dict(problem="返回格式异常，已保留已有记录")
+
+
 def handle_page_action(action, payload, context):
     state = load_state(context)
     params = effective(context["params"], context)
-    if action in ("folders","stage_default","stage_on","stage_off","stage_poll"):
-        return cloud_action(action,payload,context,state,params)
-    if action in ("account_login","account_sync","account_off"):
-        if action=="account_login" and state.get("account",{}).get("fid",payload.get("id"))!=payload.get("id"):
-            raise ValueError("请先断开另一个蜜柑账号")
-        if action=="account_off":
-            (Path(context["data_dir"])/"account.enc").unlink(missing_ok=True)
-            old=state.pop("account",{})
-            with closing(catalog(context)) as db,db:
-                db.execute("UPDATE lanes SET active=0 WHERE feed=? AND lane LIKE 'account-%'",(old.get("fid"),))
-        else:
-            try:
-                sync_account(state,params,context,payload.get("id"),payload if action=="account_login" else None)
-            finally:
-                save_state(state,context)
-        save_state(state,context)
-        return dashboard(params,state,context)
+    if action in ("folders","stage_default","stage_verify","stage_on","stage_off","stage_poll","task_list","task_check","task_change",
+                  "account_prepare","account_login","account_verify","account_sync","account_off"):
+        return safe_action(action,payload,context,state,params)
     if action=="proxy_test":
         base,token=credentials(params)
         result=request(base+"/api/proxy_settings/test",token=token,body={},timeout=8)
@@ -1630,7 +1760,14 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             sid=shows.get(sid,{}).get("alias",sid)
             show=shows.get(sid,{"latest":ep})
             progress=series.progress(show,sent.get(sid,set()))
-            if progress["stopped"] or ep in progress["confirmed"] or (sid,ep) in holds:
+            if disk=="115" and (sid,ep) in cfg.get("_inflight",set()):
+                skip[jid]="本集仍在核对下载或整理进度"
+                continue
+            retry_id=show.get("retry_episodes",{}).get(str(ep))
+            if retry_id and retry_id!=jid:
+                skip[jid]="等待指定资源重试"
+                continue
+            if ep in show.get("ignored",[]) or progress["stopped"] or ep in progress["confirmed"] or (sid,ep) in holds:
                 skip[jid]="已停追、已有或待核对"
                 continue
             choice=picks.get(sid,{}).get(str(ep))
@@ -1669,7 +1806,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             log(title,"等待优选 · "+options["hours"]+" 小时")
             continue
         row=(jid,title,kind,link,category,upgrade,"手选" if picked else why)
-        score=(picked,follow.group(title) in show.get("rss_groups",[]) and not options.get("groups"),rank)
+        score=(jid not in cfg.get("_failed",{}),picked,follow.group(title) in show.get("rss_groups",[]) and not options.get("groups"),rank)
         if key not in best or score>best[key][0]:
             if key in best:
                 skip[best[key][1][0]]="同集另有优先版本"
@@ -1837,6 +1974,7 @@ def wall(state,params,context):
                 for disk in DRIVES:
                     disks[disk]=series.submitted(db,state.get("series",{}),disk)[0]
     index=resource_index(state,params,context)
+    verified=reconcile.index(context,state.get("series",{}))
     notes={}
     with closing(catalog(context)) as db:
         for f in combined(params,state):
@@ -1883,17 +2021,25 @@ def wall(state,params,context):
             show["name"]=show["official"]
         if not params.get("inventory",True) or time.time()-show.get("inventory_time",0)>21600:
             show.pop("inventory",None)
+        trace=verified.get(k,{})
+        library=trace.get("library",set())|set(show.get("inventory",[]))
+        show["inventory"]=sorted(library)
         progress=series.progress(show,done.get(k,set()))
+        progress["library"]=sorted(library)
+        progress["downloaded"]=sorted(trace.get("downloaded",set())-library)
+        progress["processing"]=sorted(trace.get("processing",set())-library)
+        progress["unconfirmed"]=sorted(set(progress["sent"])-set(progress["confirmed"])-set(progress["downloaded"])-set(progress["processing"]))
         progress["pending_check"]=[ep for sid,ep in held if sid==k]
-        progress["gaps"]=sorted(set(progress["gaps"])-set(progress["pending_check"]))
+        waiting=set(progress["sent"])|set(progress["pending_check"])
+        progress["gaps"]=sorted(set(progress["gaps"])-waiting)
         progress["by_disk"]={disk:sorted(idx[k]) for disk,idx in disks.items() if idx.get(k)}
         selected=params.get("_targets") or [params.get("target")]
         if params.get("_auto"):
             selected=[state.get("auto_disk")]
         destinations={disk for fid in show_feeds.get(k,()) for disk in (state.get("rules",{}).get(fid,{}).get("targets") or selected) if disk in DRIVES}
-        progress["disk_gaps"]={disk:series.progress(dict(show,inventory=[]),disks.get(disk,{}).get(k,set()))["gaps"] for disk in destinations}
+        progress["disk_gaps"]={disk:sorted(set(series.progress(dict(show,inventory=[]),set())["gaps"])-set(disks.get(disk,{}).get(k,()))) for disk in destinations}
         if len(destinations)>1:
-            progress["gaps"]=sorted(set().union(*progress["disk_gaps"].values())-set(progress["pending_check"])-set(show.get("inventory",[])))
+            progress["gaps"]=sorted(set().union(*(set(g)-set(disks.get(disk,{}).get(k,())) for disk,g in progress["disk_gaps"].items()))-set(progress["pending_check"])-set(show.get("inventory",[])))
         rows=index.get(k,{})
         found={v["ep"] for v in rows.values()} if rows else visible.get(k,set())
         eligible={v["ep"] for v in rows.values() if v["eligible"]} if rows else found

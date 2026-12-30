@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "订阅 RSS 或 Atom，每 6 小时检查。默认自动追新，补番需手动开启。",
+  "description": "蜜柑账号或通用 RSS 追更。每 6 小时检查订阅，任务中心跟踪 115 暂存、整理与补集。",
   "heartbeat": {
     "cron": "*/3 * * * *"
   },
@@ -50,7 +50,13 @@
       "stage_off",
       "stage_default",
       "stage_poll",
-      "folders"
+      "folders",
+      "account_prepare",
+      "account_verify",
+      "task_list",
+      "task_change",
+      "task_check",
+      "stage_verify"
     ],
     "image_origins": [
       "https://image.tmdb.org",

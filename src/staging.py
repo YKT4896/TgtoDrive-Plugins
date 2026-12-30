@@ -171,7 +171,10 @@ def setup(c,stage,target):
 
 def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid=""):
     with closing(database(context)) as db:
-        if db.execute("SELECT 1 FROM handoff WHERE id=?",(jid,)).fetchone():
+        row=db.execute("SELECT body FROM handoff WHERE id=?",(jid,)).fetchone()
+        old=json.loads(row[0]) if row else {}
+        attempt=old.get("attempt",1)+1 if old else 1
+        if old and old["phase"] not in ("已归档","下载失败","文件缺失"):
             raise RuntimeError("已有暂存记录，禁止重复提交")
         base=settings["stage"]["id"]
         folder=safe(name)
@@ -180,11 +183,13 @@ def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid=""):
         if len(dirs)>1:
             raise ValueError("暂存子目录冲突")
         parent=dirs[0] if dirs else create(c,base,folder)
-        leaf=f"S{season:02}E{ep:02}-{digest[:12]}"
+        leaf=f"S{season:02}E{ep:02}-{digest}"
+        if attempt>1:
+            leaf+=f"-r{attempt}"
         if any(n==leaf for _,n,_ in listing(c,parent)):
             raise ValueError("已存在同名任务目录，需核对")
         cid=create(c,parent,leaf)
-        t=dict(id=jid,sid=sid,settings=settings,cid=cid,parent=parent,hash=digest,stem=newname,ep=ep,season=season)
+        t=dict(id=jid,sid=sid,attempt=attempt,settings=settings,cid=cid,parent=parent,hash=digest,stem=newname,ep=ep,season=season)
         put(db,t,"提交待核对")
         checked(c.clouddownload_task_add_url({"url":link,"wp_path_id":cid},timeout=5))
         put(db,t,"下载中")
@@ -201,7 +206,20 @@ def files(c,t):
     if len(videos)!=1:
         raise ValueError("未找到唯一正片或包含多集，请核对")
     key,n=videos[0]
-    p=series.parse(Path(n).stem)
+    raw=Path(n).stem
+    p=series.parse(raw)
+    explicit=re.findall(r"(?i)(?:S|season[ ._-]*)(\d{1,2})(?=E|\b)",raw)
+    if any(int(num)!=t["season"] for num in explicit):
+        raise ValueError("实际文件季号与订阅冲突")
+    for num in re.findall(r"(?i)(?:S\d{1,2}[ ._-]*E|第)(\d{1,4})(?!\d|季)",raw):
+        if int(num)!=t["ep"]:
+            raise ValueError("实际文件集数与订阅冲突")
+    if re.search(r"第[一二三四五六七八九十\d]+季",raw) and (not p or p[2]!=t["season"]):
+        raise ValueError("实际文件季号与订阅冲突")
+    if re.fullmatch(r"\d{1,4}",raw) and int(raw)!=t["ep"]:
+        raise ValueError("数字文件名集号不一致")
+    if re.search(r"(?i)\b(?:sample|trailer|preview|NCOP|NCED)\b|预告|特典",raw):
+        raise ValueError("疑似样片或特典，未改名")
     if series.PACK.search(Path(n).stem) or series.collection(Path(n).stem) or (p and (p[3]!=t["ep"] or (p[2]!=1 and p[2]!=t["season"]))):
         raise ValueError("实际文件季集与订阅冲突")
     mapping={key:t["stem"]+Path(n).suffix}
@@ -224,14 +242,27 @@ def advance(c,db,t,completed):
     ids=[k for k,_ in pathof(c,t["cid"])]
     if ids[-3:]!=[settings["stage"]["id"],t["parent"],t["cid"]]:
         raise ValueError("任务目录发生变化")
-    if t["phase"] in ("下载中","提交待核对"):
+    if t["phase"] in ("下载中","提交待核对","下载待核对"):
         status=completed.get(t["hash"])
         if status in (-1,3):
-            raise ValueError("115 下载失败，请核对任务")
+            if list(listing(c,t["cid"])):
+                t.update(phase="下载待核对",note="115 提示失败但目录仍有文件，先核对")
+            else:
+                t.update(phase="下载失败",note="115 报告失败且任务目录为空")
+            return
         if status!=2:
             t["note"]="等待 115 返回完成记录" if status is None else ""
             return
+        try:
+            t["names"]=files(c,t)
+        except ValueError as exc:
+            t["phase"]="改名待核对"
+            raise
+        t["was_live"]=True
+        put(db,t,"待改名")
+    if t["phase"]=="改名待核对":
         t["names"]=files(c,t)
+        t["was_live"]=True
         put(db,t,"待改名")
     dest=settings["target"]["id"]
     names=t["names"]
@@ -278,10 +309,10 @@ def advance(c,db,t,completed):
 
 def poll(c,context,deadline):
     with closing(database(context)) as db:
-        tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase!='已移交' ORDER BY updated")]
+        tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         completed={}
-        needed={t["hash"] for t in tasks if t["phase"] in ("下载中","提交待核对")}
-        if any(t["phase"] in ("下载中","提交待核对") for t in tasks):
+        needed={t["hash"] for t in tasks if t["phase"] in ("下载中","提交待核对","下载待核对")}
+        if any(t["phase"] in ("下载中","提交待核对","下载待核对") for t in tasks):
             page=1
             while time.monotonic()<deadline:
                 r=checked(c.clouddownload_task_list(page,timeout=5))

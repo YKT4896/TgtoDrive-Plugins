@@ -1,0 +1,241 @@
+"""跟踪 115 文件身份和整理结果。只有明确证据才能释放去重。"""
+import json
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import urlencode
+
+import series
+import staging
+
+FAILED={"下载失败","文件缺失"}
+ARCHIVE={"已入库","已移交","移交待核对","整理失败","待核对"}
+TERMINAL=FAILED|{"已忽略","已换源","已归档"}
+
+
+def video(t):
+    names=t.get("names",{})
+    ids=[k for k,n in names.items() if Path(n).suffix.lower() in staging.VIDEO]
+    return ids[0] if len(ids)==1 else None
+
+
+def pick_history(get,t,fid):
+    # 只接受相同来源、相同文件 ID 的整理记录。同名无法证明归属。
+    if not get:
+        return None
+    if t.get("record") and t.get("last_result")=="success":
+        return "success"
+    def match(records):
+        rows=[x for x in records if x.get("source")=="115网盘" and str(x.get("file_id"))==fid
+              and str(x.get("id","")).isdigit()]
+        if not rows:
+            return None
+        row=max(rows,key=lambda r:int(r["id"]))
+        if int(row["id"])<int(t.get("record",0)):
+            return None
+        if row.get("status")=="success" and row.get("target_path"):
+            t.update(record=str(row["id"]),last_result="success")
+            return "success"
+        if row.get("status") in ("unrecognized","failed","error"):
+            t.update(record=str(row["id"]),last_result="failed")
+            return "failed"
+    data=get("/api/organize-history?"+urlencode(dict(source="115网盘",keyword=t["names"][fid],page=1,limit=50)))
+    return match(data["source_data"]["records"])
+
+
+def inspect_file(c,t,get,now):
+    fid=video(t)
+    if not fid or staging.account(c)!=t["settings"]["account"]:
+        raise ValueError("无法核实文件或网盘账号")
+    r=staging.checked(c.fs_file_skim(fid,timeout=4))
+    rows=[x for x in r["data"] if str(x.get("file_id",x.get("fid","")))==fid]
+    if len(rows)!=1:
+        raise ValueError("文件状态未知")
+    info=rows[0]
+    area=str(info.get("area_id",info.get("aid","")))
+    if area in ("7","120"):
+        if not t.get("was_live"):
+            t["note"]="原文件不在网盘，缺少之前的有效记录，请核对"
+            return
+        if not t.get("missing_since"):
+            t.update(missing_since=now,note="疑似删除，等待再次核对")
+        elif now-t["missing_since"]>=180:
+            t.update(phase="文件缺失",note="两次确认文件已删除，可补集")
+        return
+    if area!="1":
+        raise ValueError("无法确认网盘状态")
+    t.pop("missing_since",None)
+    t.update(was_live=True,note="")
+    result=pick_history(get,t,fid)
+    if result=="success":
+        t.update(phase="已入库",verified=now)
+    elif result=="failed":
+        t.update(phase="整理失败",note="TTD 未识别或整理失败，文件仍在网盘，请核对原文件")
+    elif t["phase"]!="已入库":
+        t["note"]="文件存在，尚无匹配的整理记录"
+
+
+def jobs_path(context):
+    return Path(context["data_dir"])/"mikan.sqlite3"
+
+
+def release(context,task):
+    path=jobs_path(context)
+    if not path.exists():
+        return
+    with closing(sqlite3.connect(path)) as db,db:
+        db.execute("UPDATE jobs SET status='failed',ticket=NULL WHERE id=? AND status IN ('hold','done')",(task["id"],))
+
+
+def check(c,context,get,deadline,force=False):
+    now=time.time()
+    changed=False
+    with closing(staging.database(context)) as db:
+        rows=db.execute("SELECT body FROM handoff ORDER BY updated").fetchall()
+        for raw, in rows:
+            t=json.loads(raw)
+            if t["phase"] in FAILED:
+                continue
+            if t["phase"] not in ARCHIVE or (not force and t.get("next_check",0)>now):
+                continue
+            if time.monotonic()>=deadline:
+                break
+            old=t["phase"]
+            try:
+                inspect_file(c,t,get,now)
+            except Exception:
+                t["note"]="文件或整理记录暂时无法核实，稍后重查"
+            t["next_check"]=now+(86400 if t["phase"]=="已入库" and not t.get("note") else 180)
+            staging.put(db,t,t["phase"])
+            if t["phase"] in FAILED:
+                release(context,t)
+                changed=True
+            changed |= old!=t["phase"]
+    return changed
+
+
+def tasks(context):
+    if not (Path(context["data_dir"])/"handoff.sqlite3").exists():
+        return {}
+    with closing(staging.database(context)) as db:
+        return {key:json.loads(body) for key,body in db.execute("SELECT id,body FROM handoff ORDER BY updated DESC")}
+
+
+def sync_failures(context):
+    failed=[(t["id"],) for t in tasks(context).values() if t["phase"] in FAILED]
+    if failed and jobs_path(context).exists():
+        with closing(sqlite3.connect(jobs_path(context))) as db,db:
+            db.executemany("UPDATE jobs SET status='failed',ticket=NULL WHERE id=? AND status IN ('done','hold')",failed)
+
+
+def position(t,shows):
+    sid=t.get("sid")
+    return shows.get(sid,{}).get("alias",sid),t["ep"]
+
+
+def index(context,shows):
+    result={}
+    for t in tasks(context).values():
+        sid,ep=position(t,shows)
+        if not sid or t["phase"] in TERMINAL:
+            continue
+        info=result.setdefault(sid,dict(library=set(),downloaded=set(),processing=set()))
+        if t["phase"]=="已入库" and not t.get("missing_since") and time.time()-t.get("verified",0)<90000:
+            info["library"].add(ep)
+        elif video(t):
+            info["downloaded"].add(ep)
+        else:
+            info["processing"].add(ep)
+    return result
+
+
+def page(context,state,offset=0,issues=False):
+    shows=state.get("series",{})
+    rows=[]
+    known=tasks(context)
+    replaced={position(t,shows) for t in known.values() if t["phase"] not in TERMINAL}
+    for t in known.values():
+        sid,ep=position(t,shows)
+        phase=t["phase"]
+        if phase=="已归档":
+            continue
+        if phase in FAILED and (sid,ep) in replaced:
+            phase="已换源"
+        ignored=ep in shows.get(sid,{}).get("ignored",[])
+        rows.append(dict(id=t["id"],title=t["stem"],phase=phase,note=t.get("note",""),
+                         ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
+                         issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
+    if jobs_path(context).exists():
+        with closing(sqlite3.connect(jobs_path(context))) as db:
+            for jid,title,status in db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold','failed','queue') ORDER BY rowid DESC"):
+                if jid in known:
+                    continue
+                p=series.parse(title)
+                sid=shows.get(p[0],{}).get("alias",p[0]) if p else None
+                ep=p[3] if p else None
+                phase={"done":"已受理","hold":"提交待核对","failed":"文件缺失","queue":"待提交"}[status]
+                inv=shows.get(sid,{})
+                if status=="done" and time.time()-inv.get("inventory_time",0)<21600 and ep in inv.get("inventory",[]):
+                    phase="库存已确认"
+                rows.append(dict(id=jid,title=title,phase=phase,sid=sid,ep=ep,ignored=ep in inv.get("ignored",[]),
+                        issue=status in ("hold","failed"),note="TTD 直转，无法跟踪具体文件" if phase=="已受理" else ""))
+    rows.sort(key=lambda r:(not r["issue"],r["ignored"]))
+    bad=sum(1 for r in rows if r["issue"])
+    if issues:
+        rows=[r for r in rows if r["issue"]]
+    return dict(rows=rows[offset:offset+30],count=len(rows),issues=bad,offset=offset)
+
+
+def manage(context,state,ids,op,confirmed):
+    if not isinstance(ids,list) or not ids or len(ids)>30 or op not in ("ignore","restore","retry","missing","alternate"):
+        raise ValueError("请选择本页任务")
+    if op in ("retry","missing","alternate") and confirmed is not True:
+        raise ValueError("请先核对网盘已无文件及进行中的任务")
+    shows=state.get("series",{})
+    known=tasks(context)
+    with closing(sqlite3.connect(jobs_path(context))) as jobs,closing(staging.database(context)) as db,jobs:
+        todo=[]
+        for jid in set(ids):
+            row=jobs.execute("SELECT title,status FROM jobs WHERE id=?",(jid,)).fetchone()
+            if not row:
+                raise ValueError("任务已变化，请刷新")
+            p=series.parse(row[0])
+            if not p:
+                raise ValueError("此资源没有明确的季集信息")
+            sid=shows.get(p[0],{}).get("alias",p[0])
+            if sid not in shows:
+                raise ValueError("番剧信息已变更")
+            t=known.get(jid)
+            if op in ("retry","alternate") and any(position(v,shows)==(sid,p[3]) and v["phase"] not in TERMINAL for v in known.values()):
+                raise ValueError("同集已有其他任务，请先核对")
+            if op in ("retry","alternate") and row[1]!="failed":
+                raise ValueError("请先确认文件缺失或下载失败")
+            if op=="missing" and (row[1] not in ("done","hold") or (t and t["phase"] not in ARCHIVE)):
+                raise ValueError("仍在处理的任务不能标记缺失")
+            todo.append((jid,sid,p[3],t))
+        for jid,sid,ep,t in todo:
+            show=shows[sid]
+            skipped=set(show.get("ignored",[]))
+            if op=="ignore":
+                skipped.add(ep)
+            else:
+                skipped.discard(ep)
+            show["ignored"]=sorted(skipped)
+            if op in ("ignore","restore"):
+                continue
+            if op=="missing":
+                if t:
+                    t.update(note="手动确认文件已删除")
+                    staging.put(db,t,"文件缺失")
+                jobs.execute("UPDATE jobs SET status='failed',ticket=NULL WHERE id=?",(jid,))
+            if op=="retry":
+                if t:
+                    staging.put(db,t,"已归档")
+                jobs.execute("UPDATE jobs SET status='absent',ticket=NULL WHERE id=?",(jid,))
+            if op in ("alternate","retry"):
+                state.get("picks",{}).get(sid,{}).pop(str(ep),None)
+                show.setdefault("retry_episodes",{})[str(ep)]="" if op=="alternate" else jid
+            show.pop("inventory_time",None)
+            show.pop("inventory",None)
+

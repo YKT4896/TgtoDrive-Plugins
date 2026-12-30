@@ -28,15 +28,16 @@ function signals(){
  signal('fillSignal',state.autoFill?'自动补番 已开':'自动补番 已关',state.autoFill?'ok':'idle');
  const problems=[];
  const a=state.account||{},counts=state.tasks?.counts||{};
- $('account').hidden=!a.id&&!state.cards.some(c=>c.personal);
- $('account').textContent=a.id?(a.error?'蜜柑 · 重新连接':'蜜柑 · '+a.count+' 部'):'连接蜜柑';
+ $('account').hidden=false;
+ $('account').textContent=a.id?(a.error?'蜜柑 · 待同步':'蜜柑 · '+a.count+' 部'):'连接蜜柑';
  if(a.error)problems.push(a.error);
  if(state.pollError)problems.push(state.pollError);
- const pending=Object.entries(counts).reduce((n,[k,v])=>n+(k==='已移交'?0:v),0);
- $('tasks').hidden=!state.stage?.enabled&&!Object.keys(counts).length;
- $('tasks').textContent='暂存任务 · '+pending+' 待处理';
+ const pending=Object.entries(counts).reduce((n,[k,v])=>n+(['已入库','已归档','已换源'].includes(k)?0:v),0);
+ $('tasks').hidden=false;
+ $('tasks').textContent=pending?'任务中心 · '+pending:'任务中心';
  if(state.stage?.enabled)el(paths,'div','115 自动改名 · '+state.stage.stage.path+' → '+state.stage.target.path);
- if(state.tasks?.rows?.some(x=>x[2]))problems.push('暂存任务有待核对记录。');
+ else if(disks.includes('115'))btn(paths,'115 直转 · 未启用暂存，点此设置',stagePanel);
+ if(state.tasks?.rows?.some(x=>x[2]))problems.push('请到任务中心查看处理进度。');
  if(bad.length)problems.push(bad[0].detail||'订阅读取失败，请测试连接。');
  if(fail)problems.push(api.detail);
  if(invalid.length)problems.push(invalid.map(d=>drive(d.id)).join('、')+' 未配置，请在影视探索中设置目录。');
@@ -64,7 +65,7 @@ function btn(parent,text,fn,cls=''){
 async function invoke(action,payload={},button){
  const err=$('panel').open?$('panelError'):$('dialogtitle').closest('dialog').open?$('warning'):$('error');
  err.textContent='';if(button)button.disabled=true;
- try{return await TTD.call(action,payload)}
+ try{const result=await TTD.call(action,payload);if(result?.problem){err.textContent=result.problem;return}return result}
  catch(e){err.textContent=e.code==='PLUGIN_BUSY'?'任务正在运行，请稍后重试。':e.message||'暂时无法操作，请稍后再试。'}
  finally{if(button)button.disabled=false}
 }
@@ -129,46 +130,111 @@ function selectedDisks(drives){
  const ready=drives.filter(x=>x.ready);
  return ready.length===1&&(!state.pinned||state.pinned===ready[0].id)?[ready[0].id]:[];
 }
-function accountPanel(){
+function accountPanel(relogin=false){
  showPanel('蜜柑账号同步');
  const a=state.account||{},feeds=state.cards.filter(x=>x.personal&&x.enabled);
  if(a.id){
-  el(body,'h3',a.error?'同步异常':'上次同步 '+a.count+' 部');
-  note(a.error||('已核对 '+a.periods+' / '+a.total+' 个季度。优先当季，历史季度逐轮补齐。'));
-  btn(body,'断开并清除本地会话',e=>update('account_off',{},e));
+  el(body,'h3',a.error?'名单待同步':'上次同步 '+a.count+' 部');
+  note(a.error||('已核对 '+a.periods+' / '+a.total+' 个季度，历史季度在后台继续。'));
+  if(!relogin){
+   btn(body,'立即同步',e=>refreshAccount(a.id,e.currentTarget),'primary');
+   btn(body,'重新登录',()=>accountPanel(true));
+   btn(body,'断开并清除本地会话',e=>update('account_off',{},e));
+   return
+  }
  }
- if(!feeds.length){note('请先添加蜜柑「我的订阅」中的个人 RSS。');return}
- if(!state.connected){note('请先保存 OpenAPI 令牌，用于保护登录会话。');return}
- note('可选。请仅在可信的本地网络或 HTTPS 下登录。用户名和密码经 TTD 提交给蜜柑，插件只保存加密会话。');
- const select=el(body,'select');select.hidden=feeds.length===1;
+ if(!state.connected){note('请先在设置中保存 OpenAPI 令牌，用于保护登录会话。');return}
+ note(feeds.length?'验证账号后同步现有个人 RSS。':'登录后自动关联蜜柑个人 RSS。');
+ note('请在可信内网或 HTTPS 下使用。密码经 TTD 提交给蜜柑，插件只保存加密会话。');
+ const select=el(body,'select');select.hidden=feeds.length<2;
  feeds.forEach((f,i)=>{el(select,'option','个人订阅 '+(i+1)+' · '+f.id.slice(0,6)).value=f.id});
- if(feeds.some(x=>x.id===a.id))select.value=a.id;
+ if(a.id)select.value=a.id;
  const user=input('蜜柑用户名'),pass=input('密码','','password');
- btn(body,a.id?'重新登录':'连接并同步',async e=>{
-  const b=e.currentTarget,payload={user:user.value,password:pass.value,id:select.value};
-  pass.value='';b.textContent='正在登录…';
-  const result=await invoke('account_login',payload,b);payload.password='';
-  b.textContent='重新登录';
-  if(!result)return;
-  panel.close();render(result);
-  await checkNow(result.cards.filter(c=>c.id===select.value),b,undefined,false,true)
+ const status=el(body,'p','','muted');status.setAttribute('role','status');
+ let pending=null;
+ const start=btn(body,'连接并同步',async()=>{
+  if(!pending&&(!user.value.trim()||!pass.value)){ $('panelError').textContent='请填写用户名和密码';return }
+  start.disabled=user.disabled=pass.disabled=select.disabled=true;
+  try{
+   if(!pending){
+    status.textContent='正在连接蜜柑…';
+    const form=await invoke('account_prepare',{id:select.value});
+    if(!form||!body.contains(start)||!panel.open)return;
+    const payload={user:user.value,password:pass.value,id:select.value,nonce:form.nonce};
+    pass.value='';status.textContent='正在提交登录…';
+    const sent=await invoke('account_login',payload);payload.password='';
+    if(!sent)return;
+    pending={nonce:form.nonce,id:select.value};
+   }
+   status.textContent='正在核对个人 RSS…';
+   const verified=await invoke('account_verify',pending);
+   if(!verified){
+    if(/过期|未建立|不匹配/.test($('panelError').textContent))pending=null;
+    return
+   }
+   pending=null;
+   if(panel.open&&body.contains(start))await refreshAccount(verified.fid,start)
+  }finally{
+   start.disabled=false;user.disabled=pass.disabled=select.disabled=!!pending;
+   status.textContent=pending?'已提交登录，3 分钟内可继续验证。':'';
+   start.textContent=pending?'继续验证':'连接并同步'
+  }
  },'primary');
  panel.addEventListener('close',()=>{pass.value='';user.value=''},{once:true})
 }
-$('account').onclick=accountPanel;
-
-function tasksPanel(){
- showPanel('115 暂存任务');
- note('每 3 分钟核对未完成任务。已移交表示已交给 TTD，入库结果请看整理历史。显示最近 80 条，未完成优先。');
- btn(body,'检查下载进度',async e=>{
-  const result=await invoke('stage_poll',{},e.currentTarget);
-  if(result){render(result);tasksPanel()}
- });
- for(const [title,phase,msg] of state.tasks?.rows||[]){
-  const row=el(body,'div','','taskRow');el(row,'strong',title);el(row,'p',phase+(msg?' · '+msg:''),msg?'warn':'muted')
+async function refreshAccount(fid,button){
+ button.textContent='正在读取当季名单…';
+ const result=await invoke('account_sync',{id:fid},button);
+ if(!result){
+  const reason=$('panelError').textContent;
+  const current=await invoke('status');if(current)render(current);
+  accountPanel();$('panelError').textContent=reason||'登录已保存，稍后可继续同步';return
  }
+ panel.close();render(result);
+ await checkNow(result.cards.filter(c=>c.id===fid),button,undefined,false,true)
 }
-$('tasks').onclick=tasksPanel;
+$('account').onclick=()=>accountPanel();
+async function tasksPanel(offset=0,issues=false){
+ showPanel('任务中心');
+ const busy=el(body,'p','正在读取任务…','muted');
+ const list=await invoke('task_list',{offset,issues});
+ if(!list||!body.contains(busy)){busy.remove();return}
+ busy.remove();
+ const controls=el(body,'div','','tools');
+ btn(controls,'全部任务',()=>tasksPanel());
+ btn(controls,'需核对 '+list.issues,()=>tasksPanel(0,true));
+ btn(controls,'核对进度',async e=>{
+  const s=await invoke('task_check',{advance:true},e.currentTarget);
+  if(s){render(s);tasksPanel(offset,issues)}
+ },'primary');
+ note('核对进度会继续已提交的改名与移交。已受理、已移交均不计入已入库。');
+ if(!list.rows.length){note('本页暂无任务');if(offset)btn(body,'返回首页',()=>tasksPanel(0,issues));return}
+ const selection=new Set(),tools=el(body,'div','','tools');
+ const msg=el(body,'p','','muted');
+ let ask='';
+ for(const [op,title] of [['missing','确认已删除'],['retry','重试原资源'],['alternate','换源补集'],['ignore','忽略此集'],['restore','恢复追更']]){
+  btn(tools,title,async e=>{
+   if(!selection.size){msg.textContent='请勾选需要处理的剧集';return}
+   if(!['ignore','restore'].includes(op)&&ask!==op){
+    ask=op;msg.textContent='请确认网盘内没有文件和进行中任务，再点一次「'+title+'」。补集将在下次转存时执行。';return
+   }
+   const s=await invoke('task_change',{op,ids:[...selection],confirmed:true},e.currentTarget);
+   if(s){render(s);tasksPanel(offset,issues)}
+  })
+ }
+ for(const row of list.rows){
+  const box=el(body,'div','','taskRow'),label=el(box,'label');
+  const check=el(label,'input');check.type='checkbox';check.disabled=!row.sid;
+  check.onchange=()=>{ask='';msg.textContent='';check.checked?selection.add(row.id):selection.delete(row.id)};
+  el(label,'span',row.title);
+  el(box,'small',(row.ignored?'已忽略 · ':'')+row.phase+(row.note?' · '+row.note:''),row.issue?'warn':'muted')
+ }
+ const nav=el(body,'div','','tools');
+ if(offset)btn(nav,'上一页',()=>tasksPanel(offset-30,issues));
+ el(nav,'span',(offset+1)+'–'+(offset+list.rows.length)+' / '+list.count);
+ if(offset+30<list.count)btn(nav,'下一页',()=>tasksPanel(offset+30,issues))
+}
+$('tasks').onclick=()=>tasksPanel();
 function stagePanel(){
  showPanel('115 磁链自动改名');
  const config=state.stage||{};
@@ -198,8 +264,13 @@ function stagePanel(){
  const ack=input('我确认暂存目录不受监控，移交目录由 TTD 监控',false,'checkbox');
  btn(body,'保存并开启自动改名',async e=>{
   if(!target||!ack.checked){$('panelError').textContent='请选择移交位置并确认监控范围';return}
-  await update('stage_on',{stage:stage.id,target:target.id,confirmed:true},e)
+  const saved=await invoke('stage_on',{stage:stage.id,target:target.id,confirmed:true},e.currentTarget);
+  if(saved){panel.close();render(saved);activity('已启用 115 暂存 · '+saved.stage.stage.path+' → '+saved.stage.target.path)}
  },'primary');
+ if(config.enabled)btn(body,'核对两个目录',async e=>{
+  const r=await invoke('stage_verify',{},e.currentTarget);
+  if(r?.verified)note('已确认 115 账号、暂存和移交目录均可访问。')
+ });
  if(config.enabled)btn(body,'关闭自动改名',e=>update('stage_off',{},e));
  if(!target)use.click()
 }
@@ -353,9 +424,10 @@ function editSeason(x){
  }
  const absent=x.gaps.filter(ep=>!x.available.includes(ep));
  if(absent.length)note('暂不可补 · '+compact(absent)+' 集。可查看版本和筛选原因。');
+ if(x.ignored?.length)note('已忽略 · '+compact(x.ignored));
  note('已受理 '+(compact(x.sent)||'无')+'　·　缺集 '+(compact(x.gaps)||'无'));
- note('受理表示 TTD 已收到请求，实际入库以库存和手动确认为准。');
- if(x.inventory?.length)note('TTD 库存 · '+compact(x.inventory));
+ note('进度只计入库核验、库存和手动拥有。进行中任务暂不重复补集。');
+ if(x.inventory?.length)note('已核实入库 · '+compact(x.inventory));
  for(const [k,eps] of Object.entries(x.by_disk||{}))note(drive(k)+' 已受理 · '+compact(eps));
  for(const [k,eps] of Object.entries(x.disk_gaps||{}))note(drive(k)+' 无受理记录（未按盘核实库存） · '+(compact(eps)||'无'));
  if(x.pending_check?.length)note('待核对 · '+compact(x.pending_check));
@@ -489,11 +561,14 @@ function renderWall(list){
   if(x.poster){const img=el(art,'img');img.loading='lazy';img.alt='';img.referrerPolicy='no-referrer';img.onerror=()=>{img.remove();brokenImages.add(x.id);if(!retried.has(x.id))schedulePosters();el(a,'small','海报加载失败','warn');if(state.metadata&&logs==='wall')$('posters').hidden=false};img.onload=()=>brokenImages.delete(x.id);img.src=x.poster}
   el(art,'span',x.complete?'已收齐':x.stopped?'已停追':x.ended?'已播完':x.repair?'待补集':'追更中 · 第 '+x.season+' 季');
   el(a,'strong',x.name);el(a,'small',Math.max(x.latest,x.aired||0)?'更新至 '+Math.max(x.latest,x.aired||0)+(x.total?' / '+x.total:'')+' 集':'等待资源');
-  const bar=el(a,'progress');bar.max=Math.max(1,x.latest,x.aired||0,x.ended?x.total||0:0);bar.value=Math.max(0,bar.max-x.gaps.length-(x.pending_check?.length||0));bar.setAttribute('aria-label','已确认或受理集数');
+  const bar=el(a,'progress');bar.max=Math.max(1,x.latest,x.aired||0,x.ended?x.total||0:0);bar.value=(x.confirmed||[]).filter(ep=>ep<=bar.max).length;bar.setAttribute('aria-label','已核实拥有集数');
+  el(a,'small','已确认 '+bar.value+' / '+bar.max+' 集 · 入库 '+(x.library?.length||0)+' 集');
+  if(x.processing?.length||x.downloaded?.length)el(a,'small','处理中 '+(x.processing?.length||0)+' · 已下载待整理 '+(x.downloaded?.length||0));
+  if(x.unconfirmed?.length)el(a,'small','已受理待核实 '+x.unconfirmed.length+' 集');
   if(x.packs?.length)el(a,'small','合集 '+x.packs.join('、')+' 集');
   if(x.found!=null)el(a,'small','单集资源覆盖 '+x.found+' 集'+(x.stale?' · 上次记录':''));
   if(x.gaps.length)el(a,'small','预计缺 '+x.gaps.length+' 集 · 可补 '+x.available.length+' 集','warn');
-  else el(a,'small',x.complete?'已收齐':x.sent.length?'已受理 '+x.sent.length+' 集':'暂无缺集','ok');
+  else if(x.complete)el(a,'small','已收齐','ok');
   if(x.pending_check?.length)el(a,'small','待核对 '+x.pending_check.length+' 集','warn');
   if(x.preferred||x.groups?.length)el(a,'small',x.preferred||x.groups.join(' / '));
   const tools=el(card,'div','','actions');
@@ -560,6 +635,11 @@ async function checkNow(cards,b,season,send=false,synced=false){
   if(!latest){activity('读取设置失败，请重试');return}
   render(latest);
   cards=latest.cards.filter(c=>c.enabled&&(b===$('all')||b===$('sendNow')||cards.some(v=>v.id===c.id)));
+  if(Object.keys(latest.tasks?.counts||{}).length){
+   activity('正在核对 115 文件与 TTD 整理结果…',true);
+   const checked=await invoke('task_check',{advance:false});
+   if(checked)render(checked);else reasons.add('网盘待核对')
+  }
   if(!cards.length){activity('没有启用的订阅');return}
   if(send&&!latest.connected){activity('请先在设置中填写 OpenAPI 令牌');return}
   for(const c of cards){

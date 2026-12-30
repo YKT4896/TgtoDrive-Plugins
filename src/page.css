@@ -126,3 +126,9 @@ nav{flex-wrap:wrap}
 #panelBody .folderRow{display:block;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere;margin:4px 0}
 #panelBody button{max-width:100%;white-space:normal}
 #panelBody input[type=checkbox]{width:18px;vertical-align:middle}
+
+#panelBody .taskRow label{display:flex;gap:10px;align-items:center;cursor:pointer}
+#panelBody .taskRow small{display:block;margin:5px 0 0 28px;line-height:1.6}
+#panelBody .taskRow input[type=checkbox]{flex:none;margin:0}
+#panelBody .tools{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+#locations button{font-size:13px;white-space:normal}

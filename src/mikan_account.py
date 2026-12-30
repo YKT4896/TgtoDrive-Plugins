@@ -20,13 +20,18 @@ class Page(HTMLParser):
         self.posters = {}
         self.seasons = []
         self.tokens = set()
-        self.csrf = ""
+        self.csrf = self.action = ""
+        self.form = None
         self.feed(source)
 
     def handle_starttag(self, tag, attrs):
         a = {k: v or "" for k,v in attrs}
-        if a.get("name") == "__RequestVerificationToken":
-            self.csrf = a.get("value","")
+        if tag=="form":
+            self.form=dict(action=a.get("action",""),fields=set(),csrf="")
+        if tag=="input" and self.form is not None:
+            self.form["fields"].add(a.get("name",""))
+            if a.get("name")=="__RequestVerificationToken":
+                self.form["csrf"]=a.get("value","")
         href = a.get("href","")
         if "/rss/mybangumi?" in href.lower():
             self.tokens.update(parse_qs(urlsplit(href).query).get("token",[]))
@@ -42,6 +47,20 @@ class Page(HTMLParser):
             self.posters[mid] = ROOT+art
 
 
+    def handle_endtag(self,tag):
+        if tag!="form" or not self.form:
+            return
+        form,self.form=self.form,None
+        if (urlsplit(form["action"]).path=="/Account/Login" and form["csrf"]
+                and {"UserName","Password"}<=form["fields"]
+                and ("RememberMe" in form["fields"] or not self.csrf)):
+            self.csrf,self.action=form["csrf"],form["action"]
+
+
+class Problem(RuntimeError):
+    """仅包含可安全显示的固定提示。"""
+
+
 def cabinet(context, token):
     from cryptography.fernet import Fernet
     key = hashlib.sha256(b"mikan-rss/session/v1\0"+token.encode()).digest()
@@ -49,43 +68,111 @@ def cabinet(context, token):
 
 
 def read(session,path,**kwargs):
-    response=session.request("POST" if kwargs else "GET",ROOT+path,allow_redirects=False,timeout=4,**kwargs)
+    try:
+        response=session.request("POST" if kwargs else "GET",ROOT+path,allow_redirects=False,timeout=4,**kwargs)
+    except Exception:
+        raise Problem("蜜柑网络超时或连接失败，请检查 TTD 代理") from None
     if kwargs and response.status_code in (302,303):
         return ""
     if response.status_code!=200 or len(response.content)>6000000:
-        raise RuntimeError("蜜柑访问失败，请稍后重试")
+        raise Problem(f"蜜柑返回 HTTP {response.status_code}，请检查网站访问状态")
     return response.content.decode("utf8","replace")
 
 
-def sync(context,token,proxy,feed,previous,login=None,background=False):
+def save(path,key,data):
+    tmp=path.with_suffix(".tmp")
+    with tmp.open("wb") as f:
+        os.chmod(tmp,0o600)
+        f.write(key.encrypt(json.dumps(data).encode()))
+    tmp.replace(path)
+
+
+def client(proxy):
     import requests
-    path,key = cabinet(context,token)
-    with requests.Session() as session:
-        session.trust_env=False
-        if proxy:
-            session.proxies={"https":proxy}
-        if login is not None:
-            name=login.get("user","").strip()
-            secret=login.get("password","")
-            if not name or not secret:
-                raise ValueError("请填写蜜柑用户名和密码")
-            csrf=Page(read(session,"/Home/MyBangumi")).csrf
-            if not csrf:
-                raise RuntimeError("未取得蜜柑登录表单")
-            read(session,"/Account/Login?ReturnUrl=%2FHome%2FMyBangumi",data=dict(
-                UserName=name,Password=secret,RememberMe="true",__RequestVerificationToken=csrf),
-                headers={"Origin":ROOT,"Referer":ROOT+"/Home/MyBangumi"})
-        else:
-            try:
-                session.cookies.update(json.loads(key.decrypt(path.read_bytes())))
-            except Exception:
-                raise RuntimeError("会话失效或令牌已更换，请重新登录蜜柑") from None
+    session=requests.Session()
+    session.trust_env=False
+    if proxy:
+        session.proxies={"https":proxy}
+    return session
+
+
+def tokens(source):
+    result=Page(source).tokens
+    for t in re.findall(r"/RSS/MyBangumi\?token=([\w%+=/-]+)",html.unescape(source),re.I):
+        result.update(parse_qs("token="+t).get("token",[]))
+    return {t for t in result if t and len(t)<512}
+
+
+def token_of(feed):
+    return parse_qs(urlsplit(feed).query).get("token",[""])[0]
+
+
+def login_step(context,token,proxy,step,payload,feeds):
+    from urllib.parse import urlencode
+    path,key=cabinet(context,token)
+    pending=path.with_name("login.enc")
+    with client(proxy) as session:
+        if step=="account_prepare":
+            page=Page(read(session,"/Home/MyBangumi"))
+            if not page.csrf:
+                raise Problem("蜜柑没有返回可用登录表单，请检查代理或网站验证")
+            nonce=os.urandom(16).hex()
+            save(pending,key,dict(nonce=nonce,created=time.time(),csrf=page.csrf,cookies=session.cookies.get_dict()))
+            return dict(nonce=nonce)
+        try:
+            data=json.loads(key.decrypt(pending.read_bytes(),ttl=180))
+            if data["nonce"]!=payload.get("nonce"):
+                raise ValueError()
+            session.cookies.update(data["cookies"])
+        except Exception:
+            raise Problem("登录窗口已过期，请重新连接") from None
+        if step=="account_login":
+            user=payload.get("user","").strip()
+            password=payload.get("password","")
+            if not user or not password or not data.get("csrf"):
+                raise Problem("请填写用户名和密码，或重新打开登录窗口")
+            reply=read(session,"/Account/Login?ReturnUrl=%2FHome%2FMyBangumi",
+                       data=dict(UserName=user,Password=password,RememberMe="true",__RequestVerificationToken=data.pop("csrf")),
+                       headers={"Origin":ROOT,"Referer":ROOT+"/Home/MyBangumi"})
+            if reply and re.search(r"validation-summary-errors|field-validation-error|密码错误|Invalid login",reply,re.I):
+                raise Problem("蜜柑拒绝登录，请在官网核实账号、密码及验证要求")
+            data.update(cookies=session.cookies.get_dict(),posted=True)
+            save(pending,key,data)
+            return dict(posted=True)
+        if not data.get("posted"):
+            raise Problem("请先提交登录")
+        raw=read(session,"/Home/MyBangumi")
+        found=tokens(raw)
+        if not found:
+            if Page(raw).csrf:
+                raise Problem("蜜柑未建立登录状态，请在官网核对登录或完成验证")
+            raise Problem("未能提取个人 RSS，稍后可继续验证")
+        matches=[f for f in feeds if token_of(f) in found]
+        if feeds and not matches:
+            raise Problem("登录账号与已启用的个人 RSS 不匹配，请核对账号")
+        if not matches and len(found)!=1:
+            raise Problem("无法确定唯一的个人 RSS，请先添加订阅")
+        feed=matches[0] if matches else ROOT+"/RSS/MyBangumi?"+urlencode(dict(token=next(iter(found))))
+        save(path,key,session.cookies.get_dict())
+        pending.unlink(missing_ok=True)
+        return feed
+
+
+def sync(context,token,proxy,feed,previous,login=None,background=False):
+    if login is not None:
+        nonce=login_step(context,token,proxy,"account_prepare",{},[])["nonce"]
+        login_step(context,token,proxy,"account_login",dict(login,nonce=nonce),[])
+        login_step(context,token,proxy,"account_verify",dict(nonce=nonce),[feed])
+    path,key=cabinet(context,token)
+    with client(proxy) as session:
+        try:
+            session.cookies.update(json.loads(key.decrypt(path.read_bytes())))
+        except Exception:
+            raise Problem("会话失效或令牌已更换，请重新登录蜜柑") from None
         source=read(session,"/Home/MyBangumi")
         home=Page(source)
-        expected=parse_qs(urlsplit(feed).query).get("token",[""])[0]
-        if expected not in home.tokens and expected not in [
-                parse_qs("token="+t).get("token",[""])[0] for t in re.findall(r"/RSS/MyBangumi\?token=([\w%+=/-]+)",html.unescape(source),re.I)]:
-            raise RuntimeError("登录失效或个人 RSS 与账号不一致，请核对后重新登录")
+        if token_of(feed) not in tokens(source):
+            raise Problem("登录失效或个人 RSS 与账号不一致，请核对后重新登录")
         if not home.seasons:
             raise RuntimeError("未读到蜜柑季度信息，保留上次名单")
         windows={k:v for k,v in previous.get("windows",{}).items() if k in home.seasons}
@@ -99,7 +186,9 @@ def sync(context,token,proxy,feed,previous,login=None,background=False):
         targets=[focus]+periods[max(0,index-1):index]+periods[index+1:index+2]
         other=[v for v in periods if v not in targets]
         if other:
-            targets.extend(other[(cursor+i)%len(other)] for i in range(len(other) if background else 1))
+            targets.extend(other[(cursor+i)%len(other)] for i in range(len(other) if background else 0))
+        if not background:
+            targets=[focus]
         start=time.monotonic()
         for period in targets:
             if period!=focus and time.monotonic()-start>(48 if background else 3):
@@ -111,11 +200,7 @@ def sync(context,token,proxy,feed,previous,login=None,background=False):
             windows[period]={k:dict(name=v,poster=page.posters.get(k,"")) for k,v in page.cards.items()}
             if period in other:
                 cursor+=1
-        tmp=path.with_suffix(".tmp")
-        with tmp.open("wb") as f:
-            os.chmod(tmp,0o600)
-            f.write(key.encrypt(json.dumps(session.cookies.get_dict()).encode()))
-        tmp.replace(path)
+        save(path,key,session.cookies.get_dict())
         return dict(windows=windows,cursor=cursor,at=time.time(),total=len(periods),error="",
                     entries={k:v for w in windows.values() for k,v in w.items()})
 

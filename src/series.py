@@ -31,7 +31,7 @@ def parse(title):
             continue
         if m[0].startswith("[") and not re.match(r"\s*\]",text[m.end():]):
             continue
-        if re.match(r"\.\d",text[m.end():]):
+        if re.match(r"\.\d",text[m.end():]) and not re.match(r"(?i)\.(?:2160|1080|720|480)p\b",text[m.end():]):
             continue
         match = m
         break
@@ -138,7 +138,7 @@ def progress(show, sent):
     end = min(total or 999,max(show["latest"],show.get("aired",0)))
     if show.get("ended"):
         end = total or end
-    gaps = sorted(set(range(1,end+1))-have-sent)
+    gaps = sorted(set(range(1,end+1))-have-set(show.get("ignored",[])))
     complete = bool(total and set(range(1,total+1)) <= have)
     stopped = show.get("stop",False) or (show.get("auto",True) and show.get("auto_stop",True) and complete)
     return dict(gaps=gaps, sent=sorted(sent), confirmed=sorted(have), complete=complete, stopped=stopped)
