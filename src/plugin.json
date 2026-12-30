@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "蜜柑只需添加一次个人 RSS，以后在蜜柑网站订阅番剧即可。也支持其他 RSS 和 Atom。每 5 分钟检查更新。",
+  "description": "在「实用工具 → OpenAPI」创建访问令牌，粘贴后即可配置自动转存。只看更新可跳过。支持蜜柑个人 RSS、其他 RSS 和 Atom，每 5 分钟检查一次。",
   "heartbeat": {
     "cron": "*/5 * * * *"
   },
@@ -31,6 +31,13 @@
     }
   ],
   "inputs": [
+    {
+      "name": "token",
+      "label": "OpenAPI 令牌（自动转存必填）",
+      "type": "password",
+      "default": "",
+      "help": "在「实用工具 → OpenAPI」创建访问令牌，复制后粘贴到这里。仅浏览订阅可留空。保存后管理员可在服务器上读取令牌，请勿分享。"
+    },
     {
       "name": "show_magnets",
       "label": "在影视探索中显示订阅磁链",
@@ -144,6 +151,13 @@
       "type": "switch",
       "default": false,
       "help": "通常保持关闭。开启并保存后，手动和定时任务都只测试连接，不会转存。"
+    },
+    {
+      "name": "api_port",
+      "label": "TgtoDrive 内部端口（通常留空）",
+      "type": "text",
+      "placeholder": "12366",
+      "help": "仅在本体连接失败且改过内部端口时填写。使用插件内令牌时，默认连接本机 127.0.0.1:12366。"
     }
   ],
   "ui": {
@@ -157,13 +171,17 @@
             "label": "快速开始",
             "children": [
               {
+                "type": "field",
+                "name": "token"
+              },
+              {
                 "type": "link",
                 "label": "打开蜜柑 · 我的订阅",
                 "href": "https://mikanani.me/Home/MyBangumi"
               },
               {
                 "type": "text",
-                "text": "登录蜜柑，复制个人 RSS 到下方，点「只看预览」。以后直接在蜜柑订阅或退订，无需逐部添加。"
+                "text": "登录蜜柑后复制个人 RSS 链接，只需填一次。已在侧栏添加的订阅无需重复填写。"
               },
               {
                 "type": "field",
@@ -240,11 +258,11 @@
             "children": [
               {
                 "type": "text",
-                "text": "预览无需令牌。开启自动转存前，先在「实用工具 → OpenAPI」获取令牌。"
+                "text": "令牌验证失败时，请重新复制「实用工具 → OpenAPI」里的访问令牌。只有订阅源连接失败时，先检查订阅网址和代理。"
               },
               {
-                "type": "text",
-                "text": "在运行 TgtoDrive 的容器中设置 TGTO_OPENAPI_BASE_URL（本体地址）和 TGTO_OPENAPI_TOKEN（令牌），再重启容器。详细步骤见包内 README.md。"
+                "type": "field",
+                "name": "api_port"
               },
               {
                 "type": "field",

@@ -6,9 +6,9 @@
 <details id="manual"><summary>新手指南</summary>
 <ol><li>蜜柑用户请登录网站，在「我的订阅」复制个人 RSS。只添加这一个链接，以后直接在蜜柑选番。也可填写其他 RSS 或 Atom 地址。普通网站首页和单条磁链不能持续追更。</li>
 <li>点「添加订阅」预览后确认。默认每 5 分钟检查更新。资讯类订阅可以直接在这里查看最新标题。</li>
-<li>要转存资源，请先登录网盘，核对「影视探索」保存目录。在「实用工具 → OpenAPI」获取令牌。</li>
-<li>在 TgtoDrive 容器的环境变量中添加 <code>TGTO_OPENAPI_BASE_URL</code>（本体地址）和 <code>TGTO_OPENAPI_TOKEN</code>（令牌），应用设置后重启容器。不要向他人发送令牌。</li>
-<li>点「转存设置」，选网盘，点「只看预览」。确认筛选结果后，开启自动转存并保存。也可用宿主的运行按钮立即检查。</li></ol>
+<li>要自动转存，打开「实用工具 → OpenAPI」，创建并复制访问令牌。</li>
+<li>返回这里，点「转存设置」，把访问令牌粘贴到第一栏，点「测试连接」。不要把蜜柑的个人 RSS 链接填进令牌栏。</li>
+<li>确认连接通过后，选好网盘，核对「影视探索」的保存目录，开启自动转存并保存。默认从下次更新开始下载。</li></ol>
 </details>
 <nav><button id="subs" aria-pressed="true">我的订阅</button><button id="logs" aria-pressed="false">追更记录</button><button id="refresh" title="重新读取已保存的状态">刷新状态</button></nav>
 <p role="alert" id="error"></p><div id="list"></div>

@@ -1,6 +1,6 @@
 """RSS追更订阅 · TgtoDrive 插件。Python 3.13 标准库。
 导入后粘贴个人 RSS 或单番链接，预览后核对影视探索保存目录，选网盘并开启自动转存。
-主程序容器需设置 TGTO_OPENAPI_BASE_URL 和 TGTO_OPENAPI_TOKEN，重启生效。
+在快速开始填写 OpenAPI 令牌，兼容原有容器配置。
 每五分钟按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
 待处理资源含原链接，请保护持久卷。不会删除网盘文件，不下载种子，不回调插件运行接口。
 """
@@ -76,7 +76,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.4", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.0.5", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -108,7 +108,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         else:
             detail = "无法建立连接"
         if token:
-            raise RuntimeError("TgtoDrive 本体接口" + detail + "，请核对本体地址和端口") from None
+            raise RuntimeError("TgtoDrive 本体接口" + detail + "，请在「连接与帮助」核对本体内部端口") from None
         route = "指定代理" if proxy else "容器代理设置" if urlsplit(url).scheme in proxies else "直连"
         raise RuntimeError(f"{route} · {detail}。请在「连接与帮助」检查订阅代理，地址须能从容器访问。") from None
     if len(data) > 4194304:
@@ -188,18 +188,29 @@ def entries(data, details=False):
         yield (title, found, uid(identity or title)) if details else (title, found)
 
 
-def credentials():
-    base = os.getenv("TGTO_OPENAPI_BASE_URL", "").strip().rstrip("/")
-    token = os.getenv("TGTO_OPENAPI_TOKEN", "").strip()
+def credentials(params):
+    token = (params.get("token") or "").strip()
+    if token:
+        port = (params.get("api_port") or "").strip() or "12366"
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise ValueError("请在「连接与帮助」填入 1 到 65535 的内部端口，通常留空即可")
+        base = f"http://127.0.0.1:{int(port)}"
+    else:
+        # 旧版令牌只用于原有地址，不允许表单更改它的发送目标。
+        base = os.getenv("TGTO_OPENAPI_BASE_URL", "").strip().rstrip("/")
+        token = os.getenv("TGTO_OPENAPI_TOKEN", "").strip()
     if not base or not token:
-        raise ValueError("请在容器中配置 TGTO_OPENAPI_BASE_URL 和 TGTO_OPENAPI_TOKEN 后重启")
+        raise ValueError("请在「实用工具 → OpenAPI」创建访问令牌，粘贴到「快速开始」并保存")
+    token = re.sub(r"^Bearer\s+", "", token, flags=re.I)
+    if not re.fullmatch(r"[!-~]+", token) or token.lower().startswith(("http://", "https://")):
+        raise ValueError("请只粘贴 OpenAPI 访问令牌，RSS 链接请填到订阅地址栏")
     if address(base).query or address(base).fragment:
         raise ValueError("主程序地址不能含查询参数或片段")
     return base, token
 
 
-def api_config():
-    base, token = credentials()
+def api_config(params):
+    base, token = credentials(params)
 
     def call(action, body):
         return request(base + "/api/media/resources/" + action, token=token, body=body)
@@ -258,9 +269,9 @@ def probe(params, url=None):
     start = time.monotonic()
     try:
         if url is None:
-            if not connected():
-                return {"status": "未配置", "detail": "仅查看订阅无需令牌。自动转存请先在「连接与帮助」查看配置步骤。", "ms": None}
-            base, token = credentials()
+            if not connected(params):
+                return {"status": "未配置", "detail": "仅查看订阅无需令牌。要自动转存，请在「实用工具 → OpenAPI」创建访问令牌，粘贴到「快速开始」。", "ms": None}
+            base, token = credentials(params)
             data = request(base + "/api/media/providers", token=token, timeout=8)
             if not isinstance(data, (dict, list)):
                 raise RuntimeError("接口响应格式异常，请核对 TgtoDrive 地址")
@@ -320,7 +331,7 @@ def execute(params, context, state):
         raise ValueError("全站订阅请先填写片名筛选，以免转存全部更新")
     if active and target == "none" and not shares:
         raise ValueError("请先选择离线目标或分享网盘")
-    call = api_config() if active else None
+    call = api_config(cfg) if active else None
     retry = cfg["retry"].strip()
     if retry and not re.fullmatch("[0-9a-f]{12}", retry):
         raise ValueError("请填写完整的 12 位待核对编号")
@@ -444,8 +455,8 @@ def execute(params, context, state):
     ui = [{"type": "heading", "text": summary}]
     if not active:
         hint = "预览不会下载。确认列表后，选择网盘并开启自动转存，再保存设置。"
-        if not connected():
-            hint = "预览不会下载。自动转存还需要配置本体连接，请查看「连接与帮助」。"
+        if not connected(cfg):
+            hint = "预览不会下载。要自动转存，请把「实用工具 → OpenAPI」创建的访问令牌粘贴到「快速开始」。"
         ui.append({"type":"text","text":hint})
     elif baseline:
         ui.append({"type":"text","text":f"已记下 {baseline} 个历史资源，之后只追新。需要旧集可到「筛选与补存」开启补存。"})
@@ -473,8 +484,9 @@ def uid(value):
     return hashlib.sha256(value.encode()).hexdigest()[:24]
 
 
-def connected():
-    return all(os.getenv(k, "").strip() for k in ("TGTO_OPENAPI_BASE_URL", "TGTO_OPENAPI_TOKEN"))
+def connected(params):
+    return bool((params.get("token") or "").strip()) or all(
+        os.getenv(k, "").strip() for k in ("TGTO_OPENAPI_BASE_URL", "TGTO_OPENAPI_TOKEN"))
 
 
 def channel(raw):
@@ -559,7 +571,7 @@ def dashboard(params, state):
     history = []
     for entry in state["history"][:20]:
         history.append({**entry, "sent":entry["sent"][:10]})
-    return dict(cards=cards, active=params.get("active",False), connected=connected(), diagnose=params.get("diagnose",False),
+    return dict(cards=cards, active=params.get("active",False), connected=connected(params), diagnose=params.get("diagnose",False),
                 target=params.get("target","none"), shares=params.get("shares",[]),
                 backfill=params.get("backfill",False), history=history)
 

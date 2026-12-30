@@ -59,7 +59,7 @@ function render(s){
  $('summary').textContent=enabled+' 个订阅启用 · 每 5 分钟检查';
  const targets=[...new Set([s.target,...s.shares].filter(k=>k!=='none').map(drive))];
  $('tip').textContent=!total?'先添加一个订阅':!enabled?'所有订阅已暂停':!s.active?'正在追更 · 仅查看更新':!s.connected?'自动转存需要连接 TgtoDrive':'自动转存已开启 · '+(targets.join(' / ')||'未选择网盘');
- $('hint').textContent=!total?'添加一次蜜柑个人 RSS，以后直接在蜜柑选番。也支持其他 RSS 和 Atom。':!enabled?'恢复订阅后会在下一轮继续检查。':!s.active?'想把资源保存到网盘？点击「转存设置」选择网盘并开启自动转存。':!s.connected?'尚未检测到本体地址或令牌，请先完成连接设置。':s.backfill?'正在补存订阅中仍可见的历史资源。':'首次只记录已有资源，之后有新资源再转存。';
+ $('hint').textContent=!total?'添加一次蜜柑个人 RSS，以后直接在蜜柑选番。也支持其他 RSS 和 Atom。':!enabled?'恢复订阅后会在下一轮继续检查。':!s.active?'点「转存设置」，填写 OpenAPI 令牌，选择网盘并开启自动转存。':!s.connected?'请在「实用工具 → OpenAPI」创建访问令牌，再到「转存设置」第一栏粘贴并保存。':s.backfill?'正在补存订阅中仍可见的历史资源。':'首次只记录已有资源，之后有新资源再转存。';
  if(s.diagnose){$('tip').textContent='仅测试连接 · 已暂停转存';$('hint').textContent='在「连接与帮助」关闭「仅测试连接」并保存，即可恢复正常检查。'}
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
  if(logs){
