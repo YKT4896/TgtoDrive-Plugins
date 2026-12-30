@@ -223,6 +223,42 @@ def numbers(values,offset):
     return {int(n)-offset for n in values if 1<=int(n)-offset<=999}
 
 
+class GapFormat(ValueError):
+    """只包含固定字段名，不带库存响应原文。"""
+
+
+def gap_row(data,season):
+    # TTD 8.11.1 的 /gaps 返回季数组，旧接口也可能直接返回单季对象。
+    if isinstance(data,dict) and "seasons" in data:data=data["seasons"]
+    if isinstance(data,list):
+        if len(data)==1 and isinstance(data[0],dict):return data[0]
+        rows=[r for r in data if isinstance(r,dict) and str(r.get("season",r.get("season_number")))==str(season)]
+        if len(rows)!=1:raise GapFormat("季数组未唯一匹配")
+        return rows[0]
+    if not isinstance(data,dict):raise GapFormat("单季数据类型异常")
+    return data
+
+
+def gap_numbers(row,offset,summary=False):
+    result=[]
+    for field in ("present","missing"):
+        values=row.get(field,row.get(field+"_episodes"))
+        if values is None and field=="missing" and not summary and not row.get("missing_count"):
+            result.append(None)
+            continue
+        try:
+            parsed=numbers(values,offset)
+        except (ValueError,TypeError):
+            raise GapFormat(field+" 集号列表异常") from None
+        count=row.get(field+"_count")
+        if summary or count is not None:
+            if type(count)!=int or count!=len(set(map(int,values))):
+                raise GapFormat(field+" 数量不符或列表截断")
+        result.append(parsed)
+    if summary and result[0]&result[1]:raise GapFormat("详情集号冲突")
+    return result
+
+
 def official(detail,season,offset,token):
     comparison=detail.get("comparison") or {}
     if comparison.get("state")!="success" or comparison.get("inventory_token",token)!=token:
@@ -308,7 +344,8 @@ def remember_stock(x):
 def diagnosis(stage,exc):
     # 只输出固定标签和状态码，不回显异常中的地址、令牌或响应内容。
     http=re.search(r"HTTP ([1-5][0-9]{2})",str(exc))
-    if http:reason="HTTP "+http[1]
+    if isinstance(exc,GapFormat):reason=str(exc)
+    elif http:reason="HTTP "+http[1]
     elif isinstance(exc,TimeoutError) or "超时" in str(exc) or "时间不足" in str(exc):reason="读取超时"
     elif "4 MiB" in str(exc):reason="响应超过 4 MiB"
     elif isinstance(exc,(RuntimeError,OSError)):reason="接口未返回有效结果"
@@ -431,26 +468,43 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                         x["stock_summary"]=dict(key=identity(x),count=count,at=ts,server=sid)
                 stage=f"S{season:02} 季集缺号"
                 try:
-                    gaps=get(root+"/gaps?"+urlencode(args))
-                    if gaps.get("error") or gaps.get("code")=="SELECTION_CHANGED" or gaps.get("inventory_token",token)!=token:return invalidate(changed)
-                    if str(gaps.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
-                    if str(gaps.get("season",season))!=str(season):raise ValueError()
-                    for name in ("present","missing"):
-                        if name not in gaps and name+"_episodes" in gaps:gaps[name]=gaps[name+"_episodes"]
-                    if "present" not in gaps:
-                        stage+="（缺 present）"
-                        raise KeyError("present")
-                    present=numbers(gaps.get("present"),offset)
-                    local=numbers(gaps.get("missing",[]),offset)
+                    def compatible(obj):
+                        return (not obj.get("error") and not obj.get("indexing") and obj.get("code")!="SELECTION_CHANGED"
+                                and obj.get("inventory_token",token)==token and str(obj.get("key",row["key"]))==str(row["key"]))
+                    data=get(root+"/gaps?"+urlencode(args))
+                    if isinstance(data,dict) and not compatible(data):return invalidate(changed)
+                    detail=None
+                    try:
+                        gaps=gap_row(data,season)
+                        if not compatible(gaps):return invalidate(changed)
+                        if str(gaps.get("season",gaps.get("season_number",season)))!=str(season):
+                            raise GapFormat("季号不一致")
+                        present,local=gap_numbers(gaps,offset)
+                        if local is None and row.get("counts",{}).get(str(season)) is not None:
+                            raise GapFormat("缺少 missing 列表")
+                    except GapFormat as exc:
+                        if time.monotonic()>=deadline:raise
+                        stage+=f"（{exc}） · 详情复核"
+                        detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
+                        if not compatible(detail):return invalidate(changed)
+                        if detail.get("inventory_token")!=token:raise GapFormat("详情缺少库存版本")
+                        gaps=gap_row(detail.get("seasons"),season)
+                        if not compatible(gaps):return invalidate(changed)
+                        if str(gaps.get("season",gaps.get("season_number")))!=str(season):raise GapFormat("季号不一致")
+                        present,local=gap_numbers(gaps,offset,summary=True)
+                    known=local is not None
+                    local=local or set()
                     extra=set()
                     checked=0
                     status=row.get("status")
                     blocked=bool(row.get("manually_completed") or row.get("protected") or row.get("is_protected"))
+                    if detail is not None:
+                        blocked=blocked or bool(detail.get("manually_completed") or detail.get("protected") or detail.get("is_protected"))
                     if not blocked and (status=="official_missing" or row.get("compared")):
                         if time.monotonic()>=deadline:return pending("仅核对部分库存，等待官方已播对照")
                         stage="已播对照详情"
-                        detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
-                        if detail.get("error") or detail.get("code")=="SELECTION_CHANGED" or detail.get("inventory_token",token)!=token:return invalidate(changed)
+                        if detail is None:detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
+                        if not compatible(detail):return invalidate(changed)
                         if str(detail.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
                         blocked=bool(detail.get("manually_completed") or detail.get("protected") or detail.get("is_protected"))
                         extra,checked=official(detail,season,offset,token)
@@ -460,15 +514,15 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                         x["stock_reason"]="本季暂无入库集号"
                         continue
                     if not present:local=set()
-                    if "missing" not in gaps and not extra:unknown+=1
+                    if not known and not extra:unknown+=1
                     x.update(stock_server=sid,stock_key=identity(x),synced=ts,stock_ok=True,stock_generation=cache["at"],
                              inventory=sorted(present),inventory_time=time.time(),stock_missing=sorted(local-present),
                              official_missing=sorted(extra-present),comparison_at=checked,stock_block=blocked,
-                             stock_reason="库存已保护或手动完结" if blocked else "缺号字段待核实" if "missing" not in gaps and not extra else "")
+                             stock_reason="库存已保护或手动完结" if blocked else "缺号字段待核实" if not known and not extra else "")
                     matched+=1
                     x.pop("last_stock",None)
                     x.pop("stock_summary",None)
-                    if "missing" not in gaps:summary()
+                    if not known:summary()
                 except ERRORS+(OSError,) as exc:
                     clear(x)
                     summary()

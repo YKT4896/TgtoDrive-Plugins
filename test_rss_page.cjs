@@ -150,7 +150,27 @@ if(process.env.RSS_STOCK_UI){
  await click('同步订阅');
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
  assert(await page.evaluate(()=>order.includes('verify_stock')&&order.indexOf('verify_stock')<order.indexOf('scan')));
- await page.evaluate(()=>{Object.assign(window.demo.wall[0],{latest:5,verified:true,stockRequired:true,library:[1,3],inventory:[1,3],stockGaps:[2,4,5],gaps:[2,4,5],feeds:['example'],confirmed:[1,3],synced:Date.now()/1000});document.querySelector('#refresh').onclick()});
+ await page.evaluate(()=>{
+  const gaps=Array.from({length:11},(_,i)=>i+1);
+  Object.assign(window.demo.wall[0],{name:'FX战士久留美',latest:12,verified:true,stockRequired:true,library:[12],inventory:[12],stockGaps:gaps,gaps,available:[],sent:[],confirmed:[12],feeds:['example']});
+  document.querySelector('#refresh').onclick()
+ });
+ await page.locator('.cover').getByText(/已入库 1 集.*缺 11 集/).waitFor();
+ await page.locator('.cover').click();
+ await page.getByLabel('第 12 集 已入库',{exact:true}).waitFor();
+ assert.strictEqual(await page.locator('.episodeGrid button').filter({hasText:'库存缺集'}).count(),11);
+ assert.deepStrictEqual(await page.locator('.stats b').allTextContents(),['1','11','0','0']);
+ assert(await page.evaluate(()=>document.querySelector('#panel').scrollWidth<=document.querySelector('#panel').clientWidth));
+ await click('关闭面板');
+ await page.evaluate(()=>{
+  Object.assign(window.demo.wall[0],{verified:false,summaryMissing:11,previousStock:{count:1},library:[],confirmed:[],gaps:[]});
+  document.querySelector('#refresh').onclick()
+ });
+ await page.locator('.cover').getByText(/上次确认已入库 1 集/).waitFor();
+ await page.locator('.cover').click();
+ assert.deepStrictEqual(await page.locator('.stats b').allTextContents(),['—','11','0','—']);
+ await click('关闭面板');
+ await page.evaluate(()=>{delete window.demo.wall[0].summaryMissing;delete window.demo.wall[0].previousStock;Object.assign(window.demo.wall[0],{available:[2],latest:5,verified:true,stockRequired:true,library:[1,3],inventory:[1,3],stockGaps:[2,4,5],gaps:[2,4,5],feeds:['example'],confirmed:[1,3],synced:Date.now()/1000});document.querySelector('#refresh').onclick()});
  await page.locator('.cover').click();
  await page.getByText(/中间缺集 2/).first().waitFor();
  await page.locator('#panel').getByRole('button',{name:'核对库存',exact:true}).click();

@@ -39,6 +39,50 @@ class Verification(unittest.TestCase):
         self.assertIn("链接重复",stats["notes"][-1])
         self.assertEqual(p.feed_stats(items,None,items[1:])["filtered"],1)
 
+    def test_stock_ttd_8111(self):
+        self.show.update(name="FX战士久留美",latest=12)
+        def get(path):
+            if "/gaps?" in path:return [dict(season=1,present=[12],missing=list(range(1,12)),present_count=1,missing_count=11)]
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        wall=p.wall(self.state,{},self.ctx)[0]
+        self.assertTrue(wall["verified"])
+        self.assertEqual(wall["confirmed"],[12])
+        self.assertEqual(wall["stockGaps"],list(range(1,12)))
+        self.assertFalse(p.auto_fill(self.show,{}))
+        self.assertTrue(p.auto_fill(self.show,dict(auto_fill=True),1))
+        self.assertNotIn(12,follow.missing(self.show))
+
+    def test_stock_detail_guard(self):
+        season=dict(season=1,present_count=1,present=[12],missing_count=11,missing=list(range(1,12)))
+        detail=dict(key="tv:42",inventory_token=["x"],seasons=[season])
+        def get(path):
+            if "/gaps?" in path:return [dict(season=1,present="private",missing=[1])]
+            if "/detail?" in path:return detail
+            return self.get(path)
+        def check():return follow.inventory(get,[self.show],time.monotonic()+5)
+        check()
+        self.assertEqual(follow.missing(self.show),set(range(1,12)))
+        season["missing_count"]=40
+        msg=check()
+        self.assertNotIn("private",msg)
+        self.assertIn("missing",msg)
+        self.assertFalse(follow.verified(self.show))
+        self.assertEqual(p.wall(self.state,{},self.ctx)[0]["previousStock"]["count"],1)
+        season["missing_count"]=11
+        detail["inventory_token"]=["new"]
+        self.assertIn("库存已变化",check())
+        self.assertFalse(follow.missing(self.show))
+
+    def test_stock_season_array(self):
+        data=[dict(season=2,present=[3],missing=[1,2]),dict(season=1,present=[1,3],missing=[2])]
+        def get(path):return data if "/gaps?" in path else self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertEqual(follow.missing(self.show),{2})
+        data[1]["inventory_token"]=["wrong"]
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertFalse(follow.verified(self.show))
+
     def test_stock_counts_not_candidates(self):
         self.show.update(owned=[1],ignored=[2],latest=12)
         def get(path):

@@ -956,7 +956,7 @@ function editRules(c){
  },'primary')
 }
 function inventoryLine(x){
- if(Number.isInteger(x.summaryMissing))return 'TTD 库存摘要 · S'+String(x.target_season||x.season).padStart(2,'0')+' 缺 '+x.summaryMissing+' 集 · 集号未核实';
+ if(Number.isInteger(x.summaryMissing))return 'TTD 库存摘要 · S'+String(x.target_season||x.season).padStart(2,'0')+' 缺 '+x.summaryMissing+' 集 · 集号未核实'+(x.previousStock?' · 上次确认已入库 '+x.previousStock.count+' 集':'');
  const old=x.previousStock;
  if(!x.verified&&!old)return x.stock_reason||'库存尚未核实';
  const gaps=x.verified?x.stockGaps||[]:old.missing;
@@ -1054,13 +1054,18 @@ function editSeason(x){
  if(safePoster(x.poster)&&!brokenImages.has(x.id)){
   const img=el(art,'img');img.alt='';img.referrerPolicy='no-referrer';img.onerror=()=>img.remove();img.src=x.poster
  }
- const info=el(top,'div'),latest=Math.max(x.latest||0,x.aired||0),total=Math.min(999,Math.max(latest,x.total||0,...(x.owned||[]),...(x.gaps||[]),...(x.library||[])));
+ const info=el(top,'div'),latest=Math.max(x.latest||0,x.aired||0),total=Math.min(999,Math.max(latest,x.total||0,...(x.owned||[]),...(x.gaps||[]),...(x.verified?x.stockGaps||[]:[]),...(x.library||[])));
  el(info,'small','第 '+x.season+' 季 · '+(x.stopped?'已停追':x.ended?'已完结':'追更中')+' · '+(latest?'更新至第 '+latest+' 集':'等待更新'),'ok');
  el(info,'h2',x.name);
  if(x.source_off)note('来源已暂停或移除。请在我的订阅中恢复，或到发现番剧重新追番。',info);
  const owned=x.confirmed||x.owned||[],available=x.available||[],inFlight=new Set([...(x.sent||[]),...(x.processing||[]),...(x.downloaded||[]),...(x.pending_check||[])].filter(i=>!owned.includes(i)));
  const stats=el(info,'div','','stats');
- for(const [v,t] of [[owned.length,'已拥有'],[inFlight.size,'处理中或待核实'],[available.length,'可补集']]){const a=el(stats,'div');el(a,'b',String(v));el(a,'span',t)}
+ const uncertain=x.stockRequired&&!x.verified;
+ const gapCount=x.verified&&x.stock_reason!=='缺号字段待核实'?(x.stockGaps||[]).length:x.summaryMissing;
+ const metrics=[[uncertain&&!owned.length?'—':owned.length,uncertain&&owned.length?'手动拥有':'已拥有']];
+ if(x.stockRequired)metrics.push([gapCount??'—','库存缺集']);
+ metrics.push([inFlight.size,'处理中或待核实'],[uncertain?'—':available.length,'可补集']);
+ for(const [v,t] of metrics){const a=el(stats,'div');el(a,'b',String(v));el(a,'span',t)}
  const progress=el(info,'progress');if(x.stockRequired&&!x.verified){progress.hidden=!owned.length;note('尚未核实 Emby 库存，自动补旧集已暂缓。',info)}progress.max=total||1;progress.value=owned.length;progress.setAttribute('aria-label','已拥有集数');
  if(x.stockRequired)note(inventoryLine(x),info);
  const stocked=x.library||[],first=stocked[0],last=stocked[stocked.length-1];
@@ -1142,6 +1147,7 @@ function editSeason(x){
    if(x.processing?.includes(i))return ['blue','处理中'];
    if(inFlight.has(i))return ['wait','已提交待核实'];
    if(available.includes(i))return ['ready','可补集'];
+   if(x.verified&&x.stockGaps?.includes(i))return ['wait','库存缺集'];
    if(i>latest&&!x.ended)return ['idle','待更新'];
    if(x.stockRequired&&!x.verified)return ['wait','库存待核实'];
    return ['idle','暂无合适资源']
@@ -1329,7 +1335,7 @@ function renderWall(list){
   el(a,'strong',x.name);el(a,'small',Math.max(x.latest,x.aired||0)?'更新至 '+Math.max(x.latest,x.aired||0)+(x.total?' / '+x.total:'')+' 集':'等待资源');
   const bar=el(a,'progress');bar.max=Math.max(1,x.latest,x.aired||0,x.ended?x.total||0:0);if(x.verified)bar.max=Math.max(bar.max,...(x.inventory||[]),...(x.stockGaps||[]));bar.value=((x.verified?x.inventory:x.confirmed)||[]).filter(ep=>ep<=bar.max).length;bar.setAttribute('aria-label','已核实拥有集数');
   const busy=new Set([...(x.unconfirmed||[]),...(x.processing||[]),...(x.downloaded||[])]);
-  if(x.stockRequired&&x.verified)el(a,'small',inventoryLine(x));
+  if(x.stockRequired&&(x.verified||Number.isInteger(x.summaryMissing)||x.previousStock))el(a,'small',inventoryLine(x));
   if(busy.size)el(a,'small','转存任务 · '+busy.size+' 集处理中或待确认');
   const issues=Object.keys(x.issues||{}).length+(x.pending_check?.length||0);
   const badge=x.rangeHold?'待确认范围':x.ambiguous?.length?'待确认集号':issues?issues+' 集需处理':x.stale?'待重新检查':x.available.length?'可补 '+x.available.length+' 集':x.complete?'已收齐':x.gaps.length?'待找资源':'';
