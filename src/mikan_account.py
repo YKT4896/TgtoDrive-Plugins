@@ -68,14 +68,25 @@ def cabinet(context, token):
 
 
 def read(session,path,**kwargs):
-    try:
-        response=session.request("POST" if kwargs else "GET",ROOT+path,allow_redirects=False,timeout=4,**kwargs)
-    except Exception as exc:
-        reason={"ProxyError":"代理连接失败","SSLError":"安全证书或 TLS 连接异常",
-                "ReadTimeout":"读取超时","ConnectTimeout":"连接超时","Timeout":"请求超时",
-                "ConnectionError":"网络连接失败"}.get(type(exc).__name__,"请求未完成")
-        step="读取订阅名单" if "CoverFlow" in path else "提交登录" if kwargs else "读取账号页"
-        raise Problem(f"蜜柑{step}时{reason}，请稍后重试") from None
+    deadline=getattr(session,"rss_deadline",time.monotonic()+10)
+    step="读取季度名单" if "CoverFlow" in path else "提交登录" if kwargs else "读取账号页"
+    for attempt in range(2):
+        left=deadline-time.monotonic()
+        if left<0.6:raise Problem(f"蜜柑{step}时间不足，请稍后继续")
+        try:
+            from urllib3.util import Timeout
+            response=session.request("POST" if kwargs else "GET",ROOT+path,allow_redirects=False,
+                                     timeout=Timeout(total=left,connect=min(6,left),read=min(7,left)),**kwargs)
+            if not kwargs and not attempt and response.status_code in (502,503,504):continue
+            break
+        except Exception as exc:
+            name=type(exc).__name__
+            if not kwargs and not attempt and name in ("ConnectTimeout","ReadTimeout","ConnectionError","Timeout") and deadline-time.monotonic()>1:
+                continue
+            reason={"ProxyError":"代理连接失败","SSLError":"安全证书或 TLS 连接异常",
+                    "ReadTimeout":"读取超时","ConnectTimeout":"连接超时","Timeout":"请求超时",
+                    "ConnectionError":"网络连接失败"}.get(name,"请求未完成")
+            raise Problem(f"蜜柑{step}时{reason}。请测试账号页并核对订阅代理") from None
     if kwargs and response.status_code in (302,303):
         return ""
     if response.status_code!=200 or len(response.content)>6000000:
@@ -94,7 +105,12 @@ def save(path,key,data):
 def client(proxy):
     import requests
     session=requests.Session()
+    # 只读取本站适用的代理，避免自动附带 .netrc 登录信息。
     session.trust_env=False
+    session.rss_deadline=time.monotonic()+10
+    if not proxy:
+        env=requests.utils.get_environ_proxies(ROOT)
+        proxy=env.get("https") or env.get("all")
     if proxy:
         session.proxies={"https":proxy}
     return session
@@ -190,12 +206,9 @@ def sync(context,token,proxy,feed,previous,login=None,background=False):
         # 首次覆盖当季，后续轮转历史季度。空季度必须带明确的空状态。
         targets=[focus]
         other=[v for v in periods if v not in targets]
-        if other:
-            targets.extend(other[(cursor+i)%len(other)] for i in range(min(len(other),6) if background else 0))
-        start=time.monotonic()
+        if other and background:
+            targets=[other[cursor%len(other)]] if previous.get("last_focus",0)>time.time()-7200 else [focus]
         for period in targets:
-            if period!=focus and time.monotonic()-start>(24 if background else 3):
-                break
             raw=read(session,"/Home/BangumiCoverFlow?year="+period[:4]+"&seasonStr="+period[4:])
             page=Page(raw)
             if not page.cards and "no-subscribe-bangumi" not in raw:
@@ -204,5 +217,5 @@ def sync(context,token,proxy,feed,previous,login=None,background=False):
             if period in other:
                 cursor+=1
         save(path,key,session.cookies.get_dict())
-        return dict(windows=windows,cursor=cursor,at=time.time(),total=len(periods),error="",
+        return dict(windows=windows,cursor=cursor,at=time.time(),last_focus=time.time() if focus in targets else previous.get("last_focus",0),total=len(periods),error="",
                     entries={k:v for w in windows.values() for k,v in w.items()})

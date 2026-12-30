@@ -49,6 +49,43 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='remove')s.cards=[];
  return s;
 }}});
+if(width===360){
+ const busy=await b.newPage({viewport:{width,height:780}});
+ busy.on('pageerror',e=>errors.push(e.message));
+ await busy.setContent(await page.content());
+ await busy.evaluate(()=>{
+  window.calls=0;
+  window.TTD={root:document.querySelector('#app'),theme:'light',onThemeChange(){},notify(){},
+   async getState(){return {wall:[['上次的番剧',1,4]],total:1,at:Date.now()/1000}},
+   async call(a){
+    if(a==='libraries')return {servers:[]};
+    if(a==='mikan_probe')return {text:'登录表单可访问'};
+    if(a==='account_prepare')return {nonce:'test'};
+    if(a==='account_login'){window.posts=(window.posts||0)+1;return {posted:true}}
+    if(a==='account_verify')return {fid:'one'};
+    if(a==='account_sync'&&!window.synced){window.synced=true;return {problem:'模拟同步超时'}}
+    if(a==='status'&&++window.calls===1)throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'});
+    return {cards:[],history:[],shares:[],target:'none',wall:[],connected:true}
+   }}
+ });
+ await busy.addScriptTag({content:read('page.js')});
+ await busy.getByText('上次的番剧').waitFor({timeout:1200});
+ assert(await busy.locator('#stockCheck').isDisabled());
+ assert.strictEqual(await busy.textContent('#error'),'');
+ await busy.waitForFunction(()=>window.calls===2,null,{timeout:4500});
+ await busy.locator('#extras summary').click();
+ await busy.locator('#stockCheck').click();
+ await busy.getByText(/影视发现 → 库存管理 → 添加服务器/).last().waitFor({timeout:2500});
+ await busy.locator('#panelClose').click();
+ await busy.locator('#connectMikan').click();
+ await busy.getByText('测试账号页',{exact:true}).click();
+ await busy.getByText('登录表单可访问',{exact:true}).waitFor({timeout:2000});
+ await busy.getByText('连接并同步',{exact:true}).click();
+ await busy.getByText('重试同步',{exact:true}).click({timeout:2000});
+ await busy.locator('#panel').waitFor({state:'hidden',timeout:2000});
+ assert.strictEqual(await busy.evaluate(()=>window.posts),1);
+ await busy.close();
+}
 await page.addScriptTag({content:read('page.js')});
 await page.locator('.ghost').first().waitFor();
 assert((await page.textContent('#activity')).includes('正在加载'));

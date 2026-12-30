@@ -22,6 +22,7 @@ import ssl
 import time
 import xml.etree.ElementTree as ET
 from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, parse_qs
@@ -79,6 +80,7 @@ def personal(url):
     return u.hostname in MIKAN and u.path.lower().rstrip("/") == "/rss/mybangumi"
 
 
+_batch_deadline=ContextVar("batch_deadline",default=None)
 _page_deadline=None
 
 
@@ -88,14 +90,20 @@ def request(url, proxy="", token="", body=None, timeout=None):
         if left<0.4:
             raise RuntimeError("页面检查时间不足，请到插件设置运行完整检查")
         timeout=min(timeout or 6,left)
+    budget=_batch_deadline.get()
+    if budget is not None and (body is None or url.endswith(("/resources/preview","/resources/search"))):
+        left=budget-time.monotonic()
+        if left<0.4:raise RuntimeError("本批读取时间不足，等待下次检查")
+        timeout=min(timeout or 6,left)
     proxies = {}
     if not token:
         if proxy:
             proxies = {"http": proxy, "https": proxy}
         elif urlsplit(url).hostname in MIKAN:
-            proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
+            env=getproxies_environment()
+            proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.5", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.7", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -311,6 +319,9 @@ def checked_proxy(params):
                     params["_route"]="代理格式不支持，使用容器网络"
         except follow.ERRORS:
             params["_route"]="未读取到 TTD 代理，使用容器网络"
+    if not params["_proxy"]:
+        env=getproxies_environment()
+        params["_route"]="容器环境代理（按域名排除）" if env.get("https") or env.get("all") else "容器直连（没有可用的 TTD 代理）"
     return params["_proxy"]
 
 
@@ -598,7 +609,7 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
         if not show or show.get("alias") or (cfg.get("_season") and sid!=cfg["_season"]) or not (auto_fill(show,cfg) or sid in wanted):
             continue
         progress=series.progress(show,done.get(sid,set()))
-        gaps=set(progress["gaps"])-visible[sid]
+        gaps=(follow.missing(show) if cfg.get("inventory",True) else set(progress["gaps"]))-visible[sid]
         if not gaps or progress["stopped"] or time.monotonic()>=deadline:
             continue
         show["checked_history"]=time.time()
@@ -661,6 +672,11 @@ def defaults():
     return cfg
 
 
+def check_inventory(get,state,deadline,force=False):
+    return follow.inventory(get,list(state.get("series",{}).values()),deadline,state.get("library",""),
+                            state.setdefault("inventory_cache",{}),force)
+
+
 def execute(params, context, state):
     cfg = defaults()
     cfg.update(params)
@@ -675,6 +691,8 @@ def execute(params, context, state):
     focused = cfg.get("_season")
     if single:
         feeds = [f for f in feeds if uid(f)==single]
+    if cfg.get("_batch_feed"):
+        feeds=[f for f in feeds if uid(f)==cfg["_batch_feed"]]
     if not feeds and active and not state["sources"]:
         raise ValueError("请先添加 RSS 或 Atom 订阅")
     if not feeds:
@@ -706,6 +724,7 @@ def execute(params, context, state):
     if retry and not re.fullmatch("[0-9a-f]{12}", retry):
         raise ValueError("请填写完整的 12 位待核对编号")
     deadline = _page_deadline-1 if _page_deadline is not None else time.monotonic()+min(235,params.get("_budget",235))
+    if _batch_deadline.get() is not None:deadline=min(deadline,_batch_deadline.get())
     rows, errors, scopes = [], [], []
     choices, records, scope_rules, key_titles = {}, [], {}, {}
     shows = state.setdefault("series", {})
@@ -720,6 +739,7 @@ def execute(params, context, state):
     ledger=reconcile.tasks(context)
     failed_tasks={jid:t for jid,t in ledger.items() if t["phase"] in reconcile.FAILED}
     cfg["_inflight"]={reconcile.position(t,shows) for t in ledger.values() if t["phase"] not in reconcile.TERMINAL|{"已入库"}}
+    cfg["_waiting"]={reconcile.position(t,shows) for t in ledger.values() if t["phase"] not in reconcile.TERMINAL}
     cfg["_failed"]=failed_tasks
     failed_eps={reconcile.position(t,shows) for t in failed_tasks.values()}
     strategies=follow.strategies(media_get(cfg,3)) if active else {}
@@ -727,14 +747,14 @@ def execute(params, context, state):
         state["strategy"]=list(strategies)
     for x in shows.values():
         x["auto_stop"]=cfg["auto_stop"]
-        if not cfg["inventory"] or time.time()-x.get("inventory_time",0)>21600:
+        if not cfg["inventory"] or not follow.verified(x):
             x.pop("inventory",None)
     if (not single or active) and cfg["inventory"] and connected(cfg) and any(x.get("tmdb") for x in shows.values()):
-        state["stock"]=follow.inventory(media_get(cfg,3),list(shows.values()),min(deadline-3,time.monotonic()+14),state.get("library",""))
+        state["stock"]=check_inventory(media_get(cfg,3),state,min(deadline-3,time.monotonic()+5))
     elif not cfg["inventory"]:
         state["stock"]="已关闭"
     state["route"]=cfg["_route"]
-    state["versions"]={} if not single else state.get("versions",{})
+    state["versions"]={} if not single and not cfg.get("_batch_feed") else state.get("versions",{})
     picks=state.setdefault("picks",{})
     extra_deadline=min(deadline-4,time.monotonic()+(80 if not single else 22))
     def log(title, reason):
@@ -1012,7 +1032,7 @@ def execute(params, context, state):
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
         submitted = []
         if not single and cfg["metadata"]:
-            enrich(state,cfg,min(deadline-15,time.monotonic()+32))
+            enrich(state,cfg,min(deadline-5,time.monotonic()+2) if cfg.get("_batch_feed") else min(deadline-15,time.monotonic()+32))
         merge_mikan_titles(shows)
         for sid in list(state["versions"]):
             dest=shows.get(sid,{}).get("alias")
@@ -1042,13 +1062,16 @@ def execute(params, context, state):
             if focused:
                 candidates=[row for row in candidates if belongs(row[1])]
             if cfg["inventory"] and any(x.get("tmdb") and not x.get("inventory_time") for x in shows.values()) and time.monotonic()<deadline-20:
-                state["stock"]=follow.inventory(media_get(cfg,3),list(shows.values()),time.monotonic()+10,state.get("library",""))
+                state["stock"]=check_inventory(media_get(cfg,3),state,time.monotonic()+6)
             by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db,cfg,picks,wanted)
             attempted=set()
             fills=0
             client=None
             for jid, title, kind, link, category, upgraded, why in jobs:
+                if cfg.get("_batch_feed") and (accepted>=3 or time.monotonic()>deadline-3):
+                    state["continue_queue"]=True
+                    break
                 if control.blocked(context):break
                 if time.monotonic() >= deadline-(2 if single else 0):
                     if not single: state["continue_queue"]=True
@@ -1291,7 +1314,7 @@ def sync_account(state,params,context,fid,login=None,background=False):
         if login is None:
             previous["error"]=msg
         raise RuntimeError(msg) from None
-    result["fid"]=fid
+    result.update(fid=fid,attempt=time.time())
     known=state.setdefault("series",{})
     for mid,card in result["entries"].items():
         sid=next((k for k,v in known.items() if v.get("bangumi")==mid and not v.get("alias")),None)
@@ -1518,6 +1541,7 @@ def run(params,context):
             control.status(context,"resume")
             state=load_state(context)
             state.pop("continue_queue",None)
+            state.pop("feed_queue",None)
             state.pop("next_attempt",None)
             state.update(last_interval=interval(params),last_tick=int((time.time()+28800)//(interval(params)*3600)))
             save_state(state,context)
@@ -1531,23 +1555,26 @@ def run(params,context):
 
 
 def run_cycle(params,context):
-    started=time.monotonic()
     if params.get("_only") or params.get("diagnose"):
         return full_run(params,context)
     # 本体不区分定时心跳和手动运行。侧栏的立即检查始终绕过此门控。
     p=effective(params,context)
     state=load_state(context)
-    summary="暂无待移交任务"
-    try:
-        if task_check(context,state,p):
-            summary="已检查 115 下载和整理进度"
-            state.pop("poll_error",None)
-    except Exception:
-        summary=state["poll_error"]="115 暂存检查失败，请核对授权"
-    if state.get("poll_error") or summary=="已检查 115 下载和整理进度":
-        save_state(state,context)
+    def idle(text):
+        return dict(accepted=0,ui=[dict(type="text",text=text)])
+    hours=interval(p)
+    now=time.time()
+    tick=int((now+28800)//(hours*3600))
+    fresh=state.get("last_interval",6)!=hours or state.get("last_tick")!=tick
+    feeds=[uid(f) for f in combined(p,state)]
     binding=state.get("binding",{})
-    if binding.get("fid") in {uid(f) for f in combined(p,state)} and time.time()-binding.get("attempt",0)>=1800:
+    # 轮转维护和订阅，每次唤醒仅执行一类网络任务。
+    queue=[fid for fid in state.get("feed_queue",[]) if fid in feeds]
+    retry=state.get("next_attempt",0)
+    scan=fresh or queue or state.get("continue_queue") or (retry and retry<=now)
+    maintenance=not scan or (not fresh and state.get("last_work")=="scan")
+    syncing=len(binding.get("windows",{}))<binding.get("total",0) and not binding.get("error")
+    if maintenance and binding.get("fid") in feeds and now-binding.get("attempt",0)>=(360 if syncing else 1800):
         try:
             sync_account(state,p,context,binding["fid"],background=True)
             if set(state["binding"]["entries"])!=set(binding.get("entries",{})):
@@ -1555,20 +1582,41 @@ def run_cycle(params,context):
         except (ValueError,RuntimeError) as exc:
             binding["error"]=str(exc)[:140]
         state["binding"]["attempt"]=time.time()
+        state["last_work"]="account"
         save_state(state,context)
-    hours=interval(p)
-    tick=int((time.time()+28800)//(hours*3600))
-    next_attempt=state.get("next_attempt",0)
-    if state.get("last_interval",6)==hours and state.get("last_tick")==tick and not state.get("continue_queue") and not (next_attempt and next_attempt<=time.time()):
-        return dict(ui=[dict(type="text",text=summary+f"，每 {hours} 小时检查订阅，立即执行请到追更墙。")],accepted=0)
-    state["last_interval"]=hours
-    state["last_tick"]=tick
-    state.pop("next_attempt",None)
+        return idle(state["binding"].get("error") or "已核对蜜柑订阅")
+    if maintenance and (Path(context["data_dir"])/"handoff.sqlite3").exists():
+        try:
+            worked=task_check(context,state,p)
+            state.pop("poll_error",None)
+        except Exception:
+            worked=True
+            state["poll_error"]="115 暂存检查失败，请核对授权"
+        if worked:
+            state["last_work"]="handoff"
+            save_state(state,context)
+            return idle(state.get("poll_error") or "已分批核对下载与移交")
+    if not scan:return idle(f"暂无到期任务，每 {hours} 小时检查订阅")
+    if len(feeds)>20:raise ValueError("请填写 1–20 个 RSS 或蜜柑单番地址")
+    if fresh or not queue:queue=list(dict.fromkeys(queue+feeds))
+    current=queue.pop(0) if queue else ""
+    state.update(last_interval=hours,last_tick=tick,last_work="scan",feed_queue=queue)
+    if not retry or retry<=now or fresh:state.pop("next_attempt",None)
     state.pop("continue_queue",None)
     save_state(state,context)
     try:
-        if control.blocked(context):return dict(accepted=0,ui=[dict(type="text",text="已暂停")])
-        return full_run(dict(params,_budget=max(25,int(started+250-time.monotonic()))),context)
+        if control.blocked(context):return idle("已暂停")
+        token=_batch_deadline.set(time.monotonic()+12)
+        try:
+            result=full_run(dict(params,_budget=12,_batch_feed=current),context)
+        finally:
+            _batch_deadline.reset(token)
+        latest=load_state(context)
+        if current and (latest.pop("continue_queue",False) or (p.get("inventory",True) and latest.get("inventory_cache",{}).get("pending"))):
+            if current not in queue:queue.append(current)
+            latest["feed_queue"]=queue
+            save_state(latest,context)
+        return result
     except (RuntimeError,ValueError):
         failed=load_state(context)
         failed["next_attempt"]=time.time()+900
@@ -1674,8 +1722,9 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     a=state.get("binding",{})
     account_ids={v.get("sid") for v in a.get("entries",{}).values()}-{None}
     recent=set(state["checks"].get(a.get("fid"),{}).get("episodes",{}))
-    binding=dict(at=a.get("at"),mapped=len(account_ids),recent=len(account_ids&recent),id=a.get("fid",""),count=len(a.get("entries",{})),error=a.get("error",""),scanned=len(a.get("windows",{})),total=a.get("total",0))
-    return dict(template=state.get('template'),todayCount=todayCount,stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),binding=binding,control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+    additional=[v.get("name","")[:120] for v in a.get("entries",{}).values() if v.get("sid") not in recent]
+    binding=dict(additional=additional[:30],at=a.get("at"),mapped=len(account_ids),recent=len(account_ids&recent),id=a.get("fid",""),count=len(a.get("entries",{})),error=a.get("error",""),scanned=len(a.get("windows",{})),total=a.get("total",0))
+    return dict(lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),binding=binding,control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -1721,7 +1770,7 @@ def task_check(context,state,params,force=False,advance=True):
     reconcile.sync_failures(context)
     if not due and not (pending and advance):
         return False
-    deadline=time.monotonic()+(8 if force else 40)
+    deadline=time.monotonic()+(7 if force else 6)
     c=cloud(params)
     if advance and pending:
         staging.poll(c,context,deadline,preflight(params,state))
@@ -1800,22 +1849,38 @@ def handle_page_action(action, payload, context):
 def page_action(action,payload,context):
     state = load_state(context)
     params = effective(context["params"], context)
+    if action=="mikan_probe":
+        proxy=checked_proxy(params)
+        try:
+            with mikan_account.client(proxy) as session:
+                page=mikan_account.Page(mikan_account.read(session,"/Home/MyBangumi"))
+            text="登录表单可访问" if page.csrf else "账号页可访问，未识别登录表单，请检查网站验证"
+        except (ImportError,mikan_account.Problem) as exc:
+            text="容器缺少 requests" if isinstance(exc,ImportError) else str(exc)
+        return dict(text=params["_route"]+" · "+text)
     if action.startswith("account_") or action in ("folders","stage_default","stage_verify","stage_on","stage_off","stage_poll","task_list","task_check","task_change"):
         return safe_action(action,payload,context,state,params)
     if action=="libraries":
-        return dict(selected=state.get("library",""),servers=[dict(id=follow.server_id(r),name=str(r.get("name") or "Emby "+follow.server_id(r))[:60]) for r in follow.servers(media_get(params))])
+        try:rows=follow.servers(media_get(params))
+        except follow.ERRORS+(OSError,):return dict(problem="TTD 库存接口不可用或响应格式无法识别，请检查 OpenAPI 权限及库存服务")
+        return dict(selected=state.get("library",""),servers=[dict(id=follow.server_id(r),name=str(r.get("name") or "Emby "+follow.server_id(r))[:60]) for r in rows])
     if action=="verify_stock":
         get=media_get(params,3)
         shows=list(state.get("series",{}).values())
         if "server" in payload:
             sid=str(payload["server"])
-            if sid and not any(follow.server_id(r)==sid for r in follow.servers(get)):
-                raise ValueError("未找到选中的库存服务器")
+            if sid and not re.fullmatch(r"[\w-]+",sid):
+                raise ValueError("库存服务器编号无效")
             if sid!=state.get("library",""):
+                state.pop("inventory_cache",None)
                 state["library"]=sid
                 for x in shows:
                     for key in ("inventory","inventory_time","stock_ok"):x.pop(key,None)
-        state["stock"]=follow.inventory(get,shows,time.monotonic()+9,state.get("library",""))
+        token=_batch_deadline.set(time.monotonic()+10)
+        try:
+            state["stock"]=check_inventory(get,state,time.monotonic()+7,force=not state.get("inventory_cache",{}).get("pending"))
+        finally:
+            _batch_deadline.reset(token)
         save_state(state,context)
         return dashboard(params,state,context)
     if action=="calendar":
@@ -2127,7 +2192,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             if kind!="分享" and show.get("disk_override") and show["disk_override"]!=disk:
                 skip[jid]="未选本番保存网盘"
                 continue
-            if category=="fill" and future_episode(show,ep):
+            if category in ("fill","manual") and future_episode(show,ep):
                 skip[jid]="尚未播出"
                 continue
             if not 1<=ep+show.get("offset",0)<=999:
@@ -2151,8 +2216,9 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             if category=="pick" and not picked:
                 skip[jid]="已取消手选"
                 continue
-            if category=="fill" and cfg.get("inventory",True) and not follow.verified(show) and not picked and sid not in wanted:
-                log(title,"Emby 库存尚未核实，暂缓自动补集")
+            if (category=="fill" or (category=="manual" and sid not in wanted and not retry_id)) and cfg.get("inventory",True) and not picked and (
+                ep not in follow.missing(show) or (sid,ep) in cfg.get("_waiting",set())):
+                log(title,"TTD 尚未确认缺集或仍在处理，暂缓补集")
                 db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
             if category=="fill" and not (auto_fill(show,cfg) or cfg["backfill"] or sid in wanted or picked):
@@ -2488,6 +2554,7 @@ def wall(state,params,context):
         organized=trace.get("library",set())-library
         progress_saved=organized|set(show.get("inventory",[]))
         show["inventory"]=sorted(library)
+        if show["verified"] and follow.missing(show)-set(show.get("owned",[])):show["auto_stop"]=False
         progress=series.progress(show,done.get(k,set()))
         progress["issues"]={str(ep):phase for ep,phase in issues.get(k,{}).items() if ep not in progress["confirmed"]}
         progress["library"]=sorted(library)
@@ -2508,6 +2575,12 @@ def wall(state,params,context):
         progress["disk_gaps"]={disk:sorted(set(series.progress(dict(show,inventory=[]),set())["gaps"])-set(disks.get(disk,{}).get(k,()))) for disk in destinations}
         if len(destinations)>1:
             progress["gaps"]=sorted(set().union(*(set(g)-set(disks.get(disk,{}).get(k,())) for disk,g in progress["disk_gaps"].items()))-set(progress["pending_check"])-set(show.get("inventory",[])))
+        if show["stockRequired"]:
+            progress["stockGaps"]=sorted(follow.missing(show))
+            if set(progress["stockGaps"])-set(progress["confirmed"]) or show.get("stock_reason")=="缺号字段待核实":progress["complete"]=False
+            progress["gaps"]=sorted(set(progress["stockGaps"])-waiting-set(show.get("ignored",[]))-set(progress["confirmed"]))
+            for disk in progress["disk_gaps"]:
+                progress["disk_gaps"][disk]=list(progress["gaps"])
         busy=set(progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"])
         progress["gaps"]=[n for n in progress["gaps"] if n not in busy and not future_episode(show,n)]
         rows=index.get(k,{})

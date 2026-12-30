@@ -2,12 +2,34 @@
 const $=id=>TTD.root.querySelector('#'+id), main=TTD.root.querySelector('main');
 let state, logs='wall', draft, apiResult, scanning=false;
 const feedResults=new Map();
-let rememberTimer,restorePage;
+let rememberTimer,restorePage,refreshTimer,waiting=0,loading=false;
+const inventoryPath='TTD 左侧「影视发现 → 库存管理 → 添加服务器」';
+function inventoryHelp(host){
+ const steps=el(host,'ol');
+ for(const t of [inventoryPath+'，填写 Emby 地址和 API Key。','测试连接，选择媒体库，配对两端 STRM 路径，点击「保存并同步」。','等同步完成，回到「RSS追更订阅 → 更多操作 → 核对 Emby」，选择服务器并点「重新核对」。'])el(steps,'li',t);
+ note('看到已核实的季数后，打开番剧详情查看缺集。115 影视整理的入库通知单独配置。没有库存仍能追新。',host)
+}
+const needsStatus=Array.from(main.querySelectorAll('header button:not(#settings),#guide button,#scheduleToggle,nav button:not(#refresh):not([disabled]),#filters input,#filters select,#density'));
+for(const b of needsStatus)b.disabled=true;
+function snapshot(){
+ const wall=state.wall.slice(0,24).map(x=>[String(x.name).slice(0,72),Number(x.season)||1,Number(x.latest)||0]);
+ return {page:state.page||0,mode:state.mode||'all',y:window.scrollY,wall,at:state.snapshotTime,total:state.totalShows||0}
+}
+function cachedView(cache){
+ if(!cache||!Array.isArray(cache.wall)||!cache.wall.length||!Number.isFinite(cache.at))return;
+ $('summary').textContent='上次查看 · '+relative(cache.at)+' · '+cache.total+' 部番剧';
+ const list=$('list');list.replaceChildren();
+ for(const row of cache.wall.slice(0,24)){
+  if(!Array.isArray(row))continue;
+  const card=el(list,'article','','showCard');
+  el(card,'strong',row[0]);note('第 '+row[1]+' 季 · '+(row[2]?'更新至 '+row[2]+' 集':'等待更新'),card)
+ }
+}
 function rememberPosition(){
  if(!TTD.setState||!state||logs!=='wall')return;
  clearTimeout(rememberTimer);
  rememberTimer=setTimeout(async()=>{
-  try{await TTD.setState({page:state.page||0,mode:state.mode||'all',y:window.scrollY})}catch{}
+  try{await TTD.setState(snapshot())}catch{}
  },180)
 }
 window.addEventListener('scroll',rememberPosition,{passive:true});
@@ -82,7 +104,14 @@ async function invoke(action,payload={},button){
  const err=$('panel').open?$('panelError'):$('dialogtitle').closest('dialog').open?$('warning'):$('error');
  err.textContent='';if(button){button.disabled=true;button.setAttribute('aria-busy','true')}
  try{const result=await TTD.call(action,payload);if(result?.problem){err.textContent=result.problem;return}return result}
- catch(e){err.textContent=e.code==='PLUGIN_BUSY'?'任务正在运行，请稍后重试。':e.message||'暂时无法操作，请稍后再试。'}
+ catch(e){
+  if(e.code==='PLUGIN_BUSY'){
+   if(action==='status'&&button===$('refresh'))return {busy:true};
+   if(action==='posters')return;
+   err.textContent='TTD 正在执行其他操作，本次请求未执行。';return
+  }
+  err.textContent=e.code==='PLUGIN_TIMEOUT'?'页面操作超时，请查看任务记录后再操作。':e.message||'暂时无法操作，请稍后再试。'
+ }
  finally{if(button){button.disabled=false;button.removeAttribute('aria-busy')}}
 }
 const dialog=TTD.root.querySelector('dialog');
@@ -767,14 +796,16 @@ function editSeason(x){
  if(x.poster&&!brokenImages.has(x.id)){
   const img=el(art,'img');img.alt='';img.referrerPolicy='no-referrer';img.onerror=()=>img.remove();img.src=x.poster
  }
- const info=el(top,'div'),latest=Math.max(x.latest||0,x.aired||0),total=Math.min(999,Math.max(latest,x.total||0,...(x.owned||[])));
+ const info=el(top,'div'),latest=Math.max(x.latest||0,x.aired||0),total=Math.min(999,Math.max(latest,x.total||0,...(x.owned||[]),...(x.gaps||[]),...(x.library||[])));
  el(info,'small','第 '+x.season+' 季 · '+(x.stopped?'已停追':x.ended?'已完结':'追更中')+' · '+(latest?'更新至第 '+latest+' 集':'等待更新'),'ok');
  el(info,'h2',x.name);
  const owned=x.confirmed||x.owned||[],available=x.available||[],inFlight=new Set([...(x.sent||[]),...(x.processing||[]),...(x.downloaded||[]),...(x.pending_check||[])].filter(i=>!owned.includes(i)));
  const stats=el(info,'div','','stats');
  for(const [v,t] of [[owned.length,'已拥有'],[inFlight.size,'处理中或待核实'],[available.length,'可补集']]){const a=el(stats,'div');el(a,'b',String(v));el(a,'span',t)}
  const progress=el(info,'progress');if(x.stockRequired&&!x.verified){progress.hidden=!owned.length;note('尚未核实 Emby 库存，自动补旧集已暂缓。',info)}progress.max=total||1;progress.value=owned.length;progress.setAttribute('aria-label','已拥有集数');
- if(x.verified)note('Emby 已入库 '+(x.library||[]).length+' 集 · 待补 '+(x.gaps.length?compact(x.gaps):'无')+(x.aired?' · 已播 '+x.aired+' 集':''),info);
+ if(x.stockRequired&&!x.verified)note(inventoryPath+'，同步后回到「更多操作 → 核对 Emby」。',info);
+ if(x.verified)note('TTD 库存管理 · '+(x.stock_reason||('库存缺集 '+(x.stockGaps?.length?compact(x.stockGaps):'无')+' · '+(x.comparison_at&&Date.now()/1000-x.comparison_at<21600?'含官方已播对照':'仅季内缺号'))),info);
+ if(x.verified&&!x.stock_reason)note('Emby 已入库 '+(x.library||[]).length+' 集 · 待补 '+(x.gaps.length?compact(x.gaps):'无')+(x.aired?' · 已播 '+x.aired+' 集':''),info);
  const dest=state.stage?.enabled?state.stage.target?.path:'';
  const diskText=(apiResult?.targets||[]).filter(d=>selectedDisks(apiResult.targets).includes(d.id)).map(d=>drive(d.id)+' · '+(d.id==='115'&&dest?dest:locationText(d))).join(' / ');
  if(diskText)note('默认保存到 '+diskText,info);
@@ -1050,11 +1081,11 @@ async function interrupt(op){
  signaling=true;const wanted=interrupted;
  controls({mode:wanted});
  let c;
- for(let n=0;n<34&&interrupted===wanted;n++){
+ for(let n=0;n<6&&interrupted===wanted;n++){
   try{c=await TTD.call('control',{op});break}
   catch(err){
    if(err.code!=='PLUGIN_BUSY')break;
-   await new Promise(resolve=>setTimeout(resolve,500))
+   await new Promise(resolve=>setTimeout(resolve,[500,1000,2000,4000,6000,0][n]))
   }
  }
  if(interrupted!==wanted)return;
@@ -1077,17 +1108,32 @@ $('hold').onclick=async()=>{
 };
 async function syncMikan(id,b){
  const s=await invoke('account_sync',{id},b);
- if(!s)return;
+ if(!s){
+  if(panel.open&&!body.querySelector('[data-sync-retry]')){
+   note('已完成登录验证。网络恢复后可直接重试同步，若提示会话失效请重新登录。');
+   btn(body,'重试同步',e=>syncMikan(id,e.currentTarget),'primary').dataset.syncRetry='1'
+  }
+  return
+ }
  render(s);panel.close();
  const card=s.cards.find(c=>c.id===id);
  if(card)await checkNow([card],$('connectMikan'));
 }
 $('connectMikan').onclick=()=>{
  showPanel('同步蜜柑订阅');
+ const route=note('账号页与 RSS 单独测试。连接超时可到「设置 → 更多设置 → 订阅代理」检查容器可用的代理。');
+ btn(body,'测试账号页',async e=>{
+  const r=await invoke('mikan_probe',{},e.currentTarget);if(r)route.textContent=r.text
+ });
+ note('也可用仓库中的蜜柑导出工具，在已登录的浏览器复制链接，再到「我的订阅 → 导入已有订阅」批量导入。');
  const a=state.binding||{};
  if(a.id){
   note((a.scanned===a.total&&a.total&&!a.error?'累计已覆盖全部季度':'扫描中的累计结果')+' · 已关联 '+(a.mapped||0)+' 部 · 近期 RSS 匹配 '+(a.recent||0)+' 部'+(a.at?' · 最近同步 '+relative(a.at):''));
   note('已找到 '+a.count+' 部 · 已读取 '+a.scanned+'/'+a.total+' 个季度。后台会继续核对历史季度。');
+  if(a.additional?.length){
+   const d=el(body,'details');el(d,'summary','账号中找到、近期 RSS 未匹配的番剧');
+   for(const name of a.additional)el(d,'p',name)
+  }
   if(a.error)el(body,'p',a.error,'warn');
   btn(body,'立即同步',e=>syncMikan(a.id,e.currentTarget),'primary');
   btn(body,'断开连接',async e=>{
@@ -1100,18 +1146,28 @@ $('connectMikan').onclick=()=>{
  note('只用 RSS 也能追新。想自动找回旧番，可连接蜜柑账号。请在可信的 TTD 连接下操作。密码仅用于本次登录，插件加密保存会话。');
  if(!state.connected){note('请先在设置中填写 TTD OpenAPI 令牌。');btn(body,'打开设置',()=>{panel.close();openSettings()});return}
  const user=input('蜜柑账号'),password=input('密码','','password');
+ let pending;
+ const resume=btn(body,'继续验证登录',async e=>{
+  const button=e.currentTarget;
+  const verified=await invoke('account_verify',pending,button);
+  if(verified?.fid){resume.hidden=true;route.textContent='登录验证通过';await syncMikan(verified.fid,button)}
+ });
+ resume.hidden=true;
  btn(body,'连接并同步',async e=>{
   const b=e.currentTarget;b.disabled=true;
   const id=a.id||'';
   try{
+   resume.hidden=true;route.textContent='正在检查蜜柑登录表单…';
    const result=await invoke('account_prepare',{id});
-   if(!result?.nonce)return;
+   if(!result?.nonce){route.textContent='账号页未就绪，请测试账号页。';return}
    const nonce=result.nonce;
    if(!await invoke('account_login',{id,nonce,user:user.value,password:password.value}))return;
    password.value='';
-   const verified=await invoke('account_verify',{id,nonce});
-   if(verified?.fid)await syncMikan(verified.fid,b);
-  }finally{password.value='';b.disabled=false}
+   pending={id,nonce};route.textContent='正在验证个人订阅…';
+   const verified=await invoke('account_verify',pending);
+   if(verified?.fid){route.textContent='登录验证通过';await syncMikan(verified.fid,b)}
+   else{resume.hidden=false;route.textContent='本次验证未完成。提交后 3 分钟内可继续验证，无需再次提交密码。'}
+  }finally{password.value='';b.disabled=false;if(route.textContent.startsWith('正在'))route.textContent='请核对下方提示或重新测试账号页。'}
  },'primary')
 };
 $('stockCheck').onclick=async()=>{
@@ -1120,17 +1176,17 @@ $('stockCheck').onclick=async()=>{
  if(!state.connected){note('请先在设置中连接 TTD。');btn(body,'打开设置',()=>{panel.close();openSettings()});return}
  const result=await invoke('libraries');
  if(!result)return;
- if(!result.servers.length){note('请先在 TTD 影视库存中添加 Emby 并完成一次同步。');return}
+ if(!result.servers.length){inventoryHelp(body);return}
  const list=el(body,'select');list.setAttribute('aria-label','目标 Emby 服务器');
  if(result.servers.length>1)el(list,'option','请选择服务器').value='';
  for(const row of result.servers)el(list,'option',row.name).value=row.id;
- if(result.selected)list.value=result.selected;
+ if(result.selected&&result.servers.some(x=>x.id===result.selected))list.value=result.selected;
  const msg=el(body,'p',state.stock||'','muted');
- btn(body,'重新核对',async e=>{
+ const verify=btn(body,state.stockPending?'继续核对':'重新核对',async e=>{
   if(!list.value){msg.textContent='请选择一个服务器';return}
   const s=await invoke('verify_stock',{server:list.value},e.currentTarget);
   if(s){
-   render(s);const r=s.stockReport;
+   render(s);const r=s.stockReport;verify.textContent=s.stockPending?'继续核对':'重新核对';
    msg.textContent=s.stock+(r?' · 已核实 '+r.verified+' 部 · 已收齐 '+r.complete+' 部 · 缺 '+r.gaps+' 集 · 待核实 '+r.unknown+' 部':'');
    if(r?.gaps)btn(body,'查看可补集番剧',()=>{panel.close();logs='wall';$('find').value='';wallPage(0,'gaps')})
   }
@@ -1248,6 +1304,7 @@ $('sort').onchange=()=>viewSettings(false);
 $('density').onclick=()=>viewSettings(true);
 $('undo').onclick=e=>update('workspace',{op:'undo'},e);
 function setup(){
+ if(!state){activity('等待读取订阅后再打开追更设置。');return}
  showPanel('追更设置');
  el(body,'h3','1 · 选择订阅来源');
  note(state.cards.length?'已添加 '+state.cards.length+' 个来源。蜜柑个人 RSS 可搭配账号同步，找回近期没有更新的番剧。':'先粘贴蜜柑个人 RSS 或其他 RSS。只看更新无需登录。');
@@ -1270,6 +1327,7 @@ function setup(){
   report.onclick=()=>report.select();note('点击选中脱敏诊断信息，可复制给开发者。',r)
  });
  btn(tools,'选择保存位置',wizard);btn(tools,'核对媒体库',()=>$('stockCheck').click());
+ const guide=el(body,'details');el(guide,'summary','在哪里配置 Emby 库存？');inventoryHelp(guide);
  el(body,'h3','3 · 选择定时追更方式');
  const mode=choice(body,'追更方式',[['host','跟随 TTD 插件设置'],['new','只追新集（推荐）'],['fill','追新并补齐已核实的缺集'],['view','仅查看更新']],state.policy||'host');
  const info=note('');
@@ -1298,7 +1356,9 @@ function setup(){
 }
 $('setup').onclick=setup;
 function render(s){
- if(!s)return;state=s;filterBar(s);
+ if(!s)return;
+ if(!state)for(const b of needsStatus)b.disabled=false;
+ state=s;state.snapshotTime??=Date.now()/1000;filterBar(s);
  controls(s.control);
  $('undo').hidden=!s.undo;
  const overview=$('overview');overview.replaceChildren();
@@ -1379,21 +1439,31 @@ $('help').onclick=()=>{$('manual').open=!$('manual').open};
 $('manual').ontoggle=()=>{$('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤'};
 $('subs').onclick=()=>{logs=false;$('find').value='';render(state)};$('logs').onclick=()=>{logs=true;render(state)};
 $('refresh').onclick=async()=>{
- if(scanning)return;
+ if(scanning||loading)return;
+ loading=true;clearTimeout(refreshTimer);
  $('retryLoad').hidden=true;$('list').setAttribute('aria-busy','true');
  activity(state?'正在刷新，保留上次结果…':'正在加载追更墙…',true);
  const slow=setTimeout(()=>activity('仍在读取订阅和运行记录，请稍候…',true),3500);
  if(!state&&TTD.getState){
-  try{restorePage=await TTD.getState()}catch{}
+  try{restorePage=await TTD.getState();cachedView(restorePage)}catch{}
  }
  const page=state?.page??(Number.isSafeInteger(restorePage?.page)?restorePage.page:0);
  const s=await invoke('status',{page,mode:state?.mode,query:state?.query},$('refresh'));
- clearTimeout(slow);$('list').setAttribute('aria-busy','false');
+ clearTimeout(slow);loading=false;$('list').setAttribute('aria-busy','false');
+ if(s?.busy){
+  const delay=[2,5,10,20,30,60][waiting++];
+  if(!state&&!restorePage?.wall?.length){$('summary').textContent='等待 TTD 空闲';$('list').replaceChildren()}
+  activity('TTD 正忙，'+(state||restorePage?.wall?.length?'保留上次结果。':'订阅数据尚未读取。')+(delay?delay+' 秒后自动刷新。':'请在任务结束后刷新。'));
+  $('retryLoad').hidden=!!delay;
+  if(delay)refreshTimer=setTimeout(()=>{if(!document.hidden&&!scanning&&!panel.open&&!dialog.open)$('refresh').click();else $('retryLoad').hidden=false},delay*1000);
+  return
+ }
+ waiting=0;
  if(!s){
-  if(!state){$('list').replaceChildren();$('summary').textContent='未能读取订阅'}
+  if(!state&&!restorePage?.wall?.length){$('list').replaceChildren();$('summary').textContent='未能读取订阅'}
   activity(state?'刷新失败，已保留上次结果':'加载失败，请重试');$('retryLoad').hidden=false;return
  }
- activity('');feedResults.clear();render(s);
+ activity(s.remaining?'后台还有 '+s.remaining+' 个订阅批次，等待下次调度。':'');feedResults.clear();render(s);
  if(restorePage?.mode===s.mode&&Number.isFinite(restorePage?.y))window.scrollTo(0,restorePage.y);
  restorePage=null;await verifyAPI()
 };

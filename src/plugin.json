@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "name": "RSS追更订阅",
   "timeout": 280,
   "description": "用个人 RSS 免登录追番，也支持通用 RSS 和 Atom。查看每集进度，按需补集，自动转存到所选网盘。",
@@ -16,7 +16,7 @@
     "page_js": "page.js",
     "actions": [
       "source_batch", "control", "libraries", "verify_stock", "calendar",
-      "account_prepare", "account_login", "account_verify", "account_sync", "account_off",
+      "mikan_probe", "account_prepare", "account_login", "account_verify", "account_sync", "account_off",
       "status",
       "preview",
       "add",
@@ -131,6 +131,13 @@
       "label": "自动转存",
       "default": true,
       "help": "默认每 6 小时追新，可调整检查间隔。关闭后定时只检查，仍可手动转存一次。"
+    },
+    {
+      "name": "proxy",
+      "label": "订阅代理（通常留空）",
+      "type": "text",
+      "default": "",
+      "help": "留空优先使用 TTD 全局代理，蜜柑还可使用容器环境代理。手动填写容器可达的 http://主机:端口，不带账号密码。保存后到更多操作 → 同步蜜柑 → 测试账号页。"
     },
     {
       "name": "api_port",
@@ -414,7 +421,7 @@
       "label": "核对 TTD 已同步的 Emby 库存",
       "default": true,
       "type": "switch",
-      "help": "读取 TTD 已同步的 Emby。未核实库存时暂缓自动补旧集。关闭后按插件记录判断，可能重复下载。"
+      "help": "TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并保存同步。回到插件「更多操作 → 核对 Emby」。未核实库存时暂缓自动补旧集。关闭后按插件记录判断，可能重复下载。"
     },
     {
       "name": "search_fill",
@@ -628,6 +635,10 @@
               {
                 "type": "field",
                 "name": "api_port"
+              },
+              {
+                "type": "field",
+                "name": "proxy"
               }
             ]
           }

@@ -52,6 +52,91 @@ class Verification(unittest.TestCase):
         self.show["offset"]=0
         self.assertFalse(follow.verified(self.show))
 
+    def test_stock_is_not_rss_estimate(self):
+        self.stock()
+        self.assertEqual(p.wall(self.state,{},self.ctx)[0]["gaps"],[])
+        def get(path):
+            if "/gaps?" in path:return dict(present=[1,3],missing=[2,3])
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertEqual(p.wall(self.state,{},self.ctx)[0]["gaps"],[2])
+        self.assertEqual(p.wall(self.state,{"inventory":False},self.ctx)[0]["gaps"],[1,2,3,4])
+
+    def test_stock_official(self):
+        row=dict(tmdb_id=42,key="tv:42",status="official_missing")
+        comparison=dict(state="success",checked_at=time.time(),seasons=[dict(season=1,missing=[3,4])])
+        gaps=dict(present=[1,3],missing=[2])
+        def get(path):
+            if "/works?" in path:return dict(items=[row],inventory_token=["x"])
+            if "/detail?" in path:return dict(comparison=comparison)
+            if "/gaps?" in path:return gaps
+            return self.get(path)
+        def check():
+            follow.inventory(get,[self.show],time.monotonic()+5)
+            return follow.missing(self.show)
+        self.assertEqual(check(),{2,4})
+        comparison["checked_at"]-=21601
+        self.assertEqual(check(),{2})
+        comparison.update(checked_at=time.time(),state="failed")
+        self.assertEqual(check(),{2})
+        comparison.update(state="success",seasons=[dict(season=1,missing_count=4)])
+        self.assertEqual(check(),{2})
+        comparison.update(seasons={"1":[1,2]})
+        gaps.update(present=[],missing=[])
+        self.show.update(offset=-12)
+        self.assertEqual(check(),{13,14})
+        gaps.update(present=[1],missing=[2])
+        for flag in ("protected","manually_completed"):
+            row[flag]=True
+            self.assertFalse(check())
+            row.pop(flag)
+        gaps["inventory_token"]=["y"]
+        self.assertFalse(check())
+        self.assertFalse(follow.verified(self.show))
+
+    def test_resume_inventory_pages(self):
+        calls=[]
+        cache={}
+        def get(path):
+            calls.append(path)
+            if "/works?page=1" in path:return dict(items=[],pages=2,inventory_token=["x"])
+            if "/gaps?" in path:return dict(present=[1,3],missing=[2])
+            return self.get(path)
+        def check(seconds):
+            return follow.inventory(get,[self.show],time.monotonic()+seconds,cache=cache)
+        check(-1)
+        self.assertTrue(cache["pending"])
+        check(5)
+        self.assertFalse(cache["pending"])
+        self.assertEqual(follow.missing(self.show),{2})
+        check(5)
+        self.assertEqual(sum("/works?page=2" in call for call in calls),1)
+        self.assertEqual(sum("/gaps?" in call for call in calls),1)
+
+    def test_background_rounds(self):
+        second="https://example.org/feed.xml"
+        params=dict(feeds=self.feed+"\n"+second,active=False)
+        with patch.object(p,"full_run",return_value={"accepted":0}) as scan:
+            p.run(params,self.ctx)
+            self.assertEqual(p.load_state(self.ctx)["feed_queue"],[p.uid(second)])
+            p.run(params,self.ctx)
+            p.run(params,self.ctx)
+            self.assertEqual([x.args[0]["_batch_feed"] for x in scan.call_args_list],[p.uid(self.feed),p.uid(second)])
+            self.assertIsNone(p._batch_deadline.get())
+            control.status(self.ctx,"stop")
+            p.run(params,self.ctx)
+            self.assertNotIn("feed_queue",p.load_state(self.ctx))
+
+    def test_mikan_retry_read_only(self):
+        from unittest.mock import Mock
+        session=Mock(rss_deadline=time.monotonic()+10)
+        session.request.side_effect=[ConnectionError(),Mock(status_code=200,content=b"ok"),ConnectionError()]
+        with patch.dict(sys.modules,{"urllib3.util":Mock()}):
+            self.assertEqual(mikan_account.read(session,"/Home/MyBangumi"),"ok")
+            with self.assertRaises(mikan_account.Problem):
+                mikan_account.read(session,"/Account/Login",data={})
+        self.assertEqual([c.args[0] for c in session.request.call_args_list],["GET","GET","POST"])
+
     def test_mikan_nine(self):
         fid=p.uid(self.feed)
         self.state["series"]={}
