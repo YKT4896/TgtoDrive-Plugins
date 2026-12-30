@@ -60,7 +60,7 @@ def feed_url(url):
 def request(url, proxy="", token="", body=None):
     proxies = {"http": proxy, "https": proxy} if proxy else {}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.1", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.0.2", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -257,7 +257,7 @@ def execute(params, context, state):
                 new = [clean(t) for t, _, k in items if seen and k not in seen]
                 info.update(name=channel(raw), count=len(items), checked=stamp(), error="", matched=0,
                             latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
-                            seen=[k for _,_,k in items], new=len(new))
+                            seen=[k for _,_,k in items], new=len(new), magnets=[])
                 if new:
                     state["history"].insert(0, dict(time=stamp(), text=f"{info['name']} · 更新 {len(new)} 条", sent=[[t] for t in new[:10]], errors=[]))
             except RuntimeError as exc:
@@ -273,6 +273,8 @@ def execute(params, context, state):
                     if not links and len(rows) < 100:
                         rows.append([str(n), clean(title), "资讯", "仅阅读"])
                     for key, (kind, link) in links.items():
+                        if cfg["show_magnets"] and kind == "磁力" and len(info["magnets"]) < 500:
+                            info["magnets"].append([clean(title), identify(link)[1]])
                         matched += 1
                         info["matched"] += 1
                         if not info["latest"]:
@@ -410,6 +412,24 @@ def combined(params, state):
     urls = manual(params)
     urls.extend(s["url"] for s in state["sources"].values() if s["enabled"])
     return list(dict.fromkeys(urls))
+
+
+def search_resources(query, params, context):
+    """只读查询最近一次订阅检查，不联网，不回传订阅地址或 tracker。"""
+    if not params.get("show_magnets") or query.get("source_id", "rss") != "rss":
+        return {"items": []}
+    terms = [s.strip().casefold() for s in [query.get("title"), *(query.get("aliases") or [])]
+             if isinstance(s, str) and s.strip()]
+    state = load_state(context)
+    matches = {}
+    for feed in combined(params, state):
+        for title, digest in state["checks"].get(uid(feed), {}).get("magnets", []):
+            if any(term in title.casefold() for term in terms):
+                matches[digest] = {"title": title, "link_type": "offline",
+                                   "link": "magnet:?xt=urn:btih:" + digest}
+                if len(matches) >= 100:
+                    return {"items": list(matches.values())}
+    return {"items": list(matches.values())}
 
 
 def run(params, context):

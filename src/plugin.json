@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "name": "RSS 追更 · 自动转存",
   "timeout": 280,
   "description": "打开侧栏「RSS 追更」添加订阅。支持 RSS、Atom 和蜜柑单番。先预览，选好网盘并开启自动转存后，每 5 分钟检查一次。",
@@ -25,10 +25,17 @@
     {
       "id": "rss",
       "label": "RSS 订阅",
-      "search": false
+      "search": true
     }
   ],
   "inputs": [
+    {
+      "name": "show_magnets",
+      "label": "在影视探索中显示订阅磁链",
+      "type": "switch",
+      "default": false,
+      "help": "可选。开启并保存后，下次检查会缓存匹配的磁链，供本体按片名搜索。关闭不影响自动转存。"
+    },
     {
       "name": "feeds",
       "label": "直接填写订阅地址（可选）",
@@ -197,6 +204,10 @@
               {
                 "type": "field",
                 "name": "shares"
+              },
+              {
+                "type": "field",
+                "name": "show_magnets"
               }
             ]
           },
