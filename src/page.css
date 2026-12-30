@@ -119,3 +119,10 @@ main.dark #runTools #sendNow,main.dark .tools .sendOnce{color:#092c2a}
 
 nav{flex-wrap:wrap}
 .actions button{white-space:nowrap}
+
+#guide{flex-wrap:wrap}
+#account,#tasks{white-space:nowrap}
+#panelBody .taskRow{padding:12px 0;overflow-wrap:anywhere;border-bottom:1px solid #8796a733}
+#panelBody .folderRow{display:block;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere;margin:4px 0}
+#panelBody button{max-width:100%;white-space:normal}
+#panelBody input[type=checkbox]{width:18px;vertical-align:middle}

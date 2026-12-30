@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "name": "RSS追更订阅",
   "timeout": 280,
   "description": "订阅 RSS 或 Atom，每 6 小时检查。默认自动追新，补番需手动开启。",
   "heartbeat": {
-    "cron": "0 */6 * * *"
+    "cron": "*/3 * * * *"
   },
   "sidebar": {
     "label": "RSS追更订阅",
@@ -42,7 +42,15 @@
       "versions",
       "pick",
       "proxy_test",
-      "history_check"
+      "history_check",
+      "account_login",
+      "account_sync",
+      "account_off",
+      "stage_on",
+      "stage_off",
+      "stage_default",
+      "stage_poll",
+      "folders"
     ],
     "image_origins": [
       "https://image.tmdb.org",
@@ -110,16 +118,6 @@
           "value": "guangya"
         }
       ]
-    },
-    {
-      "name": "limit",
-      "type": "number",
-      "label": "每轮任务上限",
-      "min": 1,
-      "max": 50,
-      "step": 1,
-      "default": 5,
-      "help": "追新和补番共用，每个网盘分别计数。自动补番每天最多受理 20 个任务。"
     },
     {
       "name": "active",
@@ -554,10 +552,6 @@
                   {
                     "type": "field",
                     "name": "hours"
-                  },
-                  {
-                    "type": "field",
-                    "name": "limit"
                   },
                   {
                     "type": "field",

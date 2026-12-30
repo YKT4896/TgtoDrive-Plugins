@@ -1,4 +1,4 @@
-"""RSS追更订阅 · TgtoDrive 插件。Python 3.13 标准库。
+"""RSS追更订阅 · TgtoDrive 插件。Python 3.13。
 导入后粘贴个人 RSS 或单番链接，预览后核对影视探索保存目录，选网盘并开启自动转存。
 在基础设置填写 OpenAPI 令牌，兼容原有容器配置。
 每六小时按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
@@ -7,6 +7,8 @@
 import html
 import base64
 import series
+import mikan_account
+import staging
 import follow
 import hashlib
 import json
@@ -91,7 +93,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.1", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.2", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -141,7 +143,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
                 inner = result.get("data")
                 if isinstance(inner, dict) and (inner.get("success") is False or inner.get("error")):
                     raise RuntimeError("接口返回失败，请检查本体的任务记录")
-                return result.get("data")
+                return result if url.endswith("/api/115/openapi-cookie") and "cookie" in result else result.get("data")
     except (ValueError, RecursionError):
         pass
     raise RuntimeError("接口未确认成功，请检查本体日志、网盘授权与保存目录")
@@ -373,7 +375,7 @@ def merge_mikan_titles(shows):
             continue
         def custom(k):
             return k in parents or any(shows[k].get(v) for v in ("stop","manual_total","owned","preferred","quality","subtitle","ended","manual_match")) or shows[k].get("auto") is False
-        main=max(keys,key=lambda k:(shows[k]["season"]==season,custom(k),bool(shows[k].get("tmdb")),bool(shows[k].get("poster"))))
+        main=max(keys,key=lambda k:(bool(shows[k].get("official")),shows[k]["season"]==season,custom(k),bool(shows[k].get("tmdb")),bool(shows[k].get("poster"))))
         dest=shows[main]
         for k in keys:
             if k==main or custom(k):
@@ -447,6 +449,8 @@ def due_lanes(db,fid,shows):
 
 def fetch_lane(db,row,shows,cfg):
     fid,sid,lane,anchor=(row[k] for k in ("feed","sid","lane","anchor"))
+    if lane.startswith("account-"):
+        return fetch_account_lane(db,row,shows,cfg)
     show=shows[sid]
     try:
         proxy=checked_proxy(cfg)
@@ -582,7 +586,7 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
             if not sources:
                 continue
             base,token=credentials(cfg)
-            for ep in sorted(gaps)[:int(cfg["fill_limit"])]:
+            for ep in sorted(gaps):
                 if time.monotonic()>=deadline:
                     break
                 data=request(base+"/api/media/resources/search",token=token,timeout=6,body=dict(
@@ -616,11 +620,10 @@ def defaults():
 def execute(params, context, state):
     cfg = defaults()
     cfg.update(params)
-    cfg.setdefault("fill_limit",str(int(cfg["limit"])) if isinstance(cfg["limit"],(float,int)) else "")
-    active, backfill, limit = cfg["active"], cfg["backfill"], cfg["limit"]
+    active,backfill=cfg["active"],cfg["backfill"]
     target, shares = cfg["target"], cfg["shares"]
-    if type(active) != bool or type(backfill) != bool or type(limit) not in (int, float) or not 1 <= limit <= 50 or int(limit) != limit:
-        raise ValueError("请检查开关及每轮上限（1–50 的整数）")
+    if type(active) != bool or type(backfill) != bool:
+        raise ValueError("请检查转存开关")
     if target not in DRIVES | {"none"} or not isinstance(shares, list) or not set(shares) <= DRIVES:
         raise ValueError("请选择有效网盘")
     feeds = combined(cfg, state)
@@ -635,8 +638,6 @@ def execute(params, context, state):
     if len(feeds) > 20:
         raise ValueError("请填写 1–20 个 RSS 或蜜柑单番地址")
     proxy = checked_proxy(cfg)
-    if not re.fullmatch(r"[1-9]\d?",str(cfg["fill_limit"])) or int(cfg["fill_limit"])>50:
-        raise ValueError("每轮补集上限请填 1 至 50")
     for name in ("min_mb","max_mb"):
         if cfg[name] and not re.fullmatch(r"\d{1,8}(?:\.\d{1,3})?",str(cfg[name])):
             raise ValueError("体积请填非负数字或留空")
@@ -660,7 +661,7 @@ def execute(params, context, state):
     retry = cfg["retry"].strip()
     if retry and not re.fullmatch("[0-9a-f]{12}", retry):
         raise ValueError("请填写完整的 12 位待核对编号")
-    deadline = _page_deadline-1 if _page_deadline is not None else time.monotonic()+235
+    deadline = _page_deadline-1 if _page_deadline is not None else time.monotonic()+min(235,params.get("_budget",235))
     rows, errors, scopes = [], [], []
     choices, records, scope_rules, key_titles = {}, [], {}, {}
     shows = state.setdefault("series", {})
@@ -682,7 +683,7 @@ def execute(params, context, state):
     state["route"]=cfg["_route"]
     state["versions"]={} if not single else state.get("versions",{})
     picks=state.setdefault("picks",{})
-    extra_deadline=min(deadline-4,time.monotonic()+22)
+    extra_deadline=min(deadline-4,time.monotonic()+(80 if state.get("account") and not single else 22))
     def log(title, reason):
         if len(records)<150:
             records.append([clean(title), reason])
@@ -694,7 +695,6 @@ def execute(params, context, state):
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS season_sources(scope TEXT, sid TEXT, PRIMARY KEY(scope,sid));
-            CREATE TABLE IF NOT EXISTS fill_days(day INTEGER PRIMARY KEY, used INTEGER);
             CREATE TABLE IF NOT EXISTS rejected(id TEXT PRIMARY KEY, attempts INTEGER);
             CREATE TABLE IF NOT EXISTS selection(id TEXT PRIMARY KEY, first_seen REAL, mb REAL, category TEXT);
             CREATE TABLE IF NOT EXISTS job_targets(id TEXT PRIMARY KEY, provider TEXT);
@@ -722,6 +722,7 @@ def execute(params, context, state):
                 if not personal(feed):
                     scopes.append(scope)
             if time.monotonic() >= deadline:
+                if not single: state["continue_queue"]=True
                 errors.append("检查超时，请减少订阅源")
                 break
             try:
@@ -735,25 +736,58 @@ def execute(params, context, state):
                 fid=uid(feed)
                 with lib:
                     snapshot(lib,feed,relevant,shows,dates,sizes,single_id)
+                    account=state.get("account",{})
+                    bound=account.get("fid")==fid
+                    if bound:
+                        account_lanes(lib,fid,account)
+                        if account.get("error") and active:
+                            raise RuntimeError(account["error"])
                 if not single:
                     for row in list(due_lanes(lib,fid,shows)):
                         if time.monotonic()>=extra_deadline:
+                            if bound:
+                                state["continue_queue"]=True
                             break
                         if not fetch_lane(lib,row,shows,cfg):
                             log(shows[row["sid"]]["name"],"栏目历史暂不可用，保留上次记录")
                 merge_mikan_titles(shows)
+                if bound:
+                    for item in shows.values():
+                        if item.get("bangumi") in account["entries"]:
+                            item["account_feed"]=fid
                 if active:
                     extras=list(cached_extras(lib,fid,shows,relevant,cfg,wanted,picks,sizes))
                     if (cfg["auto_fill"] or wanted) and time.monotonic()<extra_deadline:
                         extras.extend(historical(dict(cfg,_personal=personal(feed),_single=bool(single_id)),relevant+extras,shows,done,wanted,sizes,extra_deadline,log))
+                if bound:
+                    allowed=set(account["entries"])
+                    def subscribed(t):
+                        parsed=series.parse(clean(t)) or series.collection(clean(t))
+                        return parsed and shows.get(parsed[0],{}).get("bangumi") in allowed
+                    extras=[entry for entry in extras if subscribed(entry[0])]
                 history_keys={ident for _,_,ident in extras}
 
+                if bound:
+                    for entry in account["entries"].values():
+                        shows[entry["sid"]]["rss_groups"]=[]
+                    for title,links,_ in relevant:
+                        part=series.parse(clean(title)) or series.collection(clean(title))
+                        if part:
+                            origin=shows.get(part[0],{})
+                            group=follow.group(title)
+                            if group and origin.get("bangumi") in allowed:
+                                groups=shows[account["entries"][origin["bangumi"]]["sid"]]["rss_groups"]
+                                if group not in groups:
+                                    groups.append(group)
                 info = state["checks"].setdefault(uid(feed), {})
                 seen = set(info.get("seen", []))
                 new = [clean(t) for t, _, k in items if "seen" in info and k not in seen]
                 info.update(name="蜜柑 · 我的订阅" if personal(feed) else channel(raw), count=len(items), checked=stamp(), error="", matched=0,
                             latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
                             seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={}, unknown={}, packs={})
+                if bound:
+                    for card in account["entries"].values():
+                        info["episodes"].setdefault(card["sid"],[])
                 if new:
                     state["history"].insert(0, dict(time=stamp(), text=f"{info['name']} · 更新 {len(new)} 条", sent=[[t] for t in new[:10]], errors=[]))
             except RuntimeError as exc:
@@ -772,6 +806,9 @@ def execute(params, context, state):
                             queued=db.execute("SELECT id,title FROM jobs WHERE scope=? AND status='queue'",(sc,)).fetchall()
                             db.executemany("UPDATE jobs SET status='absent' WHERE id=?",[(jid,) for jid,t in queued if belongs(t)])
                 for title, links, ident in items+extras:
+                    if bound and active and not subscribed(title):
+                        log(title,"订阅归属待核实或已退订")
+                        continue
                     text = title.casefold()
                     if any(w in text for w in exclude) or (include and not any(all(w in text for w in group) for group in include)) or not series.allowed(title,rule):
                         log(title,"关键词过滤")
@@ -938,12 +975,10 @@ def execute(params, context, state):
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db,cfg,picks,wanted)
             attempted=set()
             fills=0
-            day=int((time.time()+28800)//86400)
-            used=(db.execute("SELECT used FROM fill_days WHERE day=?",(day,)).fetchone() or (0,))[0]
+            client=None
             for jid, title, kind, link, category, upgraded, why in jobs:
-                if category=="fill" and (fills>=int(cfg["fill_limit"]) or used+fills>=20):
-                    continue
-                if accepted >= limit or time.monotonic() >= deadline:
+                if time.monotonic() >= deadline-(2 if single else 0):
+                    if not single: state["continue_queue"]=True
                     break
                 try:
                     task = prepare(call, title, kind, link, jid.rsplit(":",1)[1], shares)
@@ -956,7 +991,8 @@ def execute(params, context, state):
                     with db:
                         db.execute("UPDATE jobs SET status='skip',link='' WHERE id=?", (jid,))
                     continue
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= deadline-(2 if single else 0):
+                    if not single: state["continue_queue"]=True
                     break
                 provider=task[1]["provider"]
                 parsed=series.parse(title) if cfg["smart"] or category in ("fill","manual","pick") else None
@@ -970,13 +1006,33 @@ def execute(params, context, state):
                         log(title,"同一网盘本集已提交或待核对")
                         continue
                     attempted.add((provider,sid,ep))
+                use_stage=(provider=="115" and kind=="磁力" and state.get("stage",{}).get("enabled"))
+                if use_stage:
+                    if not parsed or sid not in shows:
+                        log(title,"无法确认季集，未提交自动改名任务")
+                        continue
+                    if client is None:
+                        try:
+                            client=cloud(cfg)
+                            staging.validate(client,state["stage"])
+                        except Exception:
+                            errors.append("请核对 115 登录及暂存、移交位置，未继续提交")
+                            break
                 ticket = os.urandom(6).hex()
                 with db:
                     if kind=="分享":
                         db.execute("INSERT OR REPLACE INTO job_targets VALUES(?,?)",(jid,provider))
                     db.execute("UPDATE jobs SET status='hold',ticket=? WHERE id=?", (ticket, jid))
                 try:
-                    call(*task)
+                    if use_stage:
+                        x=shows[sid]
+                        try:
+                            staging.submit(client,context,state["stage"],jid,link,identify(link)[1],
+                                x.get("official") or x["name"],x["season"],ep,title,sid)
+                        except Exception:
+                            raise RuntimeError("115 暂存提交未确认，请检查任务及目录") from None
+                    else:
+                        call(*task)
                 except Rejected as exc:
                     with db:
                         db.execute("INSERT INTO rejected VALUES(?,1) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1",(jid,))
@@ -993,8 +1049,6 @@ def execute(params, context, state):
                     break
                 with db:
                     db.execute("UPDATE jobs SET status='done',link='',ticket=NULL WHERE id=?", (jid,))
-                    if category=="fill":
-                        db.execute("INSERT INTO fill_days VALUES(?,1) ON CONFLICT(day) DO UPDATE SET used=used+1",(day,))
                 accepted += 1
                 if category=="fill":
                     fills+=1
@@ -1016,7 +1070,7 @@ def execute(params, context, state):
         holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
     summary = f"扫描 {scanned} 条 · 匹配 {matched} 个链接 · 已受理 {accepted} · 队列 {waiting} · 待核对 {len(holds)}" if active else f"只读预览 · 扫描 {scanned} 条 · 匹配 {matched} 个链接 · 未提交"
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
-        state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted, errors=errors[:4], details=records, holds=holds))
+        state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds))
     if errors:
         print(summary, flush=True)
         raise RuntimeError(" / ".join(errors[-4:]))
@@ -1031,7 +1085,7 @@ def execute(params, context, state):
     if holds:
         ui.append({"type": "table", "label": "先查网盘记录，避免重复提交", "headers": ["标题", "重试编号"], "rows": [list(r) for r in holds]})
     if submitted:
-        ui.append({"type": "table", "label": "本轮已受理", "headers": ["标题", "类型", "目标"], "rows": submitted})
+        ui.append({"type": "table", "label": "本轮已受理", "headers": ["标题", "类型", "目标"], "rows": submitted[:100]})
     if rows:
         ui.append({"type": "table", "label": "提交前快照 · 最多 100 条", "headers": ["源", "标题", "类型", "处理方式"], "rows": rows})
     else:
@@ -1043,7 +1097,7 @@ def execute(params, context, state):
         elif baseline:
             reason="首次已记录旧资源，开启自动补番可补缺集"
         elif waiting:
-            reason="任务排队中，请查看优选等待时间或提交上限"
+            reason="任务排队中，将按优选等待时间或后续调度继续"
         else:
             reasons=list(dict.fromkeys(r for _,r in records if r not in ("待提交","首次跳过")))
             reason="、".join(reasons[:2]) or ("没有新资源，旧集可开启自动补番" if scanned else "订阅暂时没有资源")
@@ -1120,7 +1174,158 @@ def search_resources(query, params, context):
     return {"items": list(matches.values())}
 
 
-def run(params, context):
+
+def sync_account(state,params,context,fid,login=None,background=False):
+    feed=next((s for s in combined(params,state) if personal(s) and uid(s)==fid),None)
+    if not feed:
+        raise ValueError("请先添加并启用蜜柑个人 RSS")
+    previous=state.get("account",{})
+    if previous.get("fid")!=fid:
+        previous={}
+    try:
+        result=mikan_account.sync(context,credentials(params)[1],checked_proxy(params),feed,previous,login,background)
+    except Exception as exc:
+        msg="蜜柑连接失败，请检查网络、登录信息和个人 RSS"
+        if isinstance(exc,RuntimeError) and str(exc).startswith(("会话失效","登录失效","未读到蜜柑","蜜柑名单格式")):
+            msg=str(exc)
+        if login is None:
+            previous["error"]=msg
+        raise RuntimeError(msg) from None
+    result["fid"]=fid
+    known=state.setdefault("series",{})
+    for mid,card in result["entries"].items():
+        sid=next((k for k,v in known.items() if v.get("bangumi")==mid and not v.get("alias")),None)
+        p=series.parse(card["name"]+" - 01")
+        if not sid and p and not known.get(p[0],{}).get("alias") and known.get(p[0],{}).get("bangumi",mid)==mid:
+            sid=p[0]
+        sid=sid or uid("mikan:"+mid)
+        x=known.setdefault(sid,dict(name=card["name"],latest=0,season=p[2] if p else 1))
+        x.update(bangumi=mid,account_feed=fid,official=card["name"])
+        if card["poster"] and not x.get("poster"):
+            x["poster"]=card["poster"]
+        card["sid"]=sid
+    state["account"]=result
+
+
+def account_lanes(db,fid,account):
+    for mid,card in account.get("entries",{}).items():
+        db.execute("""INSERT INTO lanes(feed,sid,lane,anchor,active,label) VALUES(?,?,?,?,1,'蜜柑订阅')
+        ON CONFLICT(feed,sid,lane) DO UPDATE SET active=1,due=CASE WHEN checked<? THEN 0 ELSE due END""",
+        (fid,card["sid"],"account-"+mid,mid,account["at"]))
+
+
+def fetch_account_lane(db,row,shows,cfg):
+    fid,sid,lane,mid=(row[k] for k in ("feed","sid","lane","anchor"))
+    x=shows[sid]
+    try:
+        dates,sizes={},{}
+        url="https://mikanani.me/RSS/Bangumi?bangumiId="+mid
+        raw=request(url,checked_proxy(cfg),timeout=4)
+        found=[]
+        for title,links in entries(raw,dates=dates,sizes=sizes):
+            p=series.parse(clean(title))
+            links={k:v for k,v in links.items() if v[0]=="磁力"}
+            if not p or not links:
+                continue
+            other,name,season,ep=p
+            if season!=x["season"] and (season!=1 or re.search(r"(?i)S01E|第一季|第1季",title)):
+                continue
+            item=shows.setdefault(other,dict(name=name,season=season,latest=ep))
+            if item.get("bangumi",mid)!=mid or item.get("separate") or item.get("alias",sid)!=sid:
+                continue
+            item.update(bangumi=mid,account_feed=fid)
+            if other!=sid and not any(item.get(k) for k in ("owned","manual_match","stop","preferred","manual_total")):
+                item["alias"]=sid
+            x["latest"]=max(x["latest"],ep)
+            found.append((title,ep,links))
+        with db:
+            db.execute("UPDATE resources SET current=0 WHERE feed=? AND sid=? AND lane=?",(fid,sid,lane))
+            for title,ep,links in found:
+                store_resource(db,fid,sid,lane,title,ep,links,dates,sizes)
+            db.execute("UPDATE lanes SET checked=?,due=?,failed=0 WHERE feed=? AND sid=? AND lane=?",
+                (time.time(),time.time()+21600,fid,sid,lane))
+        return True
+    except follow.ERRORS:
+        with db:
+            db.execute("UPDATE lanes SET failed=failed+1,checked=?,due=? WHERE feed=? AND sid=? AND lane=?",
+                (time.time(),time.time()+900,fid,sid,lane))
+        return False
+
+
+def cloud(params):
+    try:
+        from p115client import P115Client
+        base,token=credentials(params)
+        result=request(base+"/api/115/openapi-cookie",token=token,body={},timeout=4)
+        if not result or not isinstance(result.get("cookie"),str) or not result["cookie"].strip():
+            raise ValueError()
+        return P115Client(result["cookie"])
+    except Exception:
+        raise RuntimeError("无法连接 115，请核对本体授权及可信插件权限") from None
+
+
+def cloud_action(action,payload,context,state,params):
+    if action=="stage_off":
+        state.setdefault("stage",{})["enabled"]=False
+        save_state(state,context)
+        return dashboard(params,state,context)
+    c=cloud(params)
+    try:
+        if action=="folders":
+            return staging.browse(c,str(payload.get("id") or "0"))
+        if action=="stage_default":
+            v=media_get(params)("/api/media/providers")["transfer"]["targets"]["115"]
+            return staging.default_target(c,v)
+        if action=="stage_poll":
+            staging.poll(c,context,time.monotonic()+7)
+            state.pop("poll_error",None)
+            save_state(state,context)
+        elif action=="stage_on":
+            if payload.get("confirmed") is not True:
+                raise ValueError("请先确认暂存目录未被监控")
+            state["stage"]=staging.setup(c,str(payload.get("stage")),str(payload.get("target")))
+            save_state(state,context)
+    except Exception as exc:
+        if isinstance(exc,(RuntimeError,ValueError)) and str(exc).startswith(("已有同名","暂存与","请先确认","目录已","TTD 未","无法唯一","无法确认")):
+            raise
+        raise RuntimeError("无法核对 115 目录或任务，请检查网盘、目录及授权") from None
+    return dashboard(params,state,context)
+
+
+def run(params,context):
+    started=time.monotonic()
+    if params.get("_only") or params.get("diagnose"):
+        return full_run(params,context)
+    # 本体不区分定时心跳和手动运行。侧栏的立即检查始终绕过此门控。
+    p=effective(params,context)
+    state=load_state(context)
+    progress=staging.overview(context)
+    summary="暂无待移交任务"
+    if any(v for k,v in progress["counts"].items() if k!="已移交"):
+        try:
+            staging.poll(cloud(p),context,time.monotonic()+35)
+            summary="已检查 115 暂存任务"
+            state.pop("poll_error",None)
+        except Exception:
+            summary=state["poll_error"]="115 暂存检查失败，请核对授权"
+        save_state(state,context)
+    tick=int((time.time()+28800)//21600)
+    if state.get("last_tick")==tick and not state.get("continue_queue"):
+        return dict(ui=[dict(type="text",text=summary+"，每 6 小时检查订阅，立即执行请到追更墙。")],accepted=0)
+    state["last_tick"]=tick
+    state.pop("continue_queue",None)
+    a=state.get("account",{})
+    if a.get("fid") in {uid(f) for f in combined(p,state)} and (a.get("tick")!=tick or a.get("error")):
+        try:
+            sync_account(state,p,context,a["fid"],background=True)
+            state["account"]["tick"]=tick
+        except RuntimeError:
+            pass
+    save_state(state,context)
+    return full_run(dict(params,_budget=max(25,int(started+250-time.monotonic()))),context)
+
+
+def full_run(params, context):
     state = load_state(context)
     params = effective(params,context)
     if params.get("diagnose") is True:
@@ -1157,7 +1362,7 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
     cards = []
     for key, source in sources.items():
         c = state["checks"].get(key, {})
-        cards.append(dict(id=key, name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
+        cards.append(dict(id=key, personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
                           enabled=source["enabled"], manual=source.get("manual", False),
                           rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), count=c.get("count",0), matched=c.get("matched",0),
                           recent=c.get("recent",[]), error=c.get("error",""), new=c.get("new",0)))
@@ -1180,7 +1385,12 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
     if mode=="gaps":
         items=[x for x in items if x["available"] and not x["stopped"]]
     page=min(max(0,page),max(0,(len(items)-1)//24))
-    return dict(cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
+    a=state.get("account",{})
+    account=dict(id=a.get("fid",""),count=len(a.get("entries",{})),error=a.get("error",""),
+                 periods=len(a.get("windows",{})),total=a.get("total",0))
+    stage=state.get("stage",{})
+    return dict(account=account,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+                tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
                 autoDisk=params.get("_auto",False), pinned=state.get("auto_disk",""), metadata=params.get("metadata",True),
@@ -1191,6 +1401,23 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
 def handle_page_action(action, payload, context):
     state = load_state(context)
     params = effective(context["params"], context)
+    if action in ("folders","stage_default","stage_on","stage_off","stage_poll"):
+        return cloud_action(action,payload,context,state,params)
+    if action in ("account_login","account_sync","account_off"):
+        if action=="account_login" and state.get("account",{}).get("fid",payload.get("id"))!=payload.get("id"):
+            raise ValueError("请先断开另一个蜜柑账号")
+        if action=="account_off":
+            (Path(context["data_dir"])/"account.enc").unlink(missing_ok=True)
+            old=state.pop("account",{})
+            with closing(catalog(context)) as db,db:
+                db.execute("UPDATE lanes SET active=0 WHERE feed=? AND lane LIKE 'account-%'",(old.get("fid"),))
+        else:
+            try:
+                sync_account(state,params,context,payload.get("id"),payload if action=="account_login" else None)
+            finally:
+                save_state(state,context)
+        save_state(state,context)
+        return dashboard(params,state,context)
     if action=="proxy_test":
         base,token=credentials(params)
         result=request(base+"/api/proxy_settings/test",token=token,body={},timeout=8)
@@ -1203,20 +1430,10 @@ def handle_page_action(action, payload, context):
             raise ValueError("请点击「立即检查并转存」确认本次操作")
         if fid not in {uid(f) for f in combined(params,state)}:
             raise ValueError("订阅已暂停或移除")
-        limits=defaults()
-        limits["fill_limit"]=context["params"].get("limit",limits["limit"])
         focused=payload.get("season")
         if focused and focused not in state.get("series",{}):
             raise ValueError("番剧已变化，请刷新")
         cfg=dict(context["params"],active=True,diagnose=False,_only=fid,_season=focused)
-        for field,used in (("limit","used"),("fill_limit","fills")):
-            maximum=int(cfg.get(field,limits[field]))
-            remaining=max(0,maximum-max(0,int(payload.get(used,0))))
-            if field=="limit" and not remaining:
-                return dict(accepted=0,fills=0,limited=True)
-            if field=="fill_limit" and not remaining:
-                cfg["auto_fill"]=False
-            cfg[field]=max(1,remaining)
         _page_deadline=time.monotonic()+11
         try:
             result=run(cfg,context)
@@ -1335,6 +1552,9 @@ def handle_page_action(action, payload, context):
             with closing(catalog(context)) as db,db:
                 db.execute("DELETE FROM resources WHERE feed=?",(key,))
                 db.execute("DELETE FROM lanes WHERE feed=?",(key,))
+            if state.get("account",{}).get("fid")==key:
+                state.pop("account")
+                (Path(context["data_dir"])/"account.enc").unlink(missing_ok=True)
             del state["sources"][key]
             state["checks"].pop(key, None)
             save_state(state, context)
@@ -1449,7 +1669,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             log(title,"等待优选 · "+options["hours"]+" 小时")
             continue
         row=(jid,title,kind,link,category,upgrade,"手选" if picked else why)
-        score=(picked,rank)
+        score=(picked,follow.group(title) in show.get("rss_groups",[]) and not options.get("groups"),rank)
         if key not in best or score>best[key][0]:
             if key in best:
                 skip[best[key][1][0]]="同集另有优先版本"
@@ -1638,6 +1858,10 @@ def wall(state,params,context):
             dest=state.get("series",{}).get(k,{}).get("alias",k)
             visible.setdefault(dest,set()).update(eps)
             show_feeds.setdefault(dest,set()).add(uid(f))
+    a=state.get("account",{})
+    if a.get("fid") in {uid(f) for f in active_feeds}:
+        for card in a.get("entries",{}).values():
+            show_feeds.setdefault(card["sid"],set()).add(a["fid"])
     out=[]
     aliases={}
     for k,v in state.get("series",{}).items():
@@ -1652,7 +1876,11 @@ def wall(state,params,context):
     for k,show in state.get("series",{}).items():
         if show.get("alias"):
             continue
+        if a.get("fid") and show.get("account_feed")==a["fid"] and show.get("bangumi") not in a["entries"] and not (show_feeds.get(k,set())-{a["fid"]}):
+            continue
         show=dict(show,auto_stop=params.get("auto_stop",True))
+        if show.get("official"):
+            show["name"]=show["official"]
         if not params.get("inventory",True) or time.time()-show.get("inventory_time",0)>21600:
             show.pop("inventory",None)
         progress=series.progress(show,done.get(k,set()))

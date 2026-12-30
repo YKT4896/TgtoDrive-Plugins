@@ -1,0 +1,307 @@
+"""115 磁链任务。每个任务有独立目录；不删除文件或目录。"""
+from contextlib import closing, redirect_stdout
+import io
+from pathlib import Path
+import hashlib
+import json
+import re
+import sqlite3
+import time
+import series
+
+VIDEO={".mkv",".mp4",".avi",".mov",".ts",".m4v",".webm"}
+SUB={".ass",".srt",".ssa",".vtt",".sub",".idx"}
+
+
+def safe(name):
+    return re.sub(r'[\x00-\x1f\\/:*?"<>|\[\]【】]+'," ",name).strip(" .")[:64]
+
+
+def stem(name,season,ep,source):
+    title=safe(name)
+    if not title or not (0<season<=99 and 0<ep<=999):
+        raise ValueError("片名或季集不明确")
+    specs=[]
+    def add(pattern,value):
+        if re.search(pattern,source,re.I):
+            specs.append(value)
+    q=re.search(r"(?i)(2160|1080|720|480)p?",source)
+    if q:
+        specs.append(q[1]+"p")
+    elif re.search(r"(?i)\b4k\b",source):
+        specs.append("2160p")
+    for pattern,value in [(r"web[ .-]?dl","WEB-DL"),("webrip","WEBRip"),("blu-?ray","BluRay"),
+                          (r"hevc|[hx]\.?265","HEVC"),(r"avc|[hx]\.?264","AVC"),("AV1","AV1"),
+                          ("10[ -]?bit","10bit"),("HDR","HDR"),("AAC","AAC"),("FLAC","FLAC"),
+                          ("CHS|简|簡","CHS"),("CHT|繁","CHT")]:
+        add(pattern,value)
+    group=series.GROUP.match(source)
+    if group and safe(group[1]) and not re.search("新番|1080|2160|720",group[1]):
+        specs.append(safe(group[1])[:24])
+    return (f"{title} - S{season:02}E{ep:02} "+".".join(specs)).strip()
+
+
+def database(context):
+    db=sqlite3.connect(Path(context["data_dir"])/"handoff.sqlite3")
+    db.execute("CREATE TABLE IF NOT EXISTS handoff(id TEXT PRIMARY KEY,updated REAL,phase TEXT,body TEXT)")
+    return db
+
+
+def put(db,t,phase):
+    t["phase"]=phase
+    with db:
+        db.execute("INSERT OR REPLACE INTO handoff VALUES(?,?,?,?)",(t["id"],time.time(),phase,json.dumps(t)))
+
+
+def overview(context):
+    if not (Path(context["data_dir"])/"handoff.sqlite3").exists():
+        return dict(counts={},rows=[])
+    with closing(database(context)) as db:
+        counts=dict(db.execute("SELECT phase,count(*) FROM handoff GROUP BY phase"))
+        rows=[]
+        for raw, in db.execute("SELECT body FROM handoff ORDER BY phase='已移交',updated DESC LIMIT 80"):
+            t=json.loads(raw)
+            rows.append([t["stem"],t["phase"],t.get("note",""),t.get("sid",""),t["ep"]])
+        return dict(counts=counts,rows=rows)
+
+
+def checked(ret):
+    if not isinstance(ret,dict) or ret.get("state") not in (True,1):
+        raise RuntimeError("115 未确认操作，请检查授权或网盘任务")
+    return ret
+
+
+def ident(i):
+    if not re.fullmatch(r"[1-9]\d{0,22}",str(i)):
+        raise ValueError("目录或文件编号无效")
+    return str(i)
+
+
+def listing(c,cid):
+    offset=0
+    while True:
+        r=checked(c.fs_files({"cid":str(cid),"offset":offset,"limit":500,"show_dir":1},timeout=5))
+        if not isinstance(r.get("data"),list) or "count" not in r:
+            raise RuntimeError("115 目录返回异常")
+        if str(cid)!="0" and str((r.get("path") or [{}])[-1].get("cid"))!=str(cid):
+            raise RuntimeError("目录位置变化，请重新选择")
+        for f in r["data"]:
+            file=bool(f.get("fid"))
+            yield ident(f["fid"] if file else f["cid"]),f["n"],file
+        offset+=len(r["data"])
+        if offset>=int(r["count"]):
+            return
+        if not r["data"]:
+            raise RuntimeError("目录读取不完整")
+
+
+def pathof(c,cid):
+    if str(cid)=="0":
+        return []
+    r=checked(c.fs_files({"cid":ident(cid),"limit":1},timeout=5))
+    path=[(ident(x["cid"]),x["name"]) for x in r["path"] if str(x["cid"])!="0"]
+    if not path or path[-1][0]!=str(cid):
+        raise RuntimeError("无法确认目录")
+    return path
+
+
+def location(c,cid):
+    path=pathof(c,cid)
+    return dict(id=str(cid),path="/"+"/".join(n for _,n in path),parent=path[-2][0] if len(path)>1 else "0")
+
+
+def browse(c,cid):
+    result=location(c,cid)
+    result["folders"]=[[k,n] for k,n,file in listing(c,cid) if not file]
+    return result
+
+
+def default_target(c,v):
+    cid=v.get("folder_id") or v.get("cid") or v.get("dir_id")
+    if cid:
+        return location(c,ident(cid))
+    path=str(v.get("path") or "")
+    if not path.startswith("/") or not path.strip("/"):
+        raise ValueError("TTD 未返回完整目录，请手动选择移交目录")
+    cid="0"
+    for name in path.strip("/").split("/"):
+        matches=[k for k,n,file in listing(c,cid) if not file and n==name]
+        if len(matches)!=1:
+            raise ValueError("无法唯一定位保存位置，请手动选择")
+        cid=matches[0]
+    return location(c,cid)
+
+
+def separate(a,b):
+    a,b=a.rstrip("/")+"/",b.rstrip("/")+"/"
+    if a.casefold().startswith(b.casefold()) or b.casefold().startswith(a.casefold()):
+        raise ValueError("暂存与移交位置不能相同或互相包含")
+
+
+def create(c,pid,name):
+    result=checked(c.fs_mkdir(name,pid,timeout=5))
+    return ident(result.get("cid") or result.get("file_id"))
+
+
+def account(c):
+    return hashlib.sha256(ident(c.user_id).encode()).hexdigest()
+
+
+def validate(c,settings):
+    if settings["account"]!=account(c):
+        raise ValueError("115 账号已变化，请重新确认目录")
+    for key in ("stage","target"):
+        loc=settings[key]
+        if location(c,loc["id"])["path"]!=loc["path"]:
+            raise ValueError("目录已变更，请重新确认位置")
+    separate(settings["stage"]["path"],settings["target"]["path"])
+
+
+def setup(c,stage,target):
+    dest=location(c,ident(target))
+    if stage=="auto":
+        separate("/RSS追更暂存",dest["path"])
+        if any(n=="RSS追更暂存" for _,n,_ in listing(c,"0")):
+            raise ValueError("已有同名目录，请在暂存位置选择该目录复用")
+        stage=create(c,"0","RSS追更暂存")
+    src=location(c,ident(stage))
+    separate(src["path"],dest["path"])
+    return dict(stage=src,target=dest,account=account(c),enabled=True)
+
+
+def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid=""):
+    with closing(database(context)) as db:
+        if db.execute("SELECT 1 FROM handoff WHERE id=?",(jid,)).fetchone():
+            raise RuntimeError("已有暂存记录，禁止重复提交")
+        base=settings["stage"]["id"]
+        folder=safe(name)
+        newname=stem(name,season,ep,title)
+        dirs=[k for k,n,file in listing(c,base) if not file and n==folder]
+        if len(dirs)>1:
+            raise ValueError("暂存子目录冲突")
+        parent=dirs[0] if dirs else create(c,base,folder)
+        leaf=f"S{season:02}E{ep:02}-{digest[:12]}"
+        if any(n==leaf for _,n,_ in listing(c,parent)):
+            raise ValueError("已存在同名任务目录，需核对")
+        cid=create(c,parent,leaf)
+        t=dict(id=jid,sid=sid,settings=settings,cid=cid,parent=parent,hash=digest,stem=newname,ep=ep,season=season)
+        put(db,t,"提交待核对")
+        checked(c.clouddownload_task_add_url({"url":link,"wp_path_id":cid},timeout=5))
+        put(db,t,"下载中")
+
+
+def files(c,t):
+    root=t["cid"]
+    items=list(listing(c,root))
+    if len(items)==1 and not items[0][2]:
+        items=list(listing(c,items[0][0]))
+    if any(not file for _,_,file in items):
+        raise ValueError("包含其他子目录，请核对")
+    videos=[(k,n) for k,n,file in items if file and Path(n).suffix.lower() in VIDEO]
+    if len(videos)!=1:
+        raise ValueError("未找到唯一正片或包含多集，请核对")
+    key,n=videos[0]
+    p=series.parse(Path(n).stem)
+    if series.PACK.search(Path(n).stem) or series.collection(Path(n).stem) or (p and (p[3]!=t["ep"] or (p[2]!=1 and p[2]!=t["season"]))):
+        raise ValueError("实际文件季集与订阅冲突")
+    mapping={key:t["stem"]+Path(n).suffix}
+    for k,v,file in items:
+        suffix=Path(v).suffix
+        if file and suffix.lower() in SUB:
+            base=Path(v).stem
+            original=Path(n).stem
+            if base!=original and not base.startswith(original+"."):
+                raise ValueError("外挂字幕归属不明确")
+            mapping[k]=t["stem"]+base[len(original):]+suffix
+    if len({v.casefold() for v in mapping.values()})!=len(mapping) or any(len(v.encode())>250 for v in mapping.values()):
+        raise ValueError("文件名冲突或过长")
+    return mapping
+
+
+def advance(c,db,t,completed):
+    settings=t["settings"]
+    validate(c,settings)
+    ids=[k for k,_ in pathof(c,t["cid"])]
+    if ids[-3:]!=[settings["stage"]["id"],t["parent"],t["cid"]]:
+        raise ValueError("任务目录发生变化")
+    if t["phase"] in ("下载中","提交待核对"):
+        status=completed.get(t["hash"])
+        if status in (-1,3):
+            raise ValueError("115 下载失败，请核对任务")
+        if status!=2:
+            t["note"]="等待 115 返回完成记录" if status is None else ""
+            return
+        t["names"]=files(c,t)
+        put(db,t,"待改名")
+    dest=settings["target"]["id"]
+    names=t["names"]
+    existing={n.casefold():k for k,n,_ in listing(c,dest)}
+    if any(v.casefold() in existing and existing[v.casefold()]!=k for k,v in names.items()):
+        raise ValueError("移交目录存在同名文件，未覆盖")
+    if t["phase"]=="移交待核对":
+        if all(existing.get(v.casefold())==k for k,v in names.items()):
+            put(db,t,"已移交")
+        else:
+            t["note"]="移动结果未确认，请检查 115 或 TTD 记录"
+        return
+    def current():
+        rows=list(listing(c,t["cid"]))
+        if len(rows)==1 and not rows[0][2]:
+            rows=list(listing(c,rows[0][0]))
+        return {k:n for k,n,file in rows if file}
+    source=current()
+    if not set(names)<=source.keys():
+        raise ValueError("文件已变化，请核对")
+    if t["phase"]=="待改名":
+        changes=[(k,v) for k,v in names.items() if source[k]!=v]
+        if changes:
+            if any(v.casefold() in {s.casefold() for s in source.values()} for _,v in changes):
+                raise ValueError("暂存目录有同名文件")
+            with redirect_stdout(io.StringIO()):
+                checked(c.fs_rename(changes,timeout=5))
+        if not names.items()<=current().items():
+            raise RuntimeError("等待确认改名")
+        put(db,t,"待移交")
+    if not names.items()<=current().items():
+        raise ValueError("移交前文件名发生变化")
+    put(db,t,"移交待核对")
+    result=c.fs_move(list(names),dest,timeout=5)
+    if isinstance(result,dict) and result.get("state") is False:
+        put(db,t,"待移交")
+    checked(result)
+    moved={k:n for k,n,file in listing(c,dest) if file}
+    if names.items()<=moved.items():
+        put(db,t,"已移交")
+    else:
+        t["note"]="115 已受理移动，目标文件待核对，可能已被 TTD 整理"
+
+
+def poll(c,context,deadline):
+    with closing(database(context)) as db:
+        tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase!='已移交' ORDER BY updated")]
+        completed={}
+        needed={t["hash"] for t in tasks if t["phase"] in ("下载中","提交待核对")}
+        if any(t["phase"] in ("下载中","提交待核对") for t in tasks):
+            page=1
+            while time.monotonic()<deadline:
+                r=checked(c.clouddownload_task_list(page,timeout=5))
+                for row in r.get("tasks",[]):
+                    completed[str(row.get("info_hash","")).lower()]=int(row.get("status",0))
+                if needed<=completed.keys() or page>=int(r.get("page_count",1)):
+                    break
+                page+=1
+        for t in tasks:
+            if time.monotonic()>=deadline:
+                break
+            t["note"]=""
+            try:
+                advance(c,db,t,completed)
+            except (ValueError,RuntimeError) as exc:
+                tb=exc.__traceback__
+                while tb.tb_next:
+                    tb=tb.tb_next
+                t["note"]=str(exc) if tb.tb_frame.f_code.co_filename==__file__ and not str(exc).isascii() else "暂未完成，请核对授权、目录和文件"
+            except Exception:
+                t["note"]="115 操作待核对"
+            put(db,t,t["phase"])
+
