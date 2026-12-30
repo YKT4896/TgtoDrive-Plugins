@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "从侧栏「RSS追更订阅」进入连接向导，验证令牌、选择网盘并添加订阅。每 6 小时追更，支持分季海报、补集和字幕组优先。",
+  "description": "填入 RSS 与 OpenAPI 令牌，在追更墙查看保存位置。每 6 小时检查，自动转存需手动开启。",
   "heartbeat": {
     "cron": "0 */6 * * *"
   },
@@ -33,10 +33,13 @@
       "repair",
       "retry_job",
       "alias",
-      "wall_page"
+      "wall_page",
+      "posters",
+      "unknown"
     ],
     "image_origins": [
-      "https://image.tmdb.org"
+      "https://image.tmdb.org",
+      "https://mikanani.me"
     ]
   },
   "media_sources": [
@@ -49,7 +52,7 @@
   "inputs": [
     {
       "name": "token",
-      "label": "OpenAPI 令牌（自动转存必填）",
+      "label": "OpenAPI 令牌",
       "type": "password",
       "default": "",
       "help": "在「实用工具 → OpenAPI」创建访问令牌，复制后粘贴到这里。仅浏览订阅可留空。保存后管理员可在服务器上读取令牌，请勿分享。"
@@ -84,9 +87,13 @@
     {
       "name": "target",
       "type": "select",
-      "label": "磁链保存到哪个网盘？",
-      "default": "none",
+      "label": "默认磁链网盘",
+      "default": "auto",
       "options": [
+        {
+          "value": "auto",
+          "label": "自动识别唯一可用网盘"
+        },
         {
           "label": "先预览，暂不下载磁链",
           "value": "none"
@@ -104,7 +111,7 @@
           "value": "guangya"
         }
       ],
-      "help": "请先在 TgtoDrive 中登录该网盘，核对「影视探索」的保存目录。"
+      "help": "多个网盘请到侧栏「保存位置」勾选。侧栏选择优先。"
     },
     {
       "name": "shares",
@@ -187,7 +194,7 @@
       "name": "metadata",
       "label": "通过本体匹配海报与季集信息",
       "default": true,
-      "help": "仅提交识别出的片名给本体搜索，每轮最多匹配两部。只自动采用唯一同名结果。"
+      "help": "仅匹配唯一同名结果，自动重试缺图剧集。"
     }
   ],
   "ui": {
@@ -202,11 +209,11 @@
             "children": [
               {
                 "type": "text",
-                "text": "首次使用推荐打开侧栏的「连接向导」，自动读取网盘及目录。向导已连接时使用向导令牌和网盘，下面的自动转存开关仍然有效。"
+                "text": "保存后打开侧栏「RSS追更订阅」查看追更墙和保存位置。多个网盘可在侧栏勾选。已用侧栏配置的令牌优先。"
               },
               {
                 "type": "field",
-                "name": "token"
+                "name": "feeds"
               },
               {
                 "type": "link",
@@ -214,12 +221,8 @@
                 "href": "https://mikanani.me/Home/MyBangumi"
               },
               {
-                "type": "text",
-                "text": "登录蜜柑后复制个人 RSS 链接，只需填一次。已在侧栏添加的订阅无需重复填写。"
-              },
-              {
                 "type": "field",
-                "name": "feeds"
+                "name": "token"
               },
               {
                 "type": "button",
@@ -227,22 +230,6 @@
                 "action": "run",
                 "params": {
                   "diagnose": true
-                }
-              },
-              {
-                "type": "field",
-                "name": "target"
-              },
-              {
-                "type": "button",
-                "label": "只看预览",
-                "action": "run",
-                "params": {
-                  "active": false,
-                  "diagnose": false
-                },
-                "style": {
-                  "tone": "primary"
                 }
               },
               {
@@ -260,6 +247,10 @@
             "type": "group",
             "label": "筛选与补存",
             "children": [
+              {
+                "type": "field",
+                "name": "target"
+              },
               {
                 "type": "field",
                 "name": "include"

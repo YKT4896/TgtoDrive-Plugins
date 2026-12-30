@@ -77,7 +77,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.7", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.0.8", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -159,7 +159,7 @@ def identify(link):
             return "分享", u.hostname + u.path.rstrip("/"), link
 
 
-def entries(data, details=False):
+def entries(data, details=False, dates=None):
     if b"<!DOCTYPE" in data.upper().replace(b"\0", b""):
         raise RuntimeError("订阅含 DTD 或返回了网页，请检查 RSS 地址")
     try:
@@ -173,6 +173,8 @@ def entries(data, details=False):
         if tag(item) not in ("item", "entry"):
             continue
         title = next(("".join(e.itertext()).strip() for e in item if tag(e) == "title"), "") or "未命名"
+        if dates is not None:
+            dates[title]=next((clean(e.text)[:55] for e in item.iter() if tag(e) in ("pubdate","published","updated") and e.text),"")
         parts = [v for e in item.iter() for v in (e.text, e.get("href"), e.get("url"), e.get("magnetURI"), e.tail) if v]
         content = "\n".join(parts)
         found = {}
@@ -335,8 +337,15 @@ def execute(params, context, state):
     exclude = [w.strip() for w in re.split("[,，\n]", cfg["exclude"].casefold()) if w.strip()]
     if active and not include and any(urlsplit(f).hostname in MIKAN and urlsplit(f).path.lower().rstrip("/") == "/rss/classic" for f in feeds):
         raise ValueError("全站订阅请先填写片名筛选，以免转存全部更新")
-    if active and target == "none" and not shares:
+    selected = cfg.get("_targets") or ([target] if target != "none" else [])
+    if active and not selected and not shares:
         raise ValueError("请先选择离线目标或分享网盘")
+    if active and any(set(state.get("rules",{}).get(uid(f),{}).get("targets",[]))-set(selected) for f in feeds):
+        raise ValueError("订阅的网盘已取消，请在「我的订阅 → 筛选与偏好」重新选择")
+    if active and cfg.get("_targets"):
+        ready = {v["id"] for v in drives(media_get(cfg)("/api/media/providers")) if v["ready"]}
+        if not set(selected) <= ready:
+            raise ValueError("已选网盘目录不可用，请到侧栏「保存位置」核对，未提交任务")
     call = api_config(cfg) if active else None
     retry = cfg["retry"].strip()
     if retry and not re.fullmatch("[0-9a-f]{12}", retry):
@@ -356,30 +365,40 @@ def execute(params, context, state):
     path = Path(context["data_dir"]) / "mikan.sqlite3"
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS job_targets(id TEXT PRIMARY KEY, provider TEXT);
             CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, scope TEXT, title TEXT, kind TEXT, link TEXT, status TEXT, ticket TEXT);
         """)
-        done, blocked = series.submitted(db,state.get("series",{}))
+        done, blocked = series.submitted(db,shows)
+        by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
         for n, feed in enumerate(feeds, 1):
             rule = state.get("rules",{}).get(uid(feed),{})
-            scope = hashlib.sha256(json.dumps([feed, include, exclude, target, sorted(shares)]).encode()).hexdigest()
-            scope_rules[scope] = rule
-            if not personal(feed):
-                scopes.append(scope)
-            first = not db.execute("SELECT 1 FROM sources WHERE id=?", (scope,)).fetchone()
+            disks = rule.get("targets") or selected or ["none"]
+            if not set(disks) <= set(selected or ["none"]):
+                if active:
+                    raise ValueError("订阅的网盘已取消，请在筛选与偏好重新选择")
+                disks=selected or ["none"]
+            routes = {}
+            for disk in disks:
+                scope = hashlib.sha256(json.dumps([feed, include, exclude, disk, sorted(shares)]).encode()).hexdigest()
+                scope_rules[scope] = dict(rule,_shares=shares)
+                routes[disk] = scope, not db.execute("SELECT 1 FROM sources WHERE id=?", (scope,)).fetchone()
+                if not personal(feed):
+                    scopes.append(scope)
             if time.monotonic() >= deadline:
                 errors.append("检查超时，请减少订阅源")
                 break
             try:
                 raw = request(feed, proxy, timeout=8) if single else request(feed, proxy)
-                items = list(entries(raw, True))
+                dates = {}
+                items = list(entries(raw, True, dates))
                 info = state["checks"].setdefault(uid(feed), {})
                 seen = set(info.get("seen", []))
                 new = [clean(t) for t, _, k in items if "seen" in info and k not in seen]
                 info.update(name="蜜柑 · 我的订阅" if personal(feed) else channel(raw), count=len(items), checked=stamp(), error="", matched=0,
                             latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
-                            seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={})
+                            seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={}, unknown={})
                 if new:
                     state["history"].insert(0, dict(time=stamp(), text=f"{info['name']} · 更新 {len(new)} 条", sent=[[t] for t in new[:10]], errors=[]))
             except RuntimeError as exc:
@@ -389,19 +408,32 @@ def execute(params, context, state):
             scanned += len(items)
             with db:
                 if active and personal(feed):
-                    scopes.append(scope)
+                    scopes.extend(sc for sc,_ in routes.values())
                     # 个人源变动时，只提交当前仍在该订阅中的资源。保留记录，重新出现可恢复。
-                    db.execute("UPDATE jobs SET status='absent' WHERE scope=? AND status='queue'", (scope,))
+                    db.executemany("UPDATE jobs SET status='absent' WHERE scope=? AND status='queue'", [(sc,) for sc,_ in routes.values()])
                 for title, links, _ in items:
                     text = title.casefold()
                     if any(w in text for w in exclude) or (include and not any(all(w in text for w in group) for group in include)) or not series.allowed(title,rule):
                         log(title,"关键词过滤")
                         continue
                     episode = series.remember(state,info,clean(title)) if links else None
+                    if links and not episode:
+                        for digest,(kind,_) in links.items():
+                            if kind=="磁力":
+                                info["unknown"][digest]=dict(title=clean(title),date=dates.get(title,""))
                     repair = False
                     if episode:
                         sid, ep = episode
                         show = shows[sid]
+                        group=series.GROUP.match(title.replace("【","[").replace("】","]"))
+                        if group and group[1] not in show.setdefault("groups",[]) and len(show["groups"])<12:
+                            show["groups"].append(group[1])
+                        if urlsplit(feed).hostname in MIKAN:
+                            for kind,link in links.values():
+                                if kind=="磁力" and not show.get("mikan_hash"):
+                                    show["mikan_hash"]=identify(link)[1]
+                                    if not show.get("poster"):
+                                        show.pop("attempt",None)
                         progress = series.progress(show,done.get(sid,set()))
                         if progress["stopped"] or ep in show.get("owned",[]):
                             log(title,"已停追或已拥有")
@@ -416,43 +448,46 @@ def execute(params, context, state):
                         info["matched"] += 1
                         if not info["latest"]:
                             info["latest"] = clean(title)
-                        dest = ",".join(sorted(shares)) if kind == "分享" else target
-                        enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
-                        jid = key + ":" + ("share" if kind == "分享" else dest)
-                        old = db.execute("SELECT status,scope FROM jobs WHERE id=?", (jid,)).fetchone()
-                        if old and (old[0] == "absent" or (old[0] == "skip" and old[1] != scope)):
-                            old = None
-                        status = old[0] if old else ("old" if first and not (backfill or repair) else "queue")
-                        if status == "old" and (backfill or repair):
-                            status = "queue"
-                        label = {"old": "首次跳过", "queue": "待提交", "done": "已提交", "skip": "未匹配网盘", "hold": "待核对"}[status]
-                        if not enabled:
-                            label = "未选目标或不支持"
-                        if enabled and status == "queue" and episode and cfg["smart"]:
-                            if ep in done.get(sid,set()) or episode in blocked:
-                                log(title,"同集已提交或待核对")
+                        for disk in (disks[:1] if kind=="分享" else disks):
+                            scope, first = routes[disk]
+                            dest = ",".join(sorted(shares)) if kind == "分享" else disk
+                            enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
+                            jid = key + ":" + ("share" if kind == "分享" else dest)
+                            old = db.execute("SELECT status,scope FROM jobs WHERE id=?", (jid,)).fetchone()
+                            if old and (old[0] == "absent" or (old[0] == "skip" and old[1] != scope)):
+                                old = None
+                            status = old[0] if old else ("old" if first and not (backfill or repair) else "queue")
+                            if status == "old" and (backfill or repair):
+                                status = "queue"
+                            label = {"old": "首次跳过", "queue": "待提交", "done": "已提交", "skip": "未匹配网盘", "hold": "待核对"}[status]
+                            if not enabled:
+                                label = "未选目标或不支持"
+                            if enabled and status == "queue" and episode and cfg["smart"]:
+                                disk_done, disk_blocked = by_disk.get(disk,(done,blocked)) if kind!="分享" else ({},set())
+                                if ep in disk_done.get(sid,set()) or episode in disk_blocked:
+                                    log(title,"同集已提交或待核对")
+                                    continue
+                                score = series.rank(title,preference(rule,show))
+                                choices[jid] = ((sid,ep,disk),score)
+                                key_titles[jid] = clean(title)
+                            if label != "待提交":
+                                log(title,label)
+                            if len(rows) < 100:
+                                rows.append([str(n), clean(title), kind, label + (" · "+disk if len(disks)>1 and kind!="分享" else "")])
+                            if not active or not enabled or status not in ("old", "queue") or (old and status == "old"):
                                 continue
-                            score = series.rank(title,rule)
-                            choices[jid] = (episode,score)
-                            key_titles[jid] = clean(title)
-                        if label != "待提交":
-                            log(title,label)
-                        if len(rows) < 100:
-                            rows.append([str(n), clean(title), kind, label])
-                        if not active or not enabled or status not in ("old", "queue") or (old and status == "old"):
-                            continue
-                        if status == "old":
-                            baseline += 1
-                        db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)
-                                   ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,link=excluded.link,status=excluded.status""",
-                                   (jid, scope, clean(title), kind, link if status == "queue" else "", status))
+                            if status == "old":
+                                baseline += 1
+                            db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)
+                                       ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,link=excluded.link,status=excluded.status""",
+                                       (jid, scope, clean(title), kind, link if status == "queue" else "", status))
                 if active:
-                    db.execute("INSERT OR IGNORE INTO sources VALUES(?)", (scope,))
+                    db.executemany("INSERT OR IGNORE INTO sources VALUES(?)", [(sc,) for sc,_ in routes.values()])
         marks = ",".join("?" for _ in scopes) or "NULL"
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
         submitted = []
-        if not single and connected(cfg) and cfg["metadata"] and not errors:
-            enrich(state,cfg,deadline)
+        if not single and cfg["metadata"]:
+            enrich(state,cfg,min(deadline-15,time.monotonic()+32))
         if choices:
             best = {}
             for key,(episode,score) in choices.items():
@@ -474,11 +509,12 @@ def execute(params, context, state):
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db)
             if not errors:
                 state["repair"] = [sid for sid in wanted if not any(sid in state["checks"].get(uid(f),{}).get("episodes",{}) for f in feeds)]
+            attempted=set()
             for jid, title, kind, link in jobs:
                 if accepted >= limit or time.monotonic() >= deadline:
                     break
                 try:
-                    task = prepare(call, title, kind, link, target, shares)
+                    task = prepare(call, title, kind, link, jid.rsplit(":",1)[1], shares)
                 except RuntimeError as exc:
                     log(title, "预览校验失败")
                     errors.append(f"预览校验失败 · {exc}")
@@ -490,8 +526,22 @@ def execute(params, context, state):
                     continue
                 if time.monotonic() >= deadline:
                     break
+                provider=task[1]["provider"]
+                parsed=series.parse(title) if cfg["smart"] else None
+                if parsed:
+                    sid,_,_,ep=parsed
+                    sid=shows.get(sid,{}).get("alias",sid)
+                    sent,holds=by_disk.get(provider,({},set()))
+                    if (provider,sid,ep) in attempted or ep in sent.get(sid,set()) or (sid,ep) in holds:
+                        with db:
+                            db.execute("UPDATE jobs SET status='absent',link='' WHERE id=?", (jid,))
+                        log(title,"同一网盘本集已提交或待核对")
+                        continue
+                    attempted.add((provider,sid,ep))
                 ticket = os.urandom(6).hex()
                 with db:
+                    if kind=="分享":
+                        db.execute("INSERT OR REPLACE INTO job_targets VALUES(?,?)",(jid,provider))
                     db.execute("UPDATE jobs SET status='hold',ticket=? WHERE id=?", (ticket, jid))
                 try:
                     call(*task)
@@ -608,6 +658,15 @@ def run(params, context):
         return connection_report(params, state)
     before = state["history"][0] if state["history"] else None
     try:
+        if params.get("_auto") and params.get("active"):
+            ready=[v["id"] for v in drives(media_get(params)("/api/media/providers")) if v["ready"]]
+            if len(ready)!=1:
+                raise ValueError("请在侧栏「保存位置」选择网盘，并核对影视探索目录")
+            # 固定首次自动选择，后续网盘变化不能悄悄切换目标。
+            pinned=state.setdefault("auto_disk",ready[0])
+            if ready!=[pinned]:
+                raise ValueError("可用网盘已改变，请到侧栏「保存位置」重新选择")
+            params["target"]=pinned
         return execute(params, context, state)
     except (ValueError, RuntimeError) as exc:
         if not state["history"] or state["history"][0] is before:
@@ -618,7 +677,7 @@ def run(params, context):
             save_state(state, context)
 
 
-def dashboard(params, state, context, page=0):
+def dashboard(params, state, context, page=0, query="", mode="all"):
     sources = dict(state["sources"])
     for url in manual(params):
         sources[uid(url)] = dict(url=url, enabled=True, manual=True)
@@ -633,8 +692,19 @@ def dashboard(params, state, context, page=0):
     for entry in state["history"][:20]:
         history.append(dict(time=entry["time"], text=entry["text"], sent=entry["sent"][:5], errors=entry["errors"], count=len(entry.get("details",[]))))
     items=wall(state,params,context)
+    totalShows=len(items)
+    if query:
+        items=[x for x in items if query.casefold() in (" ".join([x["name"],x.get("preferred",""),*x.get("groups",[])])).casefold()]
+    if mode=="live":
+        items=[x for x in items if not x["stopped"] and not x.get("ended")]
+    if mode=="paused":
+        items=[x for x in items if x["stopped"] or x.get("ended")]
+    if mode=="gaps":
+        items=[x for x in items if x["available"] and not x["stopped"]]
     page=min(max(0,page),max(0,(len(items)-1)//24))
-    return dict(cards=cards, wizard=params.get("_wizard",False), page=page,wallCount=len(items),wall=items[page*24:page*24+24], active=params.get("active",False), connected=connected(params), diagnose=params.get("diagnose",False),
+    return dict(cards=cards, totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wall=items[page*24:page*24+24], active=params.get("active",False), connected=connected(params), diagnose=params.get("diagnose",False),
+                targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
+                autoDisk=params.get("_auto",False), pinned=state.get("auto_disk",""), metadata=params.get("metadata",True),
                 target=params.get("target","none"), shares=params.get("shares",[]),
                 backfill=params.get("backfill",False), history=history)
 
@@ -642,8 +712,32 @@ def dashboard(params, state, context, page=0):
 def handle_page_action(action, payload, context):
     state = load_state(context)
     params = effective(context["params"], context)
+    if action=="posters":
+        show=state.get("series",{}).get(payload.get("id"))
+        broken=payload.get("broken") is True
+        if show and params.get("metadata",True) and (broken or not show.get("poster")) and not show.get("alias"):
+            old=show.pop("poster","")
+            fill_poster(show,params,old.startswith("https://mikanani.me/"))
+            if old and not show.get("poster"):
+                show["poster"]=old
+            save_state(state,context)
+        return dashboard(params,state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],payload.get("mode","all"))
+    if action=="unknown":
+        items=unknown_items(state,params)
+        key=payload.get("id")
+        book=state.get("series",{})
+        if key:
+            dest=payload.get("dest")
+            if key not in items or (dest!="ignore" and (dest not in book or book[dest].get("alias"))):
+                raise ValueError("请刷新后重新选择")
+            state.setdefault("assignments",{})[key]=dest
+            save_state(state,context)
+            return dashboard(params,state,context)
+        start=max(0,int(payload.get("offset",0)))
+        return dict(items=list(items.values())[start:start+25],count=len(items),
+                    shows=[[k,x["name"],x["season"]] for k,x in book.items() if not x.get("alias")])
     if action=="wall_page":
-        return dashboard(params,state,context,int(payload.get("page",0)))
+        return dashboard(params,state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],payload.get("mode","all"))
     if action in ("alias","providers","connect","disconnect","scan","rules","season","lookup","match","log","repair","retry_job"):
         return manage(action,payload,context,state,params)
     if action == "probe":
@@ -686,6 +780,11 @@ def handle_page_action(action, payload, context):
                         globalFeed=urlsplit(url).hostname in MIKAN and urlsplit(url).path.lower().rstrip("/") == "/rss/classic")
         if payload.get("key") != key:
             raise ValueError("地址已改变，请重新预览")
+        quality=payload.get("quality","auto")
+        if quality not in ("auto","2160","1080","720"):
+            raise ValueError("请选择画质")
+        if payload.get("groups") or quality!="auto":
+            state.setdefault("rules",{})[key]=dict(quality=quality,groups=str(payload.get("groups",""))[:500])
         state["sources"][key] = dict(url=url, enabled=True, name=clean(payload.get("name","我的订阅"))[:70])
     else:
         raise ValueError("未知操作")
@@ -694,10 +793,23 @@ def handle_page_action(action, payload, context):
 
 
 
+def preference(rule,show):
+    return dict(rule,groups=show.get("preferred") or rule.get("groups",""),
+                quality=show.get("quality") or rule.get("quality","auto"))
+
+
 def select_jobs(candidates,rules,shows,done,blocked,smart,log,db):
     best, skip = {}, []
+    by_disk = {}
     for jid,title,kind,link,scope in candidates:
         rule = rules.get(scope,{})
+        disk = jid.rsplit(":",1)[1]
+        if disk=="share":
+            share_targets=rule.get("_shares",[])
+            disk=share_targets[0] if len(share_targets)==1 else "share"
+        if disk not in by_disk:
+            by_disk[disk] = series.submitted(db,shows,disk) if disk in DRIVES else ({},set())
+        sent, holds = by_disk[disk]
         parsed = series.parse(title)
         if not series.allowed(title,rule):
             skip.append(jid)
@@ -710,13 +822,13 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db):
             sid = show.get("alias",sid)
             show = shows.get(sid,show)
             stopped = series.progress(show,done.get(sid,set()))["stopped"]
-            if stopped or ep in show.get("owned",[]) or (smart and (ep in done.get(sid,set()) or (sid,ep) in blocked)):
+            if stopped or ep in show.get("owned",[]) or (smart and (ep in sent.get(sid,set()) or (sid,ep) in holds)):
                 skip.append(jid)
                 log(title,"已停追、已有或同集待核对")
                 continue
             if smart:
-                key = (sid,ep)
-        rank = series.rank(title,rule)
+                key = (sid,ep,disk)
+        rank = series.rank(title,preference(rule,show) if parsed else rule)
         row = (jid,title,kind,link)
         if key in best:
             if rank>best[key][0]:
@@ -739,7 +851,11 @@ def effective(params,context):
     if path.exists():
         config = json.loads(path.read_text(encoding="utf8"))
         if config.get("enabled"):
+            p["_targets"]=config.get("targets",[config["target"]])
             p.update(token=config["token"],api_port=config["port"],target=config["target"],_wizard=True)
+    if p.get("target","auto")=="auto":
+        p["target"]="none"
+        p["_auto"]=not bool(p.get("shares"))
     return p
 
 
@@ -762,22 +878,67 @@ def drives(data):
     return out
 
 
-def enrich(state,params,deadline):
-    remaining=2
-    for show in state.get("series",{}).values():
-        if remaining==0 or time.monotonic()>deadline-12:
-            break
-        if show.get("alias") or show.get("tmdb") or time.time()-show.get("attempt",0)<86400:
-            continue
-        remaining-=1
-        show["attempt"]=time.time()
+def fill_poster(show,params,skip_mikan=False):
+    show["attempt"]=time.time()
+    show["poster_note"]="未找到唯一同名结果，可手动搜索"
+    if show.get("mikan_hash") and not skip_mikan:
         try:
-            get=media_get(params,3)
-            hits=[x for x in series.search(get,show["name"]) if series.norm(x["title"])==series.norm(show["name"])]
-            if len(hits)==1:
-                series.apply_match(show,hits[0],get)
-        except (ValueError,RuntimeError,TypeError,AttributeError):
-            continue
+            raw=request("https://mikanani.me/Home/Episode/"+show["mikan_hash"],checked_proxy(params),timeout=3)
+            match=re.search(rb'bangumi-poster[^>]*?(/images/Bangumi/[\w/-]+\.(?:jpg|png|webp))',raw,re.I)
+            if match:
+                show["poster"]="https://mikanani.me"+match[1].decode()
+        except RuntimeError:
+            pass
+    if connected(params):
+        get=media_get(params,2)
+        try:
+            item=None
+            if show.get("tmdb"):
+                item=dict(tmdb=show["tmdb"],poster=show.get("poster",""))
+            else:
+                name=series.lookup_name(show["name"])
+                hits=[x for x in series.search(get,name) if series.norm(x["title"])==series.norm(name)]
+                if len(hits)==1:
+                    item=hits[0]
+            if item:
+                original=show.get("poster")
+                try:
+                    series.apply_match(show,item,get)
+                finally:
+                    if original:
+                        show["poster"]=original
+        except (RuntimeError,ValueError,TypeError,AttributeError):
+            show["poster_note"]="本体匹配失败，稍后可重试"
+        if show.get("tmdb") and not show.get("poster"):
+            try:
+                data=get("/api/media/details/tmdb/tv/"+show["tmdb"])
+                if isinstance(data,dict):
+                    show["poster"]=series.poster_url(data.get("poster_path")) or series.poster_url(data.get("poster_url"))
+            except (ValueError,RuntimeError):
+                pass
+            show["poster_note"]="已匹配，暂无可用海报"
+    elif not show.get("poster"):
+        show["poster_note"]="连接 OpenAPI 后可搜索海报"
+    if show.get("poster"):
+        show.pop("poster_note",None)
+
+
+def enrich(state,params,deadline):
+    for show in sorted(state.get("series",{}).values(),key=lambda x:x.get("attempt",0)):
+        if time.monotonic()>=deadline:
+            break
+        if not show.get("alias") and not show.get("poster") and time.time()-show.get("attempt",0)>=3600:
+            fill_poster(show,params)
+
+
+def unknown_items(state,params):
+    out={}
+    for feed in combined(params,state):
+        check=state["checks"].get(uid(feed),{})
+        for digest,row in check.get("unknown",{}).items():
+            if digest not in state.get("assignments",{}):
+                out[digest]=dict(id=digest,source=check["name"],**row)
+    return out
 
 
 def wall(state,params,context):
@@ -787,21 +948,31 @@ def wall(state,params,context):
         with closing(sqlite3.connect(path)) as db:
             done,_=series.submitted(db,state.get("series",{}))
     visible={}
-    for f in combined(params,state):
+    active_feeds=combined(params,state)
+    show_feeds={}
+    for f in active_feeds:
         for k,eps in state["checks"].get(uid(f),{}).get("episodes",{}).items():
             dest=state.get("series",{}).get(k,{}).get("alias",k)
             visible.setdefault(dest,set()).update(eps)
+            show_feeds.setdefault(dest,set()).add(uid(f))
     out=[]
     aliases={}
     for k,v in state.get("series",{}).items():
         if v.get("alias"):
             aliases.setdefault(v["alias"],[]).append(dict(id=k,name=v["name"],season=v["season"]))
+    attached={}
+    for feed in combined(params,state):
+        for digest,row in state["checks"].get(uid(feed),{}).get("unknown",{}).items():
+            dest=state.get("assignments",{}).get(digest)
+            if dest and dest!="ignore":
+                attached.setdefault(state["series"].get(dest,{}).get("alias",dest),{})[digest]=row["title"]
     for k,show in state.get("series",{}).items():
         if show.get("alias"):
             continue
         progress=series.progress(show,done.get(k,set()))
         available=sorted(set(progress["gaps"]) & visible.get(k,set()))
-        out.append(dict(id=k,aliases=aliases.get(k,[])[:40],**show,**progress,available=available,repair=k in state.get("repair",[])))
+        feeds=sorted(show_feeds.get(k,()))
+        out.append(dict(id=k,feeds=feeds,attached=list(attached.get(k,{}).values())[:20],aliases=aliases.get(k,[])[:40],**show,**progress,available=available,repair=k in state.get("repair",[])))
     return out
 
 
@@ -820,12 +991,12 @@ def manage(action,payload,context,state,params):
                 raise ValueError("接口未返回网盘配置，请检查本体版本和影视探索设置")
             if action=="providers":
                 return dict(drives=available)
-            target=payload.get("target")
-            if not any(v["id"]==target and v["ready"] for v in available):
+            targets=payload.get("targets",[payload.get("target")])
+            if not isinstance(targets,list) or not targets or not set(targets)<={v["id"] for v in available if v["ready"]}:
                 raise ValueError("请在本体配置网盘和目录后重新读取")
             if not cand.get("token"):
                 raise ValueError("请先在向导填写 OpenAPI 令牌")
-            config=dict(enabled=True,token=credentials(cand)[1],target=target,port=cand.get("api_port",""))
+            config=dict(enabled=True,token=credentials(cand)[1],targets=list(dict.fromkeys(targets)),target=targets[0],port=cand.get("api_port",""))
         tmp=path.with_suffix(".tmp")
         with tmp.open("w",encoding="utf8") as f:
             os.chmod(tmp,0o600)
@@ -853,6 +1024,10 @@ def manage(action,payload,context,state,params):
             rule={k:str(payload.get(k,"")).strip()[:500] for k in ("include","exclude","groups","quality")}
             if rule["quality"] not in ("auto","2160","1080","720"):
                 raise ValueError("请选择分辨率")
+            targets=payload.get("targets",[])
+            if not isinstance(targets,list) or not set(targets)<=set(params.get("_targets",[params.get("target")])):
+                raise ValueError("请先在保存位置选择对应网盘")
+            rule["targets"]=list(dict.fromkeys(targets))
             state.setdefault("rules",{})[key]=rule
         else:
             try:
@@ -879,6 +1054,10 @@ def manage(action,payload,context,state,params):
             owned=series.parse_owned(str(payload.get("owned","")))
             if int(total) and max(owned,default=0)>int(total):
                 raise ValueError("已拥有集数超过总集数")
+            quality=payload.get("quality",show.get("quality",""))
+            if quality not in ("","auto","1080","2160","720"):
+                raise ValueError("请重新选择画质")
+            show.update(preferred=str(payload.get("preferred",show.get("preferred","")))[:300],quality=quality)
             show.update(total=int(total),manual_total=bool(int(total)),owned=owned,
                         stop=payload.get("stop") is True,auto=payload.get("auto") is True,
                         ended=payload.get("ended") is True)

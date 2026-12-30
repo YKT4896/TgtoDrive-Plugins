@@ -90,10 +90,13 @@ def remember(state, info, title):
     return key,ep
 
 
-def submitted(db,book):
+def submitted(db,book,disk=None):
     done, pending = {}, set()
     if db is not None:
-        for title,status in db.execute("SELECT title,status FROM jobs WHERE status IN ('done','hold')"):
+        destinations=dict(db.execute("SELECT id,provider FROM job_targets")) if disk else {}
+        for jid,title,status in db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold')"):
+            if disk and not jid.endswith(":"+disk) and not (jid.endswith(":share") and destinations.get(jid,disk)==disk):
+                continue
             parsed = parse(title)
             if parsed:
                 key,_,_,ep = parsed
@@ -151,7 +154,7 @@ def apply_match(show, item, get):
     total = data.get("episode_count") or (len(numbers) if numbers and max(numbers)==len(numbers) else 0)
     if str(total).isdigit() and 0<int(total)<=999 and not show.get("manual_total"):
         show.update(total=int(total))
-    show["poster"] = poster_url(data.get("poster_path")) or item["poster"]
+    show["poster"] = poster_url(data.get("poster_path")) or poster_url(data.get("poster_url")) or item["poster"]
 
 
 def parse_owned(text):
@@ -165,3 +168,8 @@ def parse_owned(text):
         result.update(range(int(m[1]),int(m[2] or m[1])+1))
     return sorted(result)
 
+
+
+def lookup_name(name):
+    text = unicodedata.normalize("NFKC",name)
+    return re.sub(r"(?:\s*[\[(]?(?:日配版|国语配音|日语配音|简日双语|繁日双语|简繁双语|简体中文|繁体中文|1080[Pp]|2160[Pp])[\])]?\s*)+$","",text).strip() or name

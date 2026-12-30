@@ -3,19 +3,20 @@
 <button id="settings">转存设置</button><button id="plus" class="primary">＋ 添加订阅</button></header>
 <section id="guide" aria-label="连接状态">
 <div id="signals" aria-live="polite"><span id="rssSignal">RSS 待读取</span><span id="apiSignal">本体 待读取</span><span id="saveSignal">转存 待读取</span></div>
-<button id="test">测试连接</button><button id="wizard">连接向导</button>
+<button id="test">测试连接</button><button id="wizard">保存位置</button>
 </section>
+<div id="locations" aria-live="polite"></div>
 <p id="issue" role="status" hidden></p>
 <section id="checks" hidden aria-live="polite"></section>
 <details id="manual"><summary>新手指南</summary>
 <ol><li>蜜柑用户请登录网站，点击首页右下角 RSS 图标，复制个人链接。只添加这一个链接，以后直接在蜜柑选番。也可填写其他 RSS 或 Atom 地址。普通网站首页和单条磁链不能持续追更。</li>
-<li>点「添加订阅」预览后确认。默认每 6 小时检查更新。资讯类订阅可以直接在这里查看最新标题。</li>
-<li>要自动转存，打开「实用工具 → OpenAPI」，创建并复制访问令牌。</li>
-<li>点「连接向导」，粘贴令牌，验证并读取网盘。不要把蜜柑的个人 RSS 链接填进令牌栏。</li>
-<li>确认连接通过后，选好网盘，核对「影视探索」的保存目录，开启自动转存并保存。默认从下次更新开始下载。</li></ol>
+<li>打开「转存设置 → 快速开始」，填写 RSS 和 OpenAPI 令牌，保存后点「立即检查」。也可以直接在侧栏添加订阅。</li>
+<li>点「保存位置」查看影视探索目录，多个网盘可同时勾选。只有一个可用网盘时默认选中。</li>
+<li>确认位置后再到「转存设置」手动开启自动转存。每 6 小时检查一次，首次默认跳过已有条目。</li></ol>
 </details>
 <nav aria-label="追更管理"><button id="wall" aria-pressed="true">追更墙</button><button id="subs" aria-pressed="false">我的订阅</button><button id="logs" aria-pressed="false">追更记录</button><button id="all" title="刷新全部订阅，不提交下载">立即检查</button><button id="refresh" title="重新读取已保存的状态" aria-label="刷新状态">↻</button></nav>
-<p role="alert" id="error"></p><div id="list"></div><button id="help">查看设置步骤</button>
+<section id="filters"><div id="chips"></div><button hidden id="posters">补全海报</button>
+<input type="search" id="find" aria-label="查找追更" placeholder="搜索番剧或字幕组" maxlength="100" autocomplete="off"></section><p role="alert" id="error"></p><div id="list"></div><button id="help">查看设置步骤</button>
 <dialog aria-labelledby="dialogtitle"><form><div class="bar"><h2 id="dialogtitle">添加订阅</h2><button type="button" id="close" aria-label="关闭">✕</button></div>
 <label for="url">订阅链接</label><input id="url" type="url" placeholder="粘贴蜜柑个人 RSS 或其他订阅链接" required autocomplete="off">
 <p class="muted">蜜柑只需添加一次个人 RSS，以后直接在蜜柑选番。私有链接会保存在插件数据目录，请勿分享。</p>
