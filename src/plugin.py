@@ -94,7 +94,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.3", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.4", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -395,6 +395,9 @@ def catalog(context):
           feed TEXT, sid TEXT, lane TEXT, digest TEXT, title TEXT, ep INTEGER, kind TEXT,
           hash TEXT, mb REAL, published TEXT, seen REAL, current INTEGER,
           PRIMARY KEY(feed,sid,lane,digest));
+        CREATE TABLE IF NOT EXISTS tracks(
+          feed TEXT, sid TEXT, lane TEXT, mid TEXT, gid TEXT, baseline INTEGER,
+          PRIMARY KEY(feed,sid,lane));
         CREATE TABLE IF NOT EXISTS lanes(
           feed TEXT, sid TEXT, lane TEXT, anchor TEXT, active INTEGER, checked REAL DEFAULT 0,
           due REAL DEFAULT 0, failed INTEGER DEFAULT 0, label TEXT DEFAULT '',
@@ -413,7 +416,10 @@ def store_resource(db,fid,sid,lane,title,ep,links,dates,sizes):
 def snapshot(db,feed,items,shows,dates,sizes,single_id):
     fid=uid(feed)
     db.execute("UPDATE resources SET current=0 WHERE feed=? AND lane=''",(fid,))
-    db.execute("UPDATE lanes SET active=0 WHERE feed=?",(fid,))
+    # v0.1.3 已核实的栏目升级后仍需用原详情页确认字幕组编号。
+    db.execute("""UPDATE lanes SET active=CASE WHEN active AND length(lane)=24 AND label!=''
+                AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.feed=lanes.feed AND t.sid=lanes.sid
+                AND t.lane=lanes.lane) THEN 1 ELSE 0 END WHERE feed=?""",(fid,))
     anchors={}
     for t,links,_ in items:
         p=series.parse(clean(t)) or series.collection(clean(t))
@@ -439,6 +445,21 @@ def snapshot(db,feed,items,shows,dates,sizes,single_id):
                     checked=CASE WHEN anchor=excluded.anchor THEN checked ELSE 0 END""",(fid,sid,lane,anchor))
 
 
+def resume_tracks(db,fid,shows,cfg,repairs,bound,refresh=False):
+    # 个人源是滑动窗口。只有核实过栏目或用户直接导入的单番才可独立追新。
+    for sid,lane,mid in db.execute("SELECT sid,lane,mid FROM tracks WHERE feed=?",(fid,)):
+        if sid not in shows or bound:
+            continue
+        dest=shows[sid].get("alias",sid)
+        db.execute("""UPDATE lanes SET active=1,due=CASE WHEN ? THEN 0 ELSE due END
+                      WHERE feed=? AND sid=? AND lane=?""",(refresh,fid,sid,lane))
+        if not lane.startswith("import-") and (cfg.get("auto_fill") or dest in repairs):
+            db.execute("""INSERT INTO lanes(feed,sid,lane,anchor,active,label)
+                VALUES(?,?,?,?,1,'备用 · 其他字幕组') ON CONFLICT(feed,sid,lane)
+                DO UPDATE SET active=1,due=CASE WHEN ? THEN 0 ELSE due END""",
+                (fid,dest,"backup-"+mid,mid,refresh))
+
+
 def due_lanes(db,fid,shows):
     rows=db.execute("SELECT * FROM lanes WHERE feed=? AND active AND due<=? ORDER BY due,checked",(fid,time.time()))
     for row in rows:
@@ -450,24 +471,30 @@ def due_lanes(db,fid,shows):
 
 def fetch_lane(db,row,shows,cfg):
     fid,sid,lane,anchor=(row[k] for k in ("feed","sid","lane","anchor"))
-    if lane.startswith("account-"):
+    if lane.startswith(("account-","import-","backup-")):
         return fetch_account_lane(db,row,shows,cfg)
     show=shows[sid]
     try:
         proxy=checked_proxy(cfg)
-        raw=request("https://mikanani.me/Home/Episode/"+anchor,proxy,timeout=3)
-        match=re.search(rb"/RSS/Bangumi\?bangumiId=(\d{1,10})&(?:amp;)?subgroupid=(\d{1,10})\b",raw,re.I)
-        if not match:
-            raise ValueError()
-        mid,gid=(v.decode() for v in match.groups())
+        known=db.execute("SELECT mid,gid FROM tracks WHERE feed=? AND sid=? AND lane=?",(fid,sid,lane)).fetchone()
+        raw=b""
+        if known:
+            mid,gid=known
+            name=row["label"]
+        else:
+            raw=request("https://mikanani.me/Home/Episode/"+anchor,proxy,timeout=3)
+            match=re.search(rb"/RSS/Bangumi\?bangumiId=(\d{1,10})&(?:amp;)?subgroupid=(\d{1,10})\b",raw,re.I)
+            if not match:
+                raise ValueError()
+            mid,gid=(v.decode() for v in match.groups())
+            label=re.search(rb'/Home/PublishGroup/\d+[^>]*>([^<]{1,150})<',raw)
+            name=clean(html.unescape(label[1].decode("utf8","replace"))) if label else "栏目 "+gid
         if show.get("bangumi",mid)!=mid:
             raise ValueError()
-        label=re.search(rb'/Home/PublishGroup/\d+[^>]*>([^<]{1,150})<',raw)
-        name=clean(html.unescape(label[1].decode("utf8","replace"))) if label else "栏目 "+gid
         url="https://mikanani.me/RSS/Bangumi?bangumiId="+mid+"&subgroupid="+gid
         dates,sizes={},{}
         found=[]
-        verified=False
+        verified=bool(known)
         alternate=""
         for title,links in entries(request(url,proxy,timeout=4),dates=dates,sizes=sizes):
             parsed=series.parse(clean(title)) or series.collection(clean(title))
@@ -489,18 +516,22 @@ def fetch_lane(db,row,shows,cfg):
             other,name2,season,ep=parsed
             if other!=sid:
                 parent=show.get("alias",sid)
-                if not alternate or alt!=alternate or len(alt)<5 or show.get("separate"):
+                if shows.get(other,{}).get("alias")!=parent and (not alternate or alt!=alternate or len(alt)<5 or show.get("separate")):
                     continue
                 if other in shows and shows[other].get("alias")!=parent:
                     continue
                 shows.setdefault(other,dict(name=name2,season=season,latest=ep,alias=parent,bangumi=mid))
             accepted.append((title,ep,magnets))
+        dest=shows.get(show.get("alias"),show)
+        dest["latest"]=max([dest["latest"]]+[ep for _,ep,_ in accepted])
+
         with db:
             db.execute("UPDATE resources SET current=0 WHERE feed=? AND sid=? AND lane=?",(fid,sid,lane))
+            db.execute("INSERT OR IGNORE INTO tracks VALUES(?,?,?,?,?,?)",(fid,sid,lane,mid,gid,dest["latest"]))
             for title,ep,links in accepted:
                 store_resource(db,fid,sid,lane,title,ep,links,dates,sizes)
             db.execute("UPDATE lanes SET checked=?,due=?,failed=0,label=? WHERE feed=? AND sid=? AND lane=?",
-                       (time.time(),time.time()+86400,name,fid,sid,lane))
+                       (time.time(),time.time()+21000,name,fid,sid,lane))
         show["bangumi"]=mid
         if cfg.get("metadata",True) and not show.get("poster"):
             art=re.search(rb'bangumi-poster[^>]*?(/images/Bangumi/[\w/-]+\.(?:jpg|png|webp))',raw,re.I)
@@ -516,9 +547,9 @@ def fetch_lane(db,row,shows,cfg):
 
 
 def resource_rows(db,fid):
-    return db.execute("""SELECT r.*,l.label,
+    return db.execute("""SELECT r.*,l.label,t.baseline,
       (r.current AND (r.lane='' OR (l.active AND l.failed=0 AND l.checked>?))) AS usable
-      FROM resources r LEFT JOIN lanes l USING(feed,sid,lane) WHERE r.feed=? ORDER BY r.rowid""",(time.time()-86400,fid))
+      FROM resources r LEFT JOIN lanes l USING(feed,sid,lane) LEFT JOIN tracks t USING(feed,sid,lane) WHERE r.feed=? ORDER BY r.rowid""",(time.time()-86400,fid))
 
 
 def cached_extras(db,fid,shows,items,cfg,wanted,picks,sizes):
@@ -535,11 +566,12 @@ def cached_extras(db,fid,shows,items,cfg,wanted,picks,sizes):
         if not parsed or shows.get(parsed[0],{}).get("alias",parsed[0])!=sid:
             continue
         ep=row["ep"]
-        if ep>min(shows[sid]["latest"],shows[sid].get("total") or 999) or not (cfg["auto_fill"] or sid in wanted or picks.get(sid,{}).get(str(ep))==key):
+        fresh=row["baseline"] is not None and ep>row["baseline"] and not cfg.get("_bound")
+        if ep>min(shows[sid]["latest"],shows[sid].get("total") or 999) or not (fresh or cfg["auto_fill"] or sid in wanted or picks.get(sid,{}).get(str(ep))==key):
             continue
         seen.add(key)
         sizes[row["title"]]=row["mb"]
-        yield row["title"],{key:("磁力","magnet:?xt=urn:btih:"+row["hash"])},"extra-"+key
+        yield row["title"],{key:("磁力","magnet:?xt=urn:btih:"+row["hash"])},("live-" if fresh else "extra-")+key
 
 
 def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
@@ -745,6 +777,8 @@ def execute(params, context, state):
                     snapshot(lib,feed,relevant,shows,dates,sizes,single_id)
                     account=state.get("account",{})
                     bound=account.get("fid")==fid
+                    if personal(feed):
+                        resume_tracks(lib,fid,shows,cfg,repairs,bound,bool(single and not active))
                     if bound:
                         account_lanes(lib,fid,account)
                         if account.get("error") and active:
@@ -752,18 +786,39 @@ def execute(params, context, state):
                 if not single:
                     for row in list(due_lanes(lib,fid,shows)):
                         if time.monotonic()>=extra_deadline:
-                            if bound:
+                            if personal(feed):
                                 state["continue_queue"]=True
                             break
                         if not fetch_lane(lib,row,shows,cfg):
                             log(shows[row["sid"]]["name"],"栏目历史暂不可用，保留上次记录")
                 merge_mikan_titles(shows)
+                if personal(feed) and not bound:
+                    with lib:
+                        resume_tracks(lib,fid,shows,cfg,repairs,False)
+                    if not single and next(due_lanes(lib,fid,shows),None):
+                        state["continue_queue"]=True
+                    grouped={}
+                    for title,links,_ in relevant:
+                        part=series.parse(clean(title)) or series.collection(clean(title))
+                        group=follow.group(title)
+                        if part and group and links:
+                            dest=shows[part[0]].get("alias",part[0])
+                            grouped.setdefault(dest,set()).add(group)
+                    for dest,groups in grouped.items():
+                        shows[dest]["rss_groups"]=sorted(groups)
+                    for sid,lane in lib.execute("SELECT sid,lane FROM tracks WHERE feed=?",(fid,)):
+                        if sid in shows and not lane.startswith("import-"):
+                            dest=shows[sid].get("alias",sid)
+                            if dest not in grouped and not shows[dest].get("rss_groups"):
+                                groups=[g for g in shows[sid].get("groups",[]) if uid(g)==lane]
+                                if groups:
+                                    shows[dest]["rss_groups"]=groups
                 if bound:
                     for item in shows.values():
                         if item.get("bangumi") in account["entries"]:
                             item["account_feed"]=fid
                 if active:
-                    extras=list(cached_extras(lib,fid,shows,relevant,cfg,repairs,picks,sizes))
+                    extras=list(cached_extras(lib,fid,shows,relevant,dict(cfg,_bound=bound),repairs,picks,sizes))
                     if (cfg["auto_fill"] or repairs) and time.monotonic()<extra_deadline:
                         extras.extend(historical(dict(cfg,_personal=personal(feed),_single=bool(single_id)),relevant+extras,shows,done,repairs,sizes,extra_deadline,log))
                 if bound:
@@ -772,7 +827,7 @@ def execute(params, context, state):
                         parsed=series.parse(clean(t)) or series.collection(clean(t))
                         return parsed and shows.get(parsed[0],{}).get("bangumi") in allowed
                     extras=[entry for entry in extras if subscribed(entry[0])]
-                history_keys={ident for _,_,ident in extras}
+                history_keys={ident for _,_,ident in extras if not ident.startswith("live-")}
 
                 if bound:
                     for entry in account["entries"].values():
@@ -891,6 +946,8 @@ def execute(params, context, state):
                             info["latest"] = clean(title)
                         for disk in (disks[:1] if kind=="分享" else disks):
                             scope, first = routes[disk]
+                            if ident.startswith("live-"):
+                                first=False
                             if first and episode:
                                 first=not db.execute("SELECT 1 FROM season_sources WHERE scope=? AND sid=?",(scope,sid)).fetchone()
                             dest = ",".join(sorted(shares)) if kind == "分享" else disk
@@ -1243,13 +1300,50 @@ def account_lanes(db,fid,account):
         (fid,card["sid"],"account-"+mid,mid,account["at"]))
 
 
-def fetch_account_lane(db,row,shows,cfg):
+def import_show(payload,state,params,context):
+    fid,mid=payload.get("id"),str(payload.get("mid",""))
+    if not re.fullmatch("[1-9][0-9]{0,9}",mid):
+        raise ValueError("请使用蜜柑单番链接")
+    if fid not in {uid(f) for f in combined(params,state) if personal(f)}:
+        raise ValueError("请先添加并启用个人 RSS")
+    if state.get("account",{}).get("fid")==fid:
+        raise ValueError("该订阅已绑定账号，请同步名单或先断开账号同步")
+    shows=state.setdefault("series",{})
+    with closing(catalog(context)) as db:
+        old=db.execute("SELECT sid FROM tracks WHERE feed=? AND mid=?",(fid,mid)).fetchone()
+        if old and old[0] in shows:
+            return dict(existing=True,name=shows[old[0]]["name"])
+        raw=request("https://mikanani.me/RSS/Bangumi?bangumiId="+mid,checked_proxy(params),timeout=7)
+        items=list(entries(raw))
+        name=channel(raw)
+        if name in ("","我的订阅","Mikan Project") or not ET.fromstring(raw).findtext("{*}channel/{*}title","").startswith("Mikan Project - "):
+            raise ValueError("未识别到蜜柑单番，请核对链接")
+        p=series.parse(name+" - 01")
+        sid=next((k for k,v in shows.items() if v.get("bangumi")==mid and not v.get("alias")),None)
+        if not sid:
+            sid=p[0] if p else uid("mikan:"+mid)
+            sid=shows.get(sid,{}).get("alias",sid)
+            if shows.get(sid,{}).get("bangumi",mid)!=mid:
+                sid=uid("mikan:"+mid)
+        x=shows.setdefault(sid,dict(name=name,latest=0,season=p[2] if p else 1))
+        x.update(official=name,bangumi=mid)
+        lane="import-"+mid
+        row=dict(feed=fid,sid=sid,lane=lane,anchor=mid)
+        if not fetch_account_lane(db,row,shows,params,raw):
+            raise RuntimeError("单番资源解析失败，可重新导入")
+        merge_mikan_titles(shows)
+        save_state(state,context)
+        return dict(existing=False,name=name,count=len(items))
+
+
+def fetch_account_lane(db,row,shows,cfg,raw=None):
     fid,sid,lane,mid=(row[k] for k in ("feed","sid","lane","anchor"))
     x=shows[sid]
     try:
         dates,sizes={},{}
         url="https://mikanani.me/RSS/Bangumi?bangumiId="+mid
-        raw=request(url,checked_proxy(cfg),timeout=4)
+        if raw is None:
+            raw=request(url,checked_proxy(cfg),timeout=6)
         found=[]
         for title,links in entries(raw,dates=dates,sizes=sizes):
             p=series.parse(clean(title))
@@ -1262,17 +1356,27 @@ def fetch_account_lane(db,row,shows,cfg):
             item=shows.setdefault(other,dict(name=name,season=season,latest=ep))
             if item.get("bangumi",mid)!=mid or item.get("separate") or item.get("alias",sid)!=sid:
                 continue
-            item.update(bangumi=mid,account_feed=fid)
+            item.update(bangumi=mid)
+            group=follow.group(title)
+            groups=x.setdefault("groups",[])
+            if group and group not in groups and len(groups)<12:
+                groups.append(group)
+            if lane.startswith("account-"):
+                item["account_feed"]=fid
             if other!=sid and not any(item.get(k) for k in ("owned","manual_match","stop","preferred","manual_total")):
                 item["alias"]=sid
             x["latest"]=max(x["latest"],ep)
             found.append((title,ep,links))
         with db:
             db.execute("UPDATE resources SET current=0 WHERE feed=? AND sid=? AND lane=?",(fid,sid,lane))
+            if lane.startswith("import-"):
+                db.execute("INSERT OR IGNORE INTO lanes(feed,sid,lane,anchor,active,label) VALUES(?,?,?,?,1,'单番追更')",
+                           (fid,sid,lane,mid))
+                db.execute("INSERT OR IGNORE INTO tracks VALUES(?,?,?,?,?,?)",(fid,sid,lane,mid,"",x["latest"]))
             for title,ep,links in found:
                 store_resource(db,fid,sid,lane,title,ep,links,dates,sizes)
             db.execute("UPDATE lanes SET checked=?,due=?,failed=0 WHERE feed=? AND sid=? AND lane=?",
-                (time.time(),time.time()+21600,fid,sid,lane))
+                (time.time(),time.time()+21000,fid,sid,lane))
         return True
     except follow.ERRORS:
         with db:
@@ -1548,6 +1652,8 @@ def handle_page_action(action, payload, context):
     if action in ("folders","stage_default","stage_verify","stage_on","stage_off","stage_poll","task_list","task_check","task_change",
                   "account_prepare","account_login","account_verify","account_sync","account_off"):
         return safe_action(action,payload,context,state,params)
+    if action=="import_show":
+        return import_show(payload,state,params,context)
     if action=="proxy_test":
         base,token=credentials(params)
         result=request(base+"/api/proxy_settings/test",token=token,body={},timeout=8)
@@ -1579,6 +1685,9 @@ def handle_page_action(action, payload, context):
             if row:
                 fetch_lane(db,row,state["series"],params)
                 merge_mikan_titles(state["series"])
+                if state.get("account",{}).get("fid")!=fid:
+                    with db:
+                        resume_tracks(db,fid,state["series"],params,set(state.get("repair",[])),False)
                 save_state(state,context)
             if payload.get("brief"):
                 return dict(pending=sum(1 for _ in due_lanes(db,fid,state.get("series",{}))))
@@ -1682,6 +1791,7 @@ def handle_page_action(action, payload, context):
             with closing(catalog(context)) as db,db:
                 db.execute("DELETE FROM resources WHERE feed=?",(key,))
                 db.execute("DELETE FROM lanes WHERE feed=?",(key,))
+                db.execute("DELETE FROM tracks WHERE feed=?",(key,))
             if state.get("account",{}).get("fid")==key:
                 state.pop("account")
                 (Path(context["data_dir"])/"account.enc").unlink(missing_ok=True)
@@ -1976,17 +2086,18 @@ def wall(state,params,context):
     index=resource_index(state,params,context)
     verified=reconcile.index(context,state.get("series",{}))
     notes={}
+    show_feeds={}
     with closing(catalog(context)) as db:
         for f in combined(params,state):
             for row in db.execute("SELECT * FROM lanes WHERE feed=? AND active",(uid(f),)):
                 sid=state.get("series",{}).get(row["sid"],{}).get("alias",row["sid"])
+                show_feeds.setdefault(sid,set()).add(uid(f))
                 label=row["label"] or "蜜柑栏目"
                 when=time.strftime("%m-%d %H:%M",time.gmtime(row["checked"]+28800)) if row["checked"] else ""
                 msg="暂未核实，稍后重试" if row["failed"] else "等待检查" if row["due"]<=time.time() else "已检查"
                 notes.setdefault(sid,[]).append(f"{label} · {msg} {when}")
     visible={}
     active_feeds=combined(params,state)
-    show_feeds={}
     ranges={}
     for f in active_feeds:
         for k,packs in state["checks"].get(uid(f),{}).get("packs",{}).items():

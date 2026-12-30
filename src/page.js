@@ -28,8 +28,10 @@ function signals(){
  signal('fillSignal',state.autoFill?'自动补番 已开':'自动补番 已关',state.autoFill?'ok':'idle');
  const problems=[];
  const a=state.account||{},counts=state.tasks?.counts||{};
+ $('bulkFeed').hidden=!feeds.some(c=>c.personal&&c.id!==a.id);
+ $('bulkFeed').disabled=scanning;
  $('account').hidden=false;
- $('account').textContent=a.id?(a.error?'蜜柑 · 待同步':'蜜柑 · '+a.count+' 部'):'连接蜜柑';
+ $('account').textContent=a.id?(a.error?'蜜柑 · 待同步':'蜜柑 · '+a.count+' 部'):'高级设置';
  if(a.error)problems.push(a.error);
  if(state.pollError)problems.push(state.pollError);
  const pending=Object.entries(counts).reduce((n,[k,v])=>n+(['已入库','已归档','已换源'].includes(k)?0:v),0);
@@ -193,7 +195,69 @@ async function refreshAccount(fid,button){
  panel.close();render(result);
  await checkNow(result.cards.filter(c=>c.id===fid),button,undefined,false,true)
 }
-$('account').onclick=()=>accountPanel();
+$('account').onclick=()=>{
+ if(state.account?.id)return accountPanel();
+ showPanel('高级设置');
+ note('个人 RSS 可直接追新。只有需要同步蜜柑账号名单时才需要登录。');
+ btn(body,'连接蜜柑',()=>accountPanel())
+};
+function mikanLinks(text){
+ const ids=new Set();
+ for(const m of text.matchAll(/(?:^|[\s"'(（<])(?:https?:\/\/(?:www\.mikanani\.me|mikanani\.me|mikanime\.tv))?\/(?:Home\/Bangumi\/([1-9]\d{0,9})|RSS\/Bangumi\?bangumiId=([1-9]\d{0,9}))(?=$|[\s/?&#"'<>),，。；）])/gi))
+  ids.add(m[1]||m[2]);
+ return [...ids]
+}
+$('bulkFeed').onclick=()=>{
+ if(scanning)return;
+ const feeds=state.cards.filter(c=>c.enabled&&c.personal&&c.id!==state.account?.id);
+ showPanel('导入已有订阅');
+ const select=el(body,'select');select.setAttribute('aria-label','关联个人 RSS');
+ feeds.forEach((f,i)=>{el(select,'option','个人 RSS '+(i+1)+' · '+f.id.slice(0,6)).value=f.id});
+ select.hidden=feeds.length===1;
+ note('在蜜柑「我的订阅」选中番剧后复制粘贴，或每行粘贴一个单番页面链接。请勿粘贴密码或个人令牌。');
+ const field=el(body,'textarea');field.rows=5;field.placeholder='https://mikanani.me/Home/Bangumi/3887';
+ field.setAttribute('aria-label','蜜柑单番链接');
+ const status=note('等待粘贴链接');status.setAttribute('role','status');
+ note('导入时只建档。之后按设置追新，开启自动补番也会补旧集。单番可能包含多个字幕组，取消订阅后请在追更墙停追。');
+ const report=el(body,'div');
+ const start=btn(body,'开始导入',async()=>{
+  const ids=mikanLinks(field.value),id=select.value;
+  if(!ids.length||scanning)return;
+  const errors=[];let added=0,old=0;
+  report.replaceChildren();scanning=true;clearTimeout(posterTimer);
+  field.disabled=select.disabled=start.disabled=true;
+  try{
+   for(const [i,mid] of ids.entries()){
+    if(!panel.open||!body.contains(field))break;
+    status.textContent='正在读取 '+(i+1)+' / '+ids.length;
+    const r=await invoke('import_show',{id,mid});
+    if(!r){errors.push(mid);note('编号 '+mid+' · '+($('panelError').textContent||'读取失败'),report)}
+    else if(r.existing)old++;else added++
+   }
+   const msg='新增 '+added+' 部 · 已有 '+old+' 部 · 失败 '+errors.length+' 部';
+   status.textContent=msg;activity(msg);
+   field.value=errors.map(mid=>'https://mikanani.me/Home/Bangumi/'+mid).join('\n');
+   start.textContent=errors.length?'重试失败项':'开始导入';
+  }finally{
+   scanning=false;field.disabled=select.disabled=false;start.disabled=!field.value;
+   const s=await invoke('status');if(s)render(s)
+  }
+ },'primary');
+ start.disabled=true;
+ field.oninput=()=>{
+  const n=mikanLinks(field.value).length;start.disabled=!n;
+  status.textContent=n?'已识别 '+n+' 部，重复链接已合并':'请粘贴单番链接，只有片名或个人 RSS 无法导入';
+  start.textContent='开始导入'
+ };
+ field.onpaste=e=>{
+  const html=e.clipboardData?.getData('text/html')||'';
+  const ids=mikanLinks([...html.matchAll(/<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["']/gi)].map(m=>m[1]).join('\n')+'\n'+(e.clipboardData?.getData('text/plain')||''));
+  if(!ids.length)return;
+  e.preventDefault();
+  field.setRangeText('\n'+ids.map(mid=>'https://mikanani.me/Home/Bangumi/'+mid).join('\n')+'\n',field.selectionStart,field.selectionEnd,'end');
+  field.oninput()
+ }
+};
 async function tasksPanel(offset=0,issues=false){
  showPanel('任务中心');
  const busy=el(body,'p','正在读取任务…','muted');
@@ -616,10 +680,10 @@ async function scan(c,b,synced=false){
  feedResults.delete(c.id);render(s);
  let pending=s.cards.find(v=>v.id===c.id)?.pending||0,total=pending;
  while(pending>0){
-  activity('正在核对蜜柑栏目历史 '+(total-pending+1)+' / '+total,true);
+  activity('正在核对蜜柑栏目 · 还剩 '+pending+' 项',true);
   const r=await invoke('discover',{id:c.id,brief:true});
   if(!r){activity('历史检查中断，已保留进度');return}
-  pending=r.pending;
+  pending=r.pending;total=Math.max(total,pending);
   if(!pending||(total-pending)%5===0){s=await invoke('status');if(!s){activity('未能刷新历史，已保留进度');return}render(s)}
  }
  if(!scanning){activity('已添加订阅，首次预览完成');await fillPosters()}
@@ -666,7 +730,7 @@ async function checkNow(cards,b,season,send=false,synced=false){
     (stopped?' · 提交中断，请先核对追更记录':'')+(reason?' · '+reason:'');
   activity(msg);TTD.notify(msg,failed||miss?'warning':'success');
  }finally{
-  scanning=false;b.disabled=false;$('sendNow').disabled=$('all').disabled=!state.cards.some(c=>c.enabled);
+  scanning=false;$('bulkFeed').disabled=false;b.disabled=false;$('sendNow').disabled=$('all').disabled=!state.cards.some(c=>c.enabled);
   if(logs==='wall')schedulePosters()
  }
 }
@@ -762,7 +826,7 @@ TTD.root.querySelector('form').onsubmit=async e=>{
   draft=x;const a=$('sample');el(a,'h3',x.name);el(a,'small',x.count+' 条内容 · '+x.links+' 个资源链接（筛选前）');
   for(const t of x.examples)el(a,'p',t);
   if(!x.links)el(a,'p','可查看更新，当前没有支持自动转存的资源。','muted');
-  if(x.personal)el(a,'p','已识别蜜柑个人订阅。以后直接在蜜柑选番，每 6 小时检查一次。','muted');
+  if(x.personal)el(a,'p','无需登录。每 6 小时发现新番，已核实栏目持续追新。退订时请在追更墙停追。','muted');
   if(x.globalFeed)el(a,'p','这是蜜柑全站更新。自动转存前请在筛选设置中填写片名。','warn');
   if(state?.active)el(a,'p',state.autoFill?'已开启自动补番，添加后可能下载旧资源。':'自动转存已开启，后续新资源将按设置处理。','warn');
   b.textContent='确认添加';

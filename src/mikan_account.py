@@ -70,8 +70,12 @@ def cabinet(context, token):
 def read(session,path,**kwargs):
     try:
         response=session.request("POST" if kwargs else "GET",ROOT+path,allow_redirects=False,timeout=4,**kwargs)
-    except Exception:
-        raise Problem("蜜柑网络超时或连接失败，请检查 TTD 代理") from None
+    except Exception as exc:
+        reason={"ProxyError":"代理连接失败","SSLError":"安全证书或 TLS 连接异常",
+                "ReadTimeout":"读取超时","ConnectTimeout":"连接超时","Timeout":"请求超时",
+                "ConnectionError":"网络连接失败"}.get(type(exc).__name__,"请求未完成")
+        step="读取订阅名单" if "CoverFlow" in path else "提交登录" if kwargs else "读取账号页"
+        raise Problem(f"蜜柑{step}时{reason}，请稍后重试") from None
     if kwargs and response.status_code in (302,303):
         return ""
     if response.status_code!=200 or len(response.content)>6000000:
