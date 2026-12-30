@@ -250,7 +250,7 @@ def names(show):
 
 def candidates(get,query,selected,deadline):
     choices=[r for r in servers(get) if not selected or server_id(r)==selected]
-    if len(choices)!=1:raise ValueError("请先在「核对 Emby」选择库存服务器")
+    if len(choices)!=1:raise ValueError("请先在「核对库存」选择库存服务器")
     root="/api/media/inventory/servers/"+quote(server_id(choices[0]),safe="")
     hits=[]
     token=None
@@ -350,10 +350,15 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
         server=choices[0]
         sid=server_id(server)
         ts=synced(server)
-        if server.get("indexing"):return invalidate("Emby 库存同步中，暂缓补旧集")
-        fresh=0<=time.time()-ts<21600
-        if not fresh:
-            return invalidate("库存已过期或同步时间未知，请在 TTD 库存管理同步")
+        if server.get("indexing"):
+            message=invalidate("Emby 库存同步中，暂缓补旧集")
+            cache["sync_wait"]=True
+            return message
+        age=time.time()-ts
+        if not 0<=age<21600:
+            message=invalidate("库存已过期或同步时间未知，请在 TTD 库存管理同步")
+            if 21600<=age<23400:cache["sync_wait"]=True
+            return message
         if not active:return invalidate("等待匹配番剧")
         root="/api/media/inventory/servers/"+quote(sid,safe="")
         stage="库存作品第 1 页"
@@ -361,9 +366,10 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
         token=first.get("inventory_token")
         if not isinstance(token,list) or not token:return invalidate("库存版本未知，暂缓补旧集")
         signature=[sid,ts,token,sorted(targets),sorted(wanted)]
-        if cache.get("signature")!=signature or force or not 0<=time.time()-cache.get("at",0)<900:
+        if cache.get("signature")!=signature or force or not 0<=time.time()-cache.get("at",0)<21600:
             invalidate("")
             cache.update(signature=signature,at=time.time(),hits={},page=1)
+        cache.update(synced=ts,server_name=str(server.get("name") or "Emby")[:60])
         hits=cache["hits"]
         changed="库存已变化，请重新核对"
         if first.get("indexing") or first.get("error") or first.get("code")=="SELECTION_CHANGED":return invalidate(changed)

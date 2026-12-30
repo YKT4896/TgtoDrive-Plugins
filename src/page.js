@@ -6,7 +6,7 @@ let rememberTimer,restorePage,refreshTimer,waiting=0,loading=false;
 const inventoryPath='TTD 左侧「影视发现 → 库存管理 → 添加服务器」';
 function inventoryHelp(host){
  const steps=el(host,'ol');
- for(const t of [inventoryPath+'，填写 Emby 地址和 API Key。','测试连接，选择媒体库，配对两端 STRM 路径，点击「保存并同步」。','等同步完成，回到「番剧追更 → 设置 → 核对 Emby」，选择服务器并点「重新核对」。'])el(steps,'li',t);
+ for(const t of [inventoryPath+'，填写 Emby 地址和 API Key。','测试连接，选择媒体库，配对两端 STRM 路径，点击「保存并同步」。','等同步完成，回到「番剧追更 → 设置 → 核对库存」，选择服务器并点「重新核对」。'])el(steps,'li',t);
  note('看到已核实的季数后，打开番剧详情查看缺集。115 影视整理的入库通知单独配置。没有库存仍能追新。',host)
 }
 const needsStatus=Array.from(main.querySelectorAll('header button:not(#settings),#guide button,#scheduleToggle,nav button:not(#refresh):not([disabled]),#filters input,#filters select,#density'));
@@ -1044,7 +1044,22 @@ function editSeason(x){
  for(const [v,t] of [[owned.length,'已拥有'],[inFlight.size,'处理中或待核实'],[available.length,'可补集']]){const a=el(stats,'div');el(a,'b',String(v));el(a,'span',t)}
  const progress=el(info,'progress');if(x.stockRequired&&!x.verified){progress.hidden=!owned.length;note('尚未核实 Emby 库存，自动补旧集已暂缓。',info)}progress.max=total||1;progress.value=owned.length;progress.setAttribute('aria-label','已拥有集数');
  if(x.stockRequired)note(inventoryLine(x),info);
- if(x.stockRequired&&!x.verified)note((x.stock_reason||state.stock||'')+' · 设置 → 核对 Emby',info);
+ const stocked=x.library||[],first=stocked[0],last=stocked[stocked.length-1];
+ const holes=(x.gaps||[]).filter(n=>n>first&&n<last);
+ if(x.verified){
+  const outer=(x.gaps||[]).filter(n=>!holes.includes(n));
+  const summary=[state.stockServer||'TTD',x.synced?when(x.synced):'',holes.length?'中间缺集 '+compact(holes):'',outer.length?'首尾待补 '+compact(outer):''].filter(Boolean);
+  note(summary.join(' · '),info)
+ }
+ if(x.stockRequired&&state.connected)btn(info,'核对库存',async e=>{
+  const b=e.currentTarget;
+  const s=await invoke('verify_stock',{season:x.id},b);
+  if(!s||!body.contains(b))return;
+  render(s);
+  const row=s.wall.find(y=>y.id===x.id)||(await invoke('workspace',{op:'show',id:x.id}))?.show;
+  if(row&&body.contains(b))editSeason(row)
+ });
+ if(x.stockRequired&&!x.verified)note((x.stock_reason||state.stock||'')+' · 设置 → 核对库存',info);
  if(x.verified&&x.stock_reason)note(x.stock_reason,info);
  const dest=state.stage?.enabled?state.stage.target?.path:'';
  const diskText=(apiResult?.targets||[]).filter(d=>selectedDisks(apiResult.targets).includes(d.id)).map(d=>drive(d.id)+' · '+(d.id==='115'&&dest?dest:locationText(d))).join(' / ');
@@ -1091,6 +1106,11 @@ function editSeason(x){
  }
  function episodes(){
   const feeds=state.cards.filter(c=>x.feeds?.includes(c.id)&&c.enabled);
+  const run=(e,send=false,eps=[],stockOnly=false)=>{
+   if(scanning){$('panelError').textContent='其他订阅正在检查，请稍后再试。';return}
+   if(send&&!state.connected){$('panelError').textContent='请先在设置中填写 OpenAPI 令牌。';return}
+   panel.close();checkNow(feeds,e.currentTarget,x.id,send,eps,stockOnly)
+  };
   const selected=new Set(),buttons=new Map();
   function status(i){
    if(x.library?.includes(i))return ['ok','已入库'];
@@ -1128,6 +1148,21 @@ function editSeason(x){
   let anchor=0;
   if(total){
    if(x.gaps.length)btn(intro,'只选缺集',()=>{selected.clear();for(const i of x.gaps)if(buttons.has(i))selected.add(i);paint()});
+   if(x.verified&&!x.stopped&&feeds.some(c=>!c.waitingSite)&&state.connected){
+    const offer=(label,nums)=>{
+     if(!nums.length)return;
+     btn(intro,label,()=>{
+      selected.clear();for(const i of nums)selected.add(i);paint();
+      const confirm=el(bar,'div','','tools');
+      note('本次仅检索并转存第 '+compact(nums)+' 集，不更改追更偏好。',confirm);
+      btn(confirm,'确认检索并转存 '+nums.length+' 集',e=>run(e,true,nums,true),'primary');
+      btn(confirm,'取消',()=>{selected.clear();paint()});
+      confirm.scrollIntoView({block:'nearest'})
+     })
+    };
+    offer('补齐中间缺集',holes);
+    if(x.gaps.length>holes.length)offer('补全已播缺集',x.gaps)
+   }
    const range=input('集数范围','','text',intro);range.placeholder='1-12,15,18-20';range.maxLength=200;
    btn(intro,'按范围选择',()=>{
     const picks=new Set();
@@ -1156,11 +1191,6 @@ function editSeason(x){
    for(const [i,b] of buttons)b.setAttribute('aria-pressed',String(selected.has(i)));
    bar.replaceChildren();
    const nums=[...selected].sort((a,b)=>a-b),targets=nums.length?nums.filter(i=>available.includes(i)):available;
-   const run=(e,send=false,eps=[])=>{
-    if(scanning){$('panelError').textContent='其他订阅正在检查，请稍后再试。';return}
-    if(send&&!state.connected){$('panelError').textContent='请先在设置中填写 OpenAPI 令牌。';return}
-    panel.close();checkNow(feeds,e.currentTarget,x.id,send,eps)
-   };
    if(nums.length){
     btn(bar,'已选 '+nums.length+' 集 ×',()=>{selected.clear();paint()});
     if(nums.length===1)btn(bar,'查看版本',()=>tab(1,nums[0]));
@@ -1369,7 +1399,7 @@ $('hold').onclick=async()=>{
  if(!plan){activity('已恢复自动检查');return}
  const cards=state.cards.filter(c=>plan.ids.includes(c.id));
  if(!cards.length){activity('原订阅已停用，请重新选择');return}
- await checkNow(cards,$('hold'),plan.season||undefined,plan.send,plan.episodes||[]);
+ await checkNow(cards,$('hold'),plan.season||undefined,plan.send,plan.episodes||[],plan.stockOnly);
 };
 $('connectMikan').onclick=()=>{
  showPanel('独立追番说明');
@@ -1386,7 +1416,7 @@ $('connectMikan').onclick=()=>{
  }
 };
 $('stockCheck').onclick=async()=>{
- showPanel('核对 Emby 媒体库');
+ showPanel('核对库存');
  note('读取 TTD 已同步的影视库存，不需要在这里填写 Emby 密钥。');
  if(!state.connected){note('请先在设置中连接 TTD。');btn(body,'打开设置',()=>{panel.close();openSettings()});return}
  const result=await invoke('libraries');
@@ -1429,7 +1459,7 @@ $('scheduleToggle').onclick=async e=>{
 
 async function scan(c,b){
  activity((scanning?'订阅 '+($('runProgress').value+1)+' / '+$('runProgress').max+' · ':'')+'正在读取 '+c.name+'…',true);
- let s=await invoke('scan',{id:c.id},b);
+ let s=await invoke('scan',{id:c.id,prechecked:scanning},b);
  if(!s){activity('订阅检查失败，请稍后重试');return}
  feedResults.delete(c.id);render(s);
  let pending=s.cards.find(v=>v.id===c.id)?.pending||0,total=pending,budget=2;
@@ -1447,21 +1477,21 @@ function stockSummary(s){
  const r=s.stockReport;
  return (s.stock||'库存尚未核对')+(r?' · 已核实 '+r.verified+' 部'+(r.known?' · 已知缺 '+r.gaps+' 集':' · 缺集数未知')+' · 未核实 '+r.unknown+' 部':'')
 }
-async function syncStock(progress,stop=()=>false){
+async function syncStock(progress,stop=()=>false,reuse=false){
  let result;
  for(let i=0;i<4&&!stop();i++){
   progress(result?.stock||'正在读取 TTD 库存…');
-  result=await invoke('verify_stock',{});
+  result=await invoke('verify_stock',{reuse});
   if(!result?.stockPending)break
  }
  return result
 }
-async function checkNow(cards,b,season,send=false,episodes=[]){
+async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false){
  if(scanning||!state)return;
  const reasons=new Set();
  interrupted='';
  const selected=(b===$('all')||b===$('sendNow'))?state.cards.filter(c=>c.enabled&&!c.waitingSite):cards;
- savedPlan={ids:selected.map(c=>c.id),season,send,episodes};
+ savedPlan={ids:selected.map(c=>c.id),season,send,episodes,stockOnly};
  scanning=true;b.disabled=true;$('all').disabled=$('sendNow').disabled=true;clearTimeout(posterTimer);
  let failed=0,used=0,queued=0,miss=0,stopped=false;
  try{
@@ -1471,6 +1501,12 @@ async function checkNow(cards,b,season,send=false,episodes=[]){
   const latest=state;
   if(interrupted)return;
   cards=latest.cards.filter(c=>c.enabled&&!c.waitingSite&&(b===$('all')||b===$('sendNow')||cards.some(v=>v.id===c.id)));
+  if(latest.connected&&latest.inventoryEnabled!==false){
+   const stock=await syncStock(text=>activity(text,true),()=>!!interrupted,true);
+   if(interrupted)return;
+   if(!stock||stock.stockPending){activity(stock?.stock||'库存核对失败，请稍后重试');return}
+   render(stock)
+  }
   if(!send&&Object.keys(latest.tasks?.counts||{}).length){
    activity('正在核对 115 文件与 TTD 整理结果…',true);
    const checked=await invoke('task_check',{advance:false});
@@ -1491,7 +1527,7 @@ async function checkNow(cards,b,season,send=false,episodes=[]){
     while(true){
      if(interrupted)return;
      activity('正在检查并转存 '+c.name+' · 已受理 '+used+' 个任务',true);
-     const r=await invoke('submit_scan',{id:c.id,confirmed:true,season,episodes});
+     const r=await invoke('submit_scan',{id:c.id,confirmed:true,season,episodes,stockOnly,prechecked:true});
      if(interrupted)return;
      if(!r){failed++;stopped=true;break}
      if(r.reason&&!r.accepted)reasons.add(r.reason);
@@ -1500,12 +1536,6 @@ async function checkNow(cards,b,season,send=false,episodes=[]){
     }
     if(stopped)break
    }
-  }
-  if(!send&&latest.connected&&latest.inventoryEnabled!==false&&!interrupted){
-   const stock=await syncStock(text=>activity(text,true),()=>!!interrupted);
-   if(interrupted)return;
-   if(stock){render(stock);if(stock.stockPending)reasons.add('库存未查完，可继续核对')}
-   else reasons.add('库存核对失败')
   }
   if(!stopped)meter.value=cards.length;
   const reason=$('error').textContent;
@@ -1631,7 +1661,7 @@ function setup(){
   report.value=JSON.stringify({version:TTD.info?.version,inventory:current.inventoryEnabled&&current.connected?current.stock:undefined,network:net,feeds:state.cards.length,failed:state.cards.filter(c=>c.error).length,api:$('apiSignal').dataset.tone,active:state.active,autoFill:state.autoFill,shows:state.totalShows,issues:state.counts?.issues});
   report.onclick=()=>report.select();note('点击选中脱敏诊断信息，可复制给开发者。',r)
  });
- btn(tools,'选择保存位置',wizard);btn(tools,'核对媒体库',()=>$('stockCheck').click());
+ btn(tools,'选择保存位置',wizard);btn(tools,'核对库存',()=>$('stockCheck').click());
  const guide=el(body,'details');el(guide,'summary','在哪里配置 Emby 库存？');inventoryHelp(guide);
  start.append(guide);
  el(body,'h3','3 · 选择定时追更方式');
@@ -1696,7 +1726,14 @@ function render(s){
  }
  $('scheduleToggle').textContent=s.control?.auto===false?'恢复自动检查':'暂停自动检查';
 
- $('stockNote').textContent=(s.autoFill||s.fillGaps)&&s.stock&&/失败|不可用|异常/.test(s.stock)?s.stock:'';
+ const stockNote=$('stockNote');stockNote.replaceChildren();
+ if(s.inventoryEnabled&&s.connected){
+  const times=[];
+  if(s.stockSynced)times.push((s.stockServer||'TTD')+' 库存同步 '+when(s.stockSynced));
+  if(s.stockPending||/失败|不可用|异常|过期|同步中|请选择|未匹配/.test(s.stock||''))times.push(s.stock);
+  if(s.stockDue>Date.now()/1000&&s.control?.auto!==false)times.push('预计核对 '+when(s.stockDue));
+  if(times.length)stockNote.textContent=times.join(' · ')
+ }
  $('checks').hidden=true;
  const list=$('list');list.replaceChildren();list.className=logs?'':'cards';
  $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs===true));$('wall').setAttribute('aria-pressed',String(logs==='wall'));$('all').disabled=!s.cards.some(c=>c.enabled&&!c.waitingSite);

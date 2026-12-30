@@ -2,7 +2,7 @@ const {chromium}=require('playwright'),assert=require('assert'),fs=require('fs')
 (async()=>{
 const b=await chromium.launch({channel:'chrome',headless:true});
 try{
-for(const width of [360,1280,1680,2100]){
+for(const width of (process.env.RSS_STOCK_UI?[360,1280]:[360,1280,1680,2100])){
 const page=await b.newPage({viewport:{width,height:780}});
 page.setDefaultTimeout(3500);
 const errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -68,7 +68,7 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='remove')s.cards=[];
  return s;
 }}});
-if(width===360){
+if(width===360&&!process.env.RSS_STOCK_UI){
  const busy=await b.newPage({viewport:{width,height:780}});
  busy.on('pageerror',e=>errors.push(e.message));
  await busy.setContent(await page.content());
@@ -104,6 +104,31 @@ assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
 await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
+if(process.env.RSS_STOCK_UI){
+ await page.evaluate(()=>{const s=window.demo;Object.assign(s,{inventoryEnabled:true,stockSynced:Date.now()/1000,stockDue:Date.now()/1000+21600,stockServer:'测试库',connected:true,cards:[{id:'example',name:'星海',enabled:true}]});const call=window.TTD.call;window.order=[];window.TTD.call=async(a,p)=>{window.order.push(a);if(a==='submit_scan')window.payload=p;return call(a,p)};document.querySelector('#refresh').onclick()});
+ await page.getByText(/预计核对/).first().waitFor();
+ await click('同步订阅');
+ await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
+ assert(await page.evaluate(()=>order.includes('verify_stock')&&order.indexOf('verify_stock')<order.indexOf('scan')));
+ await page.evaluate(()=>{Object.assign(window.demo.wall[0],{latest:5,verified:true,stockRequired:true,library:[1,3],inventory:[1,3],stockGaps:[2,4,5],gaps:[2,4,5],feeds:['example'],confirmed:[1,3],synced:Date.now()/1000});document.querySelector('#refresh').onclick()});
+ await page.locator('.cover').click();
+ await page.getByText(/中间缺集 2/).first().waitFor();
+ await page.locator('#panel').getByRole('button',{name:'核对库存',exact:true}).click();
+ await page.waitForFunction(()=>window.verified===2);
+ await click('补全已播缺集');
+ await page.getByRole('button',{name:'确认检索并转存 3 集'}).waitFor();
+ await click('取消');
+ await click('补齐中间缺集');
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await click('确认检索并转存 1 集');
+ await page.waitForFunction(()=>window.sent===1);
+ assert.deepStrictEqual(await page.evaluate(()=>window.payload.episodes),[2]);
+ assert(await page.evaluate(()=>window.payload.stockOnly));
+ assert.deepStrictEqual(errors,[]);
+ console.log(width,'stock OK');
+ await page.close();
+ continue
+}
 assert(await page.locator('#settings').isHidden());assert(await page.locator('header #sites').isVisible());
 assert.strictEqual(await page.textContent('h1'),'番剧追更');
 assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');

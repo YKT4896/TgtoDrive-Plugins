@@ -419,6 +419,30 @@ class Verification(unittest.TestCase):
         p.save_state(self.state,self.ctx)
         self.assertEqual(self.act("status",mode="today")["todayCount"],1)
 
+    def test_stock_sync_transition(self):
+        self.rows[0]["last_sync_at"]-=21700
+        now=time.time()
+        p.check_inventory(self.get,self.state,time.monotonic()+2)
+        self.assertFalse(follow.verified(self.show))
+        self.assertAlmostEqual(self.state["stock_due"],now+360,delta=2)
+        self.rows[0].update(last_sync_at=now,indexing=True)
+        p.check_inventory(self.get,self.state,time.monotonic()+2)
+        self.assertFalse(follow.verified(self.show))
+        self.rows[0]["indexing"]=False
+        p.check_inventory(self.get,self.state,time.monotonic()+2)
+        self.assertTrue(follow.verified(self.show))
+        self.assertEqual(self.state["stock_due"],now+21600)
+
+    def test_stock_plan_exclusions(self):
+        self.stock()
+        self.show.update(stock_reason="",stock_missing=[2,4,5],stock_start=5,total=6)
+        self.assertEqual(p.stock_plan(self.show,{},set(),set()),{2,6})
+        self.assertEqual(p.stock_plan(self.show,{},set(),{2,6}),set())
+        self.assertEqual(p.stock_plan(self.show,dict(auto_fill=True),set(),{6}),{2,4,5})
+        self.assertEqual(p.stock_plan(self.show,dict(fill_gaps=False),{1},set()),{1,6})
+        self.show.update(stock_ok=False)
+        self.assertIsNone(p.stock_plan(self.show,{},set(),set()))
+
     def test_auto_stock_when_idle(self):
         def get(path):
             if "/gaps?" in path:return dict(present=[1,3],missing=[2],season=1)
@@ -435,6 +459,7 @@ class Verification(unittest.TestCase):
                 self.assertEqual(result["accepted"],0)
                 self.assertEqual(follow.missing(saved["series"]["s"]),{2})
                 self.assertEqual(saved.get("feed_queue",[]),[fid] if fill else [])
+                self.assertEqual(saved["stock_due"],self.rows[0]["last_sync_at"]+21600)
 
     def test_recommended_defaults(self):
         d=p.defaults()

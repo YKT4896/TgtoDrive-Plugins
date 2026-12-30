@@ -601,6 +601,44 @@ class Test(unittest.TestCase):
             self.act("episode_number",id=self.sid,key=key,ep=14)
             self.assertEqual(self.act("scan",id=self.key)["wall"][0]["latest"],14)
 
+    def test_inventory_before_search(self):
+        with self.independent(*["星海 - %02d 1080P"%i for i in range(1,9)]) as site:
+            self.ctx["params"].update(inventory=True,target="115")
+            state=m.load_state(self.ctx)
+            state["series"][self.sid]["total"]=8
+            m.save_state(state,self.ctx)
+            now=m.time.time()
+            seen=[]
+            token=[1]
+            def get(path):
+                if path.endswith("/servers"):return [{"id":5,"name":"示例库","last_sync_at":now}]
+                if "/works?" in path:return dict(items=[dict(key="tv:42",tmdb_id=42,title="星海")],inventory_token=token)
+                if "/gaps?" in path:
+                    seen.append("库存")
+                    return dict(present=[1,3,5],missing=[2,4,6,7,8]) if token==[1] else dict(present=list(range(1,9)),missing=[])
+                return {}
+            def fetch(*args):
+                seen.append("资源站")
+                return self.srv.feed
+            site.side_effect=fetch
+            with patch.object(m,"media_get",return_value=get):
+                self.assertEqual(self.go(feeds="",inventory=True)["accepted"],2)
+                self.assertEqual(seen[:2],["库存","资源站"])
+                self.assertEqual({v["link"][-1] for _,v in self.srv.calls},{"2","4"})
+                seen.clear()
+                self.assertEqual(self.go(feeds="",inventory=True)["accepted"],0)
+                self.assertEqual(seen,[])
+                self.assertEqual(self.go(feeds="",inventory=True,auto_fill=True)["accepted"],3)
+                token=[2]
+                seen.clear()
+                self.go(feeds="",inventory=True,upgrade=False)
+                self.assertEqual(seen,["库存"])
+                view=self.act("status")
+                self.assertEqual(view["stockDue"],now+21600)
+                self.assertEqual(view["stockServer"],"示例库")
+                self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True,season=self.sid,episodes=[2],stockOnly=True)["accepted"],0)
+                self.assertEqual(seen,["库存"])
+
     def test_independent_scheduler(self):
         with self.independent("[A] 星海 - 01 1080P") as calls:
             m.run(self.ctx["params"],self.ctx)
