@@ -18,10 +18,41 @@ async function invoke(action,payload={},button){
  finally{if(button)button.disabled=false}
 }
 const dialog=TTD.root.querySelector('dialog');
-function reset(){draft=null;$('sample').replaceChildren();$('warning').textContent='';$('confirm').textContent='预览内容'}
+function reset(){draft=null;$('sample').replaceChildren();$('single').replaceChildren();$('warning').textContent='';$('confirm').textContent='预览内容'}
+async function check(parent,name,args){
+ const row=el(parent,'div','','probe'), label=el(row,'b',name);
+ const result=el(row,'span','测试中…','muted');
+ try{
+  const r=await TTD.call('probe',args);
+  result.className=r.status==='通过'?'ok':r.status==='失败'?'warn':'muted';
+  result.textContent=r.status+(r.ms==null?'':' · '+r.ms+' ms');
+  el(row,'p',r.detail);
+ }catch(e){
+  result.className='warn';result.textContent=e.code==='PLUGIN_BUSY'?'任务运行中，稍后再试':'测试未完成，请刷新后重试';
+ }
+}
+$('tryUrl').onclick=async()=>{
+ if(!$('url').reportValidity())return;
+ $('single').replaceChildren();$('tryUrl').disabled=true;
+ try{await check($('single'),'订阅地址',{url:$('url').value.trim()})}
+ finally{$('tryUrl').disabled=false}
+};
+$('test').onclick=async()=>{
+ const box=$('checks'),b=$('test');box.hidden=false;box.replaceChildren();
+ b.disabled=true;b.textContent='正在测试…';
+ try{
+  const current=await invoke('status');if(!current)return;
+  const feeds=current.cards.filter(c=>c.enabled);
+  if(!feeds.length)el(box,'p','还没有启用的订阅。添加订阅时可先测试链接。');
+  for(const c of feeds)await check(box,c.name==='等待检查'?'订阅 '+(feeds.indexOf(c)+1):c.name,{id:c.id});
+  await check(box,'TgtoDrive 接口',{api:true});
+  btn(box,'收起结果',()=>{box.hidden=true});
+ }finally{b.disabled=false;b.textContent='测试连接'}
+};
 function open(){reset();$('url').value='';dialog.showModal();$('url').focus()}
 function render(s){
  if(!s)return;state=s;
+ $('checks').hidden=true;
  const list=$('list');list.replaceChildren();list.className=logs?'':'cards';
  $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs));
  const total=s.cards.length,enabled=s.cards.filter(c=>c.enabled).length;
@@ -29,6 +60,7 @@ function render(s){
  const targets=[...new Set([s.target,...s.shares].filter(k=>k!=='none').map(drive))];
  $('tip').textContent=!total?'先添加一个订阅':!enabled?'所有订阅已暂停':!s.active?'正在追更 · 仅查看更新':!s.connected?'自动转存需要连接 TgtoDrive':'自动转存已开启 · '+(targets.join(' / ')||'未选择网盘');
  $('hint').textContent=!total?'添加一次蜜柑个人 RSS，以后直接在蜜柑选番。也支持其他 RSS 和 Atom。':!enabled?'恢复订阅后会在下一轮继续检查。':!s.active?'想把资源保存到网盘？点击「转存设置」选择网盘并开启自动转存。':!s.connected?'尚未检测到本体地址或令牌，请先完成连接设置。':s.backfill?'正在补存订阅中仍可见的历史资源。':'首次只记录已有资源，之后有新资源再转存。';
+ if(s.diagnose){$('tip').textContent='仅测试连接 · 已暂停转存';$('hint').textContent='在「连接与帮助」关闭「仅测试连接」并保存，即可恢复正常检查。'}
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
  if(logs){
   if(!s.history.length)el(list,'div','还没有检查记录。可在转存设置中运行一次，或等下轮自动检查。','empty');

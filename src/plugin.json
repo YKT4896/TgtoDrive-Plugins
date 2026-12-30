@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.3",
-  "name": "RSS 追更 · 自动转存",
+  "version": "0.0.4",
+  "name": "RSS追更订阅",
   "timeout": 280,
   "description": "蜜柑只需添加一次个人 RSS，以后在蜜柑网站订阅番剧即可。也支持其他 RSS 和 Atom。每 5 分钟检查更新。",
   "heartbeat": {
     "cron": "*/5 * * * *"
   },
   "sidebar": {
-    "label": "RSS 追更",
+    "label": "RSS追更订阅",
     "icon": "📡",
     "page_html": "page.html",
     "page_css": "page.css",
@@ -19,7 +19,8 @@
       "preview",
       "add",
       "toggle",
-      "remove"
+      "remove",
+      "probe"
     ]
   },
   "media_sources": [
@@ -136,6 +137,13 @@
       "label": "开启自动转存",
       "default": false,
       "help": "默认关闭。打开并保存后，每 5 分钟检查一次。首次只记录已有资源，从下次更新开始转存。"
+    },
+    {
+      "name": "diagnose",
+      "label": "仅测试连接",
+      "type": "switch",
+      "default": false,
+      "help": "通常保持关闭。开启并保存后，手动和定时任务都只测试连接，不会转存。"
     }
   ],
   "ui": {
@@ -162,6 +170,14 @@
                 "name": "feeds"
               },
               {
+                "type": "button",
+                "label": "测试连接",
+                "action": "run",
+                "params": {
+                  "diagnose": true
+                }
+              },
+              {
                 "type": "field",
                 "name": "target"
               },
@@ -170,7 +186,8 @@
                 "label": "只看预览",
                 "action": "run",
                 "params": {
-                  "active": false
+                  "active": false,
+                  "diagnose": false
                 },
                 "style": {
                   "tone": "primary"
@@ -236,6 +253,10 @@
               {
                 "type": "field",
                 "name": "retry"
+              },
+              {
+                "type": "field",
+                "name": "diagnose"
               }
             ]
           }

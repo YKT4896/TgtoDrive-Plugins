@@ -1,4 +1,4 @@
-"""RSS 追更 · TgtoDrive 插件。Python 3.13 标准库。
+"""RSS追更订阅 · TgtoDrive 插件。Python 3.13 标准库。
 导入后粘贴个人 RSS 或单番链接，预览后核对影视探索保存目录，选网盘并开启自动转存。
 主程序容器需设置 TGTO_OPENAPI_BASE_URL 和 TGTO_OPENAPI_TOKEN，重启生效。
 每五分钟按已保存设置运行。data_dir/mikan.sqlite3 保存队列、指纹和提交状态。
@@ -68,7 +68,7 @@ def personal(url):
     return u.hostname in MIKAN and u.path.lower().rstrip("/") == "/rss/mybangumi"
 
 
-def request(url, proxy="", token="", body=None):
+def request(url, proxy="", token="", body=None, timeout=None):
     proxies = {}
     if not token:
         if proxy:
@@ -76,16 +76,18 @@ def request(url, proxy="", token="", body=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.3", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.0.4", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
         req = Request(url, None if body is None else json.dumps(body).encode(), headers)
-        with opener.open(req, timeout=30 if token else 12) as res:
+        with opener.open(req, timeout=timeout or (30 if token else 12)) as res:
             data = res.read(4194305)
             mime = res.headers.get_content_type()
     except HTTPError as exc:
         exc.close()
+        if token and exc.code in (401, 403):
+            raise RuntimeError(f"HTTP {exc.code}，本体拒绝访问，请核对 OpenAPI 令牌和权限") from None
         if not token and personal(url) and exc.code in (301,302,303,307,308,401,403):
             raise RuntimeError(f"蜜柑返回 HTTP {exc.code}。请检查网络访问限制，或在「我的订阅」重新复制个人 RSS。") from None
         raise RuntimeError(f"HTTP {exc.code}，请检查地址、权限及服务状态") from None
@@ -186,13 +188,18 @@ def entries(data, details=False):
         yield (title, found, uid(identity or title)) if details else (title, found)
 
 
-def api_config():
+def credentials():
     base = os.getenv("TGTO_OPENAPI_BASE_URL", "").strip().rstrip("/")
     token = os.getenv("TGTO_OPENAPI_TOKEN", "").strip()
     if not base or not token:
         raise ValueError("请在容器中配置 TGTO_OPENAPI_BASE_URL 和 TGTO_OPENAPI_TOKEN 后重启")
     if address(base).query or address(base).fragment:
         raise ValueError("主程序地址不能含查询参数或片段")
+    return base, token
+
+
+def api_config():
+    base, token = credentials()
 
     def call(action, body):
         return request(base + "/api/media/resources/" + action, token=token, body=body)
@@ -238,6 +245,57 @@ def clean(title):
     return re.sub(r"(?i)(?:token|passkey|password|提取码|访问码|密码)\s*[:：=]?\s*\S+", "[隐藏]", title)[:140]
 
 
+def checked_proxy(params):
+    proxy = params.get("proxy", "").strip()
+    if proxy:
+        p = address(proxy)
+        if p.scheme != "http" or not p.port or p.path.strip("/") or p.query or p.fragment:
+            raise ValueError("代理格式为 http://主机:端口")
+    return proxy
+
+
+def probe(params, url=None):
+    start = time.monotonic()
+    try:
+        if url is None:
+            if not connected():
+                return {"status": "未配置", "detail": "仅查看订阅无需令牌。自动转存请先在「连接与帮助」查看配置步骤。", "ms": None}
+            base, token = credentials()
+            data = request(base + "/api/media/providers", token=token, timeout=8)
+            if not isinstance(data, (dict, list)):
+                raise RuntimeError("接口响应格式异常，请核对 TgtoDrive 地址")
+            detail = "本体接口可用，令牌已通过验证。未测试网盘写入。"
+        else:
+            url = feed_url(url.strip())
+            raw = request(url, checked_proxy(params), timeout=8)
+            count = resources = 0
+            for _, found in entries(raw):
+                count += 1
+                resources += len(found)
+            label = "蜜柑个人 RSS" if personal(url) else "订阅源"
+            detail = f"{label}可读取，{count} 条内容，筛选前识别到 {resources} 个资源链接。"
+        status = "通过"
+    except (RuntimeError, ValueError) as exc:
+        status = "失败"
+        detail = str(exc) if isinstance(exc, RuntimeError) or not isinstance(exc, UnicodeError) else "请检查网址编码"
+    return {"status": status, "detail": detail, "ms": round((time.monotonic()-start)*1000)}
+
+
+def connection_report(params, state):
+    urls = [s.strip() for s in params.get("feeds", "").splitlines() if s.strip()]
+    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"])
+    urls = list(dict.fromkeys(urls))
+    if len(urls) > 20:
+        raise ValueError("最多同时测试 20 个订阅地址")
+    checks = [(f"订阅 {i}", probe(params, url)) for i, url in enumerate(urls, 1)]
+    if not checks:
+        checks.append(("订阅", dict(status="未填写", detail="请先粘贴 RSS 链接或启用订阅。", ms=None)))
+    checks.append(("TgtoDrive", probe(params)))
+    rows = [[name, r["status"], "—" if r["ms"] is None else str(r["ms"])+" ms", r["detail"]] for name,r in checks]
+    return {"ui": [{"type":"table", "label":"连接测试 · 未提交下载", "headers":["检查项","结果","耗时","说明"],"rows":rows}],
+            "checks": dict(checks), "accepted":0}
+
+
 def execute(params, context, state):
     cfg = {i["name"]: i.get("default", "") for i in manifest()["inputs"]}
     cfg.update(params)
@@ -251,14 +309,10 @@ def execute(params, context, state):
     if not feeds and active and not state["sources"]:
         raise ValueError("请先添加 RSS 或 Atom 订阅")
     if not feeds:
-        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「RSS 追更」添加或恢复订阅。"}], "accepted": 0}
+        return {"ui": [{"type": "text", "text": "当前没有启用的订阅。请在侧栏「RSS追更订阅」添加或恢复订阅。"}], "accepted": 0}
     if len(feeds) > 20:
         raise ValueError("请填写 1–20 个 RSS 或蜜柑单番地址")
-    proxy = cfg["proxy"].strip()
-    if proxy:
-        p = address(proxy)
-        if p.scheme != "http" or not p.port or p.path.strip("/") or p.query or p.fragment:
-            raise ValueError("代理格式为 http://主机:端口")
+    proxy = checked_proxy(cfg)
     include = [[w.strip() for w in line.split("+") if w.strip()] for line in cfg["include"].casefold().splitlines()]
     include = [group for group in include if group]
     exclude = [w.strip() for w in re.split("[,，\n]", cfg["exclude"].casefold()) if w.strip()]
@@ -477,6 +531,8 @@ def search_resources(query, params, context):
 
 def run(params, context):
     state = load_state(context)
+    if params.get("diagnose") is True:
+        return connection_report(params, state)
     before = state["history"][0] if state["history"] else None
     try:
         return execute(params, context, state)
@@ -503,7 +559,7 @@ def dashboard(params, state):
     history = []
     for entry in state["history"][:20]:
         history.append({**entry, "sent":entry["sent"][:10]})
-    return dict(cards=cards, active=params.get("active",False), connected=connected(),
+    return dict(cards=cards, active=params.get("active",False), connected=connected(), diagnose=params.get("diagnose",False),
                 target=params.get("target","none"), shares=params.get("shares",[]),
                 backfill=params.get("backfill",False), history=history)
 
@@ -511,6 +567,15 @@ def dashboard(params, state):
 def handle_page_action(action, payload, context):
     state = load_state(context)
     params = context["params"]
+    if action == "probe":
+        if payload.get("api") is True:
+            return probe(params)
+        if "url" in payload:
+            return probe(params, payload["url"])
+        for url in combined(params, state):
+            if uid(url) == payload.get("id"):
+                return probe(params, url)
+        raise ValueError("订阅已变更，请刷新状态后再试")
     if action == "status":
         return dashboard(params,state)
     if action in ("toggle", "remove"):
