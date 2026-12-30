@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.9",
+  "version": "0.1.0",
   "name": "RSS追更订阅",
   "timeout": 280,
   "description": "订阅 RSS，按字幕、画质和字幕组选片。支持 TTD 库存核对和自动补番，默认只追踪。",
@@ -25,6 +25,8 @@
       "connect",
       "disconnect",
       "scan",
+      "discover",
+      "submit_scan",
       "rules",
       "season",
       "lookup",
@@ -586,7 +588,7 @@
       "label": "每轮补集上限",
       "default": "5",
       "type": "text",
-      "help": "同时受每轮提交总上限约束，优先处理新集。"
+      "help": "自动补番每天最多受理 20 个任务（北京时间），同时受每轮总上限约束，优先处理新集。"
     }
   ],
   "ui": {

@@ -95,3 +95,17 @@ header .primary{color:#063f40;background:#99f2d9}header .primary:hover{backgroun
 .cover progress{height:5px;width:calc(100% - 24px);margin:8px 12px;accent-color:var(--accent);border:none;border-radius:6px;overflow:hidden}
 .cover progress::-webkit-progress-bar{background:var(--line)}.cover progress::-webkit-progress-value{background:var(--accent)}
 @media(max-width:640px){#summary{line-height:1.6}#batch{margin-left:0}}
+
+#activity:not(:empty){display:flex;align-items:center;gap:10px;color:var(--sub);margin:12px 0 16px}
+#activity.busy:before{content:"";border:2px solid var(--line);border-top-color:var(--accent);width:14px;height:14px;border-radius:50%;animation:rssSpin .85s linear infinite}
+@keyframes rssSpin{to{transform:rotate(360deg)}}
+.ghost{overflow:hidden;border-radius:16px;border:1px solid var(--line);background:color-mix(in srgb,var(--sub) 7%,transparent);padding-bottom:16px}
+.ghost div,.ghost i{display:block;background:linear-gradient(110deg,transparent 28%,color-mix(in srgb,var(--sub) 13%,transparent) 47%,transparent 66%),linear-gradient(155deg,color-mix(in srgb,var(--sub) 22%,transparent),color-mix(in srgb,var(--sub) 5%,transparent));background-size:240% 100%,100% 100%;animation:rssLight 1.9s ease-in-out infinite}
+.ghost div{aspect-ratio:2/3;margin-bottom:20px}
+.ghost i{height:14px;width:64%;margin:10px 14px;border-radius:6px}
+.ghost i+i{width:77%;height:10px}
+.ghost i:last-child{width:38%;height:28px;margin:18px 14px 0}
+@keyframes rssLight{from{background-position:100% 0,0 0}to{background-position:-45% 0,0 0}}
+@media(max-width:550px){.ghost:nth-child(n+5){display:none}}
+@media(prefers-reduced-motion:reduce){.ghost div,.ghost i,#activity.busy:before{animation:none}}
+#retryLoad[hidden],#help[hidden]{display:none}

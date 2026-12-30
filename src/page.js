@@ -216,18 +216,25 @@ function batch(){
  btn(body,'应用偏好到所选番剧',e=>apply('preferences',e),'primary');
 }
 $('batch').onclick=batch;
-async function versions(x){
- const r=await invoke('versions',{id:x.id});if(!r)return;
+async function versions(x,offset=0){
+ const r=await invoke('versions',{id:x.id,offset});if(!r)return;
  showPanel('选择版本 · '+x.name);
  note('每集可指定一个版本，下次开启转存且资源仍在时处理。手选可补旧集或更换已受理的版本，仍遵守过滤规则。再点取消。');
  if(!r.items.length)note('暂无资源，请先检查订阅。');
- const filter=input('按集号筛选','','number');
+ if(r.total>150){
+  note('第 '+(offset+1)+'–'+(offset+r.items.length)+' 条，共 '+r.total+' 条');
+  if(offset)btn(body,'上一页',()=>versions(x,offset-150));
+  if(offset+r.items.length<r.total)btn(body,'下一页',()=>versions(x,offset+150));
+ }
+ const filter=input('按本页集号筛选','','number');
  const list=el(body,'div');
  function draw(){
   list.replaceChildren();
   for(const item of r.items.filter(i=>!filter.value||i.ep===Number(filter.value))){
    const card=el(list,'article');el(card,'strong','第 '+item.ep+' 集 · '+item.kind+(item.mb?' · '+item.mb+' MiB':''));
    note(item.title,card);
+   note([item.group,item.date,item.reason].filter(Boolean).join(' · '),card);
+   if(item.reason&&!item.selected)continue;
    btn(card,item.selected?'取消指定':'指定此版本',e=>update('pick',{id:x.id,key:item.key},e),item.selected?'primary':'');
   }
  }
@@ -258,6 +265,11 @@ function compact(xs){
 }
 function editSeason(x){
  showPanel(x.name+' · 第 '+x.season+' 季');
+ if(x.resources)note(x.resources+' 个资源覆盖 '+x.found+' 集 · 通过筛选 '+x.suitable+' 集 · 可补 '+x.available.length+' 集');
+ for(const msg of x.lanes||[])note(msg);
+ if(x.stale)note('当前订阅未确认，保留上次记录。');
+ const absent=x.gaps.filter(ep=>!x.available.includes(ep));
+ if(absent.length)note('暂不可补 · '+compact(absent)+' 集。可查看版本和筛选原因。');
  note('已受理 '+(compact(x.sent)||'无')+'　·　缺集 '+(compact(x.gaps)||'无'));
  note('受理表示 TTD 已收到请求，实际入库以库存和手动确认为准。');
  if(x.inventory?.length)note('TTD 库存 · '+compact(x.inventory));
@@ -317,6 +329,7 @@ async function wallPage(page=0,mode=state.mode||'all',b){
 }
 $('find').oninput=()=>{
  clearTimeout(timer);
+ if(!state)return;
  if(!logs){render(state);return}
  ++finding;timer=setTimeout(()=>wallPage(),240);
 };
@@ -335,7 +348,7 @@ function filterBar(s){
  $('posters').hidden=!wall||!s.metadata||!s.wall?.some(x=>!x.poster||brokenImages.has(x.id));
 }
 async function fillPosters(force=false){
- if(filling||!state.metadata)return;
+ if(scanning||filling||!state?.metadata)return;
  const missing=state.wall.filter(x=>(!x.poster||brokenImages.has(x.id))&&(force||!retried.has(x.id)));
  if(!missing.length)return;
  filling=true;
@@ -343,6 +356,7 @@ async function fillPosters(force=false){
  try{
   for(const [i,x] of missing.entries()){
    b.textContent='补图 '+(i+1)+' / '+missing.length;
+   if(scanning)break;
    const before=state;retried.add(x.id);
    const s=await invoke('posters',{id:x.id,broken:brokenImages.has(x.id),page:state.page,mode:state.mode,query:state.query});
    if(!s||state!==before||logs==='wall'&&$('find').value!==(before.query||''))break;
@@ -393,16 +407,17 @@ function renderWall(list){
   el(art,'span',x.complete?'已收齐':x.stopped?'已停追':x.ended?'已播完':x.repair?'待补集':'追更中 · 第 '+x.season+' 季');
   el(a,'strong',x.name);el(a,'small','更新至 '+Math.max(x.latest,x.aired||0)+(x.total?' / '+x.total:'')+' 集');
   const bar=el(a,'progress');bar.max=Math.max(1,x.latest,x.aired||0,x.ended?x.total||0:0);bar.value=Math.max(0,bar.max-x.gaps.length-(x.pending_check?.length||0));bar.setAttribute('aria-label','已确认或受理集数');
-  if(x.gaps.length)el(a,'small','预计缺 '+x.gaps.length+' 集 · 有资源 '+x.available.length,'warn');
+  if(x.found!=null)el(a,'small','已找到 '+x.found+' 集'+(x.stale?' · 上次记录':''));
+  if(x.gaps.length)el(a,'small','预计缺 '+x.gaps.length+' 集 · 可补 '+x.available.length+' 集','warn');
   else el(a,'small',x.complete?'已收齐':x.sent.length?'已受理 '+x.sent.length+' 集':'暂无缺集','ok');
   if(x.pending_check?.length)el(a,'small','待核对 '+x.pending_check.length+' 集','warn');
   if(x.preferred||x.groups?.length)el(a,'small',x.preferred||x.groups.join(' / '));
   const tools=el(card,'div','','actions');
-  const check=btn(tools,'检查',async e=>{
-   const b=e.currentTarget;b.disabled=true;
-   try{for(const c of state.cards.filter(c=>x.feeds?.includes(c.id)&&c.enabled))await scan(c)}finally{b.disabled=false}
+  const check=btn(tools,transfers()?'检查并转存':'检查',async e=>{
+   const b=e.currentTarget;
+   await checkNow(state.cards.filter(c=>x.feeds?.includes(c.id)&&c.enabled),b,x.id)
   });
-  check.disabled=!x.feeds?.length;check.title='重新读取这部番剧所在的订阅，不提交下载';
+  check.disabled=!x.feeds?.length;check.title='检查本季'+(transfers()?'并按规则转存本季资源':'，不提交下载');
   btn(tools,'编辑',()=>editSeason(x));
  }
  if(extra){
@@ -425,24 +440,55 @@ async function logDetail(i,e){
  }
  for(const [title,why] of r.details){const row=el(body,'div','','probe');el(row,'p',title);el(row,'small',why)}
 }
+function activity(text,busy=false){
+ $('activity').textContent=text;$('activity').classList.toggle('busy',busy);
+}
+function transfers(){return state?.active&&!state.diagnose}
 async function scan(c,b){
- const s=await invoke('scan',{id:c.id},b);
- if(s){feedResults.delete(c.id);render(s);if(!scanning)await fillPosters();if(!scanning)TTD.notify('已检查订阅，未提交下载','success')}
+ activity('正在读取 '+c.name+'…',true);
+ let s=await invoke('scan',{id:c.id},b);
+ if(!s){activity('订阅检查失败，请稍后重试');return}
+ feedResults.delete(c.id);render(s);
+ let pending=s.cards.find(v=>v.id===c.id)?.pending||0,total=pending;
+ while(pending>0){
+  activity('正在核对蜜柑栏目历史 '+(total-pending+1)+' / '+total,true);
+  const r=await invoke('discover',{id:c.id,brief:true});
+  if(!r){activity('历史检查中断，已保留进度');return}
+  pending=r.pending;
+  if(!pending||(total-pending)%5===0){s=await invoke('status');if(!s){activity('未能刷新历史，已保留进度');return}render(s)}
+ }
+ if(!scanning){activity('已检查订阅，未提交下载');await fillPosters()}
  return s
 }
-$('all').onclick=async()=>{
- const b=$('all'),cards=state?.cards.filter(c=>c.enabled)||[];
- scanning=true;b.disabled=true;let failures=0;
+async function checkNow(cards,b,season){
+ if(scanning||!state)return;
+ const send=transfers();
+ scanning=true;b.disabled=true;clearTimeout(posterTimer);
+ let failed=0,used=0,fills=0,queued=0,miss=0,limited=false,stopped=false;
  try{
-  for(const [i,c] of cards.entries()){
-   b.textContent='检查 '+(i+1)+' / '+cards.length;
-   if(!await scan(c)){failures++;feedResults.delete(c.id)}
+  for(const c of cards){
+   const s=await scan(c);
+   if(!s){failed++;continue}
+   miss+=s.cards.find(v=>v.id===c.id)?.failedHistory||0;
+   if(send&&!stopped){
+    activity('正在按已保存规则转存 · '+c.name,true);
+    const r=await invoke('submit_scan',{id:c.id,confirmed:true,used,fills,season});
+    if(!r){failed++;stopped=true;break}
+    used+=r.accepted;fills+=r.fills;queued+=r.queued||0;limited||=r.limited;
+   }
   }
-  await fillPosters();
-  if(failures){render(await invoke('status'));TTD.notify(failures+' 个订阅检查失败，请查看我的订阅','warning')}
-  else TTD.notify('已刷新订阅，未提交下载','success');
- }finally{scanning=false;b.disabled=false;b.textContent='立即检查'}
-};
+  const reason=$('error').textContent;
+  if(send||failed)render(await invoke('status'));
+  const msg=(failed?'部分检查未完成':'检查完成')+(send?' · 已确认受理 '+used+' 个任务':' · 未提交下载')+
+    (queued?' · 排队 '+queued:'')+(limited?' · 已达本轮上限':'')+(miss?' · '+miss+' 个栏目历史待核实':'')+
+    (stopped?' · 提交中断，请先核对追更记录':'')+(reason?' · '+reason:'');
+  activity(msg);TTD.notify(msg,failed||miss?'warning':'success');
+ }finally{
+  scanning=false;b.disabled=false;$('all').disabled=!state.cards.some(c=>c.enabled);
+  if(logs==='wall')schedulePosters()
+ }
+}
+$('all').onclick=()=>checkNow(state.cards.filter(c=>c.enabled),$('all'));
 $('wall').onclick=()=>{logs='wall';render(state)};
 
 
@@ -453,9 +499,13 @@ function render(s){
  $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs===true));$('wall').setAttribute('aria-pressed',String(logs==='wall'));$('all').disabled=!s.cards.some(c=>c.enabled);
  const enabled=s.cards.filter(c=>c.enabled);
  $('all').disabled=scanning||!enabled.length;
+ $('all').textContent=transfers()?'立即检查并转存':'立即检查';
  $('all').hidden=!enabled.length||logs===false;
  const next=((Math.floor((Date.now()/3600000+8)/6)+1)*6)%24;
  $('summary').textContent=(s.totalShows||0)+' 部番剧 · '+enabled.length+' 个订阅启用 · 每 6 小时检查'+(enabled.length&&!s.diagnose?' · 下次 '+String(next).padStart(2,'0')+':00（北京时间）':'');
+ $('help').hidden=false;
+ $('all').title=transfers()?'检查并按规则转存':'仅检查资源';
+ if(!scanning&&!$('activity').textContent&&enabled.length)activity($('all').title);
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
  signals();
  if(logs==='wall'){renderWall(list);if(!filling)schedulePosters();return}
@@ -481,7 +531,7 @@ function render(s){
   if(c.recent.length){
    el(a,'p',c.recent[0]);if(c.recent.length>1){const d=el(a,'details');el(d,'summary','查看更多标题');for(const t of c.recent.slice(1))el(d,'p',t,'muted')}
   }
-  if(c.enabled){const actions=el(a,'div','','tools');btn(actions,'立即检查',async e=>{if(!await scan(c,e.currentTarget)){feedResults.delete(c.id);const next=await invoke('status');render(next)}});btn(actions,'筛选与偏好',()=>editRules(c))}
+  if(c.enabled){const actions=el(a,'div','','tools');btn(actions,transfers()?'立即检查并转存':'立即检查',e=>checkNow([c],e.currentTarget));btn(actions,'筛选与偏好',()=>editRules(c))}
   const f=el(a,'footer');el(f,'small',c.manual?'在转存设置中管理':'独立订阅');
   if(c.manual)btn(f,'管理',()=>TTD.openSettings());
   else{
@@ -497,9 +547,17 @@ $('help').onclick=()=>{$('manual').open=!$('manual').open};
 $('manual').ontoggle=()=>{$('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤'};
 $('subs').onclick=()=>{logs=false;$('find').value='';render(state)};$('logs').onclick=()=>{logs=true;render(state)};
 $('refresh').onclick=async()=>{
+ if(scanning)return;
+ $('retryLoad').hidden=true;$('list').setAttribute('aria-busy','true');
+ activity(state?'正在刷新，保留上次结果…':'正在加载追更墙…',true);
+ const slow=setTimeout(()=>activity('仍在读取订阅和追更记录，请稍候…',true),3500);
  const s=await invoke('status',{},$('refresh'));
- if(!s)return;
- feedResults.clear();render(s);await verifyAPI()
+ clearTimeout(slow);$('list').setAttribute('aria-busy','false');
+ if(!s){
+  if(!state){$('list').replaceChildren();$('summary').textContent='未能读取订阅'}
+  activity(state?'刷新失败，已保留上次结果':'加载失败，请重试');$('retryLoad').hidden=false;return
+ }
+ activity('');feedResults.clear();render(s);await verifyAPI()
 };
 $('url').oninput=reset;
 TTD.root.querySelector('form').onsubmit=async e=>{
@@ -529,6 +587,7 @@ TTD.root.querySelector('form').onsubmit=async e=>{
   }
  }
 };
+$('retryLoad').onclick=()=>$('refresh').click();
 $('refresh').click()
 })();
 

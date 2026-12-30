@@ -74,7 +74,15 @@ def personal(url):
     return u.hostname in MIKAN and u.path.lower().rstrip("/") == "/rss/mybangumi"
 
 
+_page_deadline=None
+
+
 def request(url, proxy="", token="", body=None, timeout=None):
+    if _page_deadline is not None:
+        left=_page_deadline-time.monotonic()
+        if left<0.4:
+            raise RuntimeError("页面检查时间不足，请到插件设置运行完整检查")
+        timeout=min(timeout or 6,left)
     proxies = {}
     if not token:
         if proxy:
@@ -82,7 +90,7 @@ def request(url, proxy="", token="", body=None, timeout=None):
         elif urlsplit(url).hostname in MIKAN:
             proxies = {k:v for k,v in getproxies_environment().items() if k in ("http","https")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.0.9", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.0", "Accept-Encoding": "identity"}
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -375,6 +383,135 @@ def merge_mikan_titles(shows):
             dest["groups"]=list(dict.fromkeys(dest.get("groups",[])+x.get("groups",[])))[:12]
 
 
+def catalog(context):
+    db=sqlite3.connect(Path(context["data_dir"])/"resources.sqlite3")
+    db.row_factory=sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS resources(
+          feed TEXT, sid TEXT, lane TEXT, digest TEXT, title TEXT, ep INTEGER, kind TEXT,
+          hash TEXT, mb REAL, published TEXT, seen REAL, current INTEGER,
+          PRIMARY KEY(feed,sid,lane,digest));
+        CREATE TABLE IF NOT EXISTS lanes(
+          feed TEXT, sid TEXT, lane TEXT, anchor TEXT, active INTEGER, checked REAL DEFAULT 0,
+          due REAL DEFAULT 0, failed INTEGER DEFAULT 0, label TEXT DEFAULT '',
+          PRIMARY KEY(feed,sid,lane));
+    """)
+    return db
+
+
+def store_resource(db,fid,sid,lane,title,ep,links,dates,sizes):
+    for key,(kind,link) in links.items():
+        digest=identify(link)[1] if kind=="磁力" else ""
+        db.execute("INSERT OR REPLACE INTO resources VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                   (fid,sid,lane,key,clean(title),ep,kind,digest,sizes.get(title,0),dates.get(title,""),time.time()))
+
+
+def snapshot(db,feed,items,shows,dates,sizes,single_id):
+    fid=uid(feed)
+    db.execute("UPDATE resources SET current=0 WHERE feed=? AND lane=''",(fid,))
+    db.execute("UPDATE lanes SET active=0 WHERE feed=?",(fid,))
+    anchors={}
+    for t,links,_ in items:
+        p=series.parse(clean(t))
+        if not p or not links:
+            continue
+        sid,name,season,ep=p
+        show=shows.setdefault(sid,dict(name=name,season=season,latest=ep))
+        show["latest"]=max(show["latest"],ep)
+        store_resource(db,fid,sid,"",t,ep,links,dates,sizes)
+        if single_id:
+            show["bangumi"]=single_id
+        if personal(feed):
+            lane=uid(follow.group(t))
+            for kind,link in links.values():
+                if kind=="磁力":
+                    anchors.setdefault((sid,lane),identify(link)[1])
+                    break
+    for (sid,lane),anchor in anchors.items():
+        db.execute("""INSERT INTO lanes(feed,sid,lane,anchor,active) VALUES(?,?,?,?,1)
+                    ON CONFLICT(feed,sid,lane) DO UPDATE SET active=1,anchor=excluded.anchor,
+                    due=CASE WHEN anchor=excluded.anchor THEN due ELSE 0 END,
+                    checked=CASE WHEN anchor=excluded.anchor THEN checked ELSE 0 END""",(fid,sid,lane,anchor))
+
+
+def due_lanes(db,fid,shows):
+    rows=db.execute("SELECT * FROM lanes WHERE feed=? AND active AND due<=? ORDER BY due,checked",(fid,time.time()))
+    for row in rows:
+        show=shows.get(row["sid"],{})
+        dest=shows.get(show.get("alias"),show)
+        if dest and not series.progress(dest,set())["stopped"]:
+            yield row
+
+
+def fetch_lane(db,row,shows,cfg):
+    fid,sid,lane,anchor=(row[k] for k in ("feed","sid","lane","anchor"))
+    show=shows[sid]
+    try:
+        proxy=checked_proxy(cfg)
+        raw=request("https://mikanani.me/Home/Episode/"+anchor,proxy,timeout=3)
+        match=re.search(rb"/RSS/Bangumi\?bangumiId=(\d{1,10})&(?:amp;)?subgroupid=(\d{1,10})\b",raw,re.I)
+        if not match:
+            raise ValueError()
+        mid,gid=(v.decode() for v in match.groups())
+        if show.get("bangumi",mid)!=mid:
+            raise ValueError()
+        label=re.search(rb'/Home/PublishGroup/\d+[^>]*>([^<]{1,150})<',raw)
+        name=clean(label[1].decode("utf8","replace")) if label else "栏目 "+gid
+        url="https://mikanani.me/RSS/Bangumi?bangumiId="+mid+"&subgroupid="+gid
+        dates,sizes={},{}
+        found=[]
+        verified=False
+        for title,links in entries(request(url,proxy,timeout=4),dates=dates,sizes=sizes):
+            parsed=series.parse(clean(title))
+            if not parsed or parsed[0]!=sid:
+                continue
+            magnets={k:v for k,v in links.items() if v[0]=="磁力"}
+            verified |= any(identify(v[1])[1]==anchor for v in magnets.values())
+            found.append((title,parsed[3],magnets))
+        if not verified:
+            raise ValueError()
+        with db:
+            db.execute("UPDATE resources SET current=0 WHERE feed=? AND sid=? AND lane=?",(fid,sid,lane))
+            for title,ep,links in found:
+                store_resource(db,fid,sid,lane,title,ep,links,dates,sizes)
+            db.execute("UPDATE lanes SET checked=?,due=?,failed=0,label=? WHERE feed=? AND sid=? AND lane=?",
+                       (time.time(),time.time()+86400,name,fid,sid,lane))
+        show["bangumi"]=mid
+        if cfg.get("metadata",True) and not show.get("poster"):
+            art=re.search(rb'bangumi-poster[^>]*?(/images/Bangumi/[\w/-]+\.(?:jpg|png|webp))',raw,re.I)
+            if art:
+                show["poster"]="https://mikanani.me"+art[1].decode()
+        return True
+    except follow.ERRORS:
+        delay=min(21600,900*2**min(row["failed"],5))
+        with db:
+            db.execute("UPDATE lanes SET failed=failed+1,due=? WHERE feed=? AND sid=? AND lane=?",
+                       (time.time()+delay,fid,sid,lane))
+        return False
+
+
+def resource_rows(db,fid):
+    return db.execute("""SELECT r.*,l.label,
+      (r.current AND (r.lane='' OR (l.active AND l.failed=0 AND l.checked>?))) AS usable
+      FROM resources r LEFT JOIN lanes l USING(feed,sid,lane) WHERE r.feed=? ORDER BY r.rowid""",(time.time()-86400,fid))
+
+
+def cached_extras(db,fid,shows,items,cfg,wanted,picks,sizes):
+    seen={k for _,links,_ in items for k in links}
+    for row in resource_rows(db,fid):
+        key=row["digest"]
+        if not row["lane"] or not row["usable"] or key in seen:
+            continue
+        show=shows[row["sid"]]
+        sid=show.get("alias",row["sid"])
+        ep=row["ep"]
+        if ep>min(shows[sid]["latest"],shows[sid].get("total") or 999) or not (cfg["auto_fill"] or sid in wanted or picks.get(sid,{}).get(str(ep))==key):
+            continue
+        seen.add(key)
+        sizes[row["title"]]=row["mb"]
+        yield row["title"],{key:("磁力","magnet:?xt=urn:btih:"+row["hash"])},"extra-"+key
+
+
 def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
     visible={}
     for title,links,_ in items:
@@ -385,7 +522,7 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
     sources=None
     for sid in sorted(visible,key=lambda k:shows.get(k,{}).get("checked_history",0)):
         show=shows.get(sid)
-        if not show or show.get("alias") or not (cfg["auto_fill"] or sid in wanted):
+        if not show or show.get("alias") or (cfg.get("_season") and sid!=cfg["_season"]) or not (cfg["auto_fill"] or sid in wanted):
             continue
         progress=series.progress(show,done.get(sid,set()))
         gaps=set(progress["gaps"])-visible[sid]
@@ -398,7 +535,7 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
                 extras.append((title,links,"extra-"+uid(title+str(list(links)))))
                 return parsed[3]
         try:
-            if show.get("mikan_hash"):
+            if show.get("mikan_hash") and not (cfg.get("_personal") or cfg.get("_single")):
                 if not show.get("bangumi"):
                     raw=request("https://mikanani.me/Home/Episode/"+show["mikan_hash"],checked_proxy(cfg),timeout=3)
                     mid=re.search(rb"/Home/Bangumi/(\d{1,10})",raw)
@@ -454,6 +591,7 @@ def execute(params, context, state):
         raise ValueError("请选择有效网盘")
     feeds = combined(cfg, state)
     single = cfg.get("_only")
+    focused = cfg.get("_season")
     if single:
         feeds = [f for f in feeds if uid(f)==single]
     if not feeds and active and not state["sources"]:
@@ -488,10 +626,13 @@ def execute(params, context, state):
     retry = cfg["retry"].strip()
     if retry and not re.fullmatch("[0-9a-f]{12}", retry):
         raise ValueError("请填写完整的 12 位待核对编号")
-    deadline = time.monotonic() + 235
+    deadline = _page_deadline-1 if _page_deadline is not None else time.monotonic()+235
     rows, errors, scopes = [], [], []
     choices, records, scope_rules, key_titles = {}, [], {}, {}
     shows = state.setdefault("series", {})
+    def belongs(title):
+        part=series.parse(title)
+        return part and shows.get(part[0],{}).get("alias",part[0])==focused
     wanted = set(state.get("repair", []))
     strategies=follow.strategies(media_get(cfg,3)) if active else {}
     if active:
@@ -500,24 +641,26 @@ def execute(params, context, state):
         x["auto_stop"]=cfg["auto_stop"]
         if not cfg["inventory"] or time.time()-x.get("inventory_time",0)>21600:
             x.pop("inventory",None)
-    if not single and cfg["inventory"] and connected(cfg) and any(x.get("tmdb") for x in shows.values()):
-        state["stock"]=follow.inventory(media_get(cfg,3),list(shows.values()),time.monotonic()+14)
+    if (not single or active) and cfg["inventory"] and connected(cfg) and any(x.get("tmdb") for x in shows.values()):
+        state["stock"]=follow.inventory(media_get(cfg,3),list(shows.values()),min(deadline-3,time.monotonic()+14))
     elif not cfg["inventory"]:
         state["stock"]="已关闭"
     state["route"]=cfg["_route"]
     state["versions"]={} if not single else state.get("versions",{})
     picks=state.setdefault("picks",{})
-    extra_deadline=time.monotonic()+22
+    extra_deadline=min(deadline-4,time.monotonic()+22)
     def log(title, reason):
         if len(records)<150:
             records.append([clean(title), reason])
         elif reason.startswith(("已受理","待核对","预览校验失败")):
             records.pop(0)
             records.append([clean(title),reason])
-    scanned = matched = accepted = baseline = 0
+    scanned = matched = accepted = baseline = fills = 0
     path = Path(context["data_dir"]) / "mikan.sqlite3"
-    with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db:
+    with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS season_sources(scope TEXT, sid TEXT, PRIMARY KEY(scope,sid));
+            CREATE TABLE IF NOT EXISTS fill_days(day INTEGER PRIMARY KEY, used INTEGER);
             CREATE TABLE IF NOT EXISTS rejected(id TEXT PRIMARY KEY, attempts INTEGER);
             CREATE TABLE IF NOT EXISTS selection(id TEXT PRIMARY KEY, first_seen REAL, mb REAL, category TEXT);
             CREATE TABLE IF NOT EXISTS job_targets(id TEXT PRIMARY KEY, provider TEXT);
@@ -554,20 +697,22 @@ def execute(params, context, state):
                 extras=[]
                 mid=parse_qs(urlsplit(feed).query).get("bangumiId",[""])[0]
                 single_id=mid if urlsplit(feed).hostname in MIKAN and urlsplit(feed).path.lower()=="/rss/bangumi" and re.fullmatch(r"\d{1,10}",mid) else ""
-                history_keys=set()
-                if active and (cfg["auto_fill"] or wanted) and time.monotonic()<extra_deadline:
-                    relevant=[x for x in items if series.allowed(x[0],rule) and series.allowed(x[0],cfg)]
-                    if urlsplit(feed).hostname in MIKAN:
-                        for title,links,_ in relevant:
-                            parsed=series.parse(clean(title))
-                            if not parsed or not links or parsed[0] in shows:
-                                continue
-                            key,name,season,ep=parsed
-                            digest=next((identify(link)[1] for kind,link in links.values() if kind=="磁力"),None)
-                            if digest:
-                                shows[key]=dict(name=name,season=season,latest=ep,mikan_hash=digest)
-                    extras=historical(cfg,relevant,shows,done,wanted,sizes,extra_deadline,log)
-                    history_keys={ident for _,_,ident in extras}
+                relevant=[x for x in items if series.allowed(x[0],rule) and series.allowed(x[0],cfg)]
+                fid=uid(feed)
+                with lib:
+                    snapshot(lib,feed,relevant,shows,dates,sizes,single_id)
+                if not single:
+                    for row in list(due_lanes(lib,fid,shows)):
+                        if time.monotonic()>=extra_deadline:
+                            break
+                        if not fetch_lane(lib,row,shows,cfg):
+                            log(shows[row["sid"]]["name"],"栏目历史暂不可用，保留上次记录")
+                merge_mikan_titles(shows)
+                if active:
+                    extras=list(cached_extras(lib,fid,shows,relevant,cfg,wanted,picks,sizes))
+                    if (cfg["auto_fill"] or wanted) and time.monotonic()<extra_deadline:
+                        extras.extend(historical(dict(cfg,_personal=personal(feed),_single=bool(single_id)),relevant+extras,shows,done,wanted,sizes,extra_deadline,log))
+                history_keys={ident for _,_,ident in extras}
 
                 info = state["checks"].setdefault(uid(feed), {})
                 seen = set(info.get("seen", []))
@@ -586,7 +731,12 @@ def execute(params, context, state):
                 if active and personal(feed):
                     scopes.extend(sc for sc,_ in routes.values())
                     # 个人源变动时，只提交当前仍在该订阅中的资源。保留记录，重新出现可恢复。
-                    db.executemany("UPDATE jobs SET status='absent' WHERE scope=? AND status='queue'", [(sc,) for sc,_ in routes.values()])
+                    for sc,_ in routes.values():
+                        if not focused:
+                            db.execute("UPDATE jobs SET status='absent' WHERE scope=? AND status='queue'",(sc,))
+                        else:
+                            queued=db.execute("SELECT id,title FROM jobs WHERE scope=? AND status='queue'",(sc,)).fetchall()
+                            db.executemany("UPDATE jobs SET status='absent' WHERE id=?",[(jid,) for jid,t in queued if belongs(t)])
                 for title, links, ident in items+extras:
                     text = title.casefold()
                     if any(w in text for w in exclude) or (include and not any(all(w in text for w in group) for group in include)) or not series.allowed(title,rule):
@@ -629,6 +779,8 @@ def execute(params, context, state):
                         repair = sid in wanted or cfg["auto_fill"]
                     if not links and len(rows) < 100:
                         rows.append([str(n), clean(title), "资讯", "仅阅读"])
+                    if focused and (not episode or sid!=focused):
+                        continue
                     for key, (kind, link) in links.items():
                         if cfg["show_magnets"] and kind == "磁力" and len(info["magnets"]) < 500:
                             info["magnets"].append([clean(title), identify(link)[1]])
@@ -638,6 +790,8 @@ def execute(params, context, state):
                             info["latest"] = clean(title)
                         for disk in (disks[:1] if kind=="分享" else disks):
                             scope, first = routes[disk]
+                            if first and episode:
+                                first=not db.execute("SELECT 1 FROM season_sources WHERE scope=? AND sid=?",(scope,sid)).fetchone()
                             dest = ",".join(sorted(shares)) if kind == "分享" else disk
                             enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
                             jid = key + ":" + ("share" if kind == "分享" else dest)
@@ -646,8 +800,8 @@ def execute(params, context, state):
                             if old and (old[0] == "absent" or (old[0] == "skip" and old[1] != scope)):
                                 old = None
                             picked=episode and picks.get(sid,{}).get(str(ep))==key
-                            historical_item=ident in history_keys or first or previous=="old"
-                            if ident in history_keys and not repair:
+                            historical_item=ident in history_keys or first or previous=="old" or (previous=="absent" and db.execute("SELECT 1 FROM selection WHERE id=? AND category IN ('fill','manual')",(jid,)).fetchone() is not None)
+                            if ident in history_keys and not (repair or picked):
                                 continue
                             status = old[0] if old else ("old" if first and not (backfill or repair or picked) else "queue")
                             if status == "old" and (backfill or repair or picked):
@@ -677,18 +831,20 @@ def execute(params, context, state):
                                 continue
                             if status == "old":
                                 baseline += 1
-                            category=("manual" if episode and sid in wanted else "fill") if historical_item and repair and not backfill and not picked else "new"
+                            category=("manual" if episode and sid in wanted else "fill") if historical_item and repair and (not backfill or ident in history_keys) and not picked else "new"
                             if picked and historical_item:
                                 category="pick"
                             db.execute("""INSERT INTO selection VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                                 mb=excluded.mb,category=CASE WHEN excluded.category='pick' THEN 'pick' ELSE selection.category END""",
                                 (jid,time.time(),sizes.get(title,0),category))
-                            if (previous=="old" or ident in history_keys) and status=="queue":
+                            if (previous=="old" or ident in history_keys or (previous=="absent" and historical_item and repair)) and status=="queue":
                                 db.execute("UPDATE selection SET category=? WHERE id=?",(category,jid))
                             db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,NULL)
                                        ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,link=excluded.link,status=excluded.status""",
                                        (jid, scope, clean(title), kind, link if status == "queue" else "", status))
-                if active:
+                if active and focused and focused in info["episodes"]:
+                    db.executemany("INSERT OR IGNORE INTO season_sources VALUES(?,?)",[(sc,focused) for sc,_ in routes.values()])
+                if active and not focused:
                     db.executemany("INSERT OR IGNORE INTO sources VALUES(?)", [(sc,) for sc,_ in routes.values()])
         marks = ",".join("?" for _ in scopes) or "NULL"
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
@@ -716,21 +872,23 @@ def execute(params, context, state):
                         if row[1]==key_titles[key] and row[3]=="待提交":
                             row[3]="同集另有优先版本"
         if active:
-            if retry:
+            if retry and not focused:
                 with db:
                     db.execute(f"UPDATE jobs SET status='queue',ticket=NULL WHERE status='hold' AND ticket=? AND scope IN ({marks})", [retry, *scopes])
             done, blocked = series.submitted(db,state.get("series",{}))
             candidates = db.execute("SELECT id,title,kind,link,scope " + pending + " ORDER BY rowid", scopes).fetchall()
+            if focused:
+                candidates=[row for row in candidates if belongs(row[1])]
             if cfg["inventory"] and any(x.get("tmdb") and not x.get("inventory_time") for x in shows.values()) and time.monotonic()<deadline-20:
                 state["stock"]=follow.inventory(media_get(cfg,3),list(shows.values()),time.monotonic()+10)
             by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db,cfg,picks,wanted)
-            if not errors:
-                state["repair"] = [sid for sid in wanted if not any(sid in state["checks"].get(uid(f),{}).get("episodes",{}) for f in feeds)]
             attempted=set()
             fills=0
+            day=int((time.time()+28800)//86400)
+            used=(db.execute("SELECT used FROM fill_days WHERE day=?",(day,)).fetchone() or (0,))[0]
             for jid, title, kind, link, category, upgraded, why in jobs:
-                if category=="fill" and fills>=int(cfg["fill_limit"]):
+                if category=="fill" and (fills>=int(cfg["fill_limit"]) or used+fills>=20):
                     continue
                 if accepted >= limit or time.monotonic() >= deadline:
                     break
@@ -748,7 +906,7 @@ def execute(params, context, state):
                 if time.monotonic() >= deadline:
                     break
                 provider=task[1]["provider"]
-                parsed=series.parse(title) if cfg["smart"] else None
+                parsed=series.parse(title) if cfg["smart"] or category in ("fill","manual","pick") else None
                 if parsed:
                     sid,_,_,ep=parsed
                     sid=shows.get(sid,{}).get("alias",sid)
@@ -782,6 +940,8 @@ def execute(params, context, state):
                     break
                 with db:
                     db.execute("UPDATE jobs SET status='done',link='',ticket=NULL WHERE id=?", (jid,))
+                    if category=="fill":
+                        db.execute("INSERT INTO fill_days VALUES(?,1) ON CONFLICT(day) DO UPDATE SET used=used+1",(day,))
                 accepted += 1
                 if category=="fill":
                     fills+=1
@@ -792,6 +952,14 @@ def execute(params, context, state):
                 submitted.append([title, kind, task[1]["provider"]])
                 log(title, "已受理 · "+provider+" · "+("优选升级" if upgraded else "补集" if category=="fill" else "追更")+" · "+why)
         waiting = db.execute("SELECT count(*) " + pending, scopes).fetchone()[0]
+        if focused or (active and not errors and wanted):
+            pending_titles=[t for t, in db.execute("SELECT title "+pending,scopes)]
+            if focused:
+                waiting=sum(1 for t in pending_titles if belongs(t))
+            if active and not errors and wanted:
+                outstanding={shows.get(p[0],{}).get("alias",p[0]) for t in pending_titles if (p:=series.parse(t))}
+                state["repair"]=[sid for sid in wanted if sid in outstanding or (focused and focused!=sid) or
+                                 not any(sid in state["checks"].get(uid(f),{}).get("episodes",{}) for f in feeds)]
         holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
     summary = f"扫描 {scanned} 条 · 匹配 {matched} 个链接 · 已受理 {accepted} · 队列 {waiting} · 待核对 {len(holds)}" if active else f"只读预览 · 扫描 {scanned} 条 · 匹配 {matched} 个链接 · 未提交"
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
@@ -815,7 +983,7 @@ def execute(params, context, state):
         ui.append({"type": "table", "label": "提交前快照 · 最多 100 条", "headers": ["源", "标题", "类型", "处理方式"], "rows": rows})
     else:
         ui.append({"type": "text", "text": "未匹配到资源，请检查订阅内容和关键词。"})
-    return {"ui": ui, "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline}
+    return {"ui": ui, "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
 
 
 
@@ -928,6 +1096,11 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
     history = []
     for entry in state["history"][:20]:
         history.append(dict(time=entry["time"], text=entry["text"], sent=entry["sent"][:5], errors=entry["errors"], count=len(entry.get("details",[]))))
+    with closing(catalog(context)) as db:
+        for card in cards:
+            if card["enabled"] and not card["error"]:
+                card["pending"]=sum(1 for _ in due_lanes(db,card["id"],state.get("series",{})))
+                card["failedHistory"]=db.execute("SELECT count(*) FROM lanes WHERE feed=? AND active AND failed>0",(card["id"],)).fetchone()[0]
     items=wall(state,params,context)
     totalShows=len(items)
     if query:
@@ -955,6 +1128,45 @@ def handle_page_action(action, payload, context):
         result=request(base+"/api/proxy_settings/test",token=token,body={},timeout=8)
         ok=result.get("success",result.get("ok")) if isinstance(result,dict) else None
         return {"text":"TTD 代理测试通过" if ok is True else "TTD 代理测试失败" if ok is False else "TTD 已返回测试报告，实际可用性请看 RSS 测试结果"}
+    if action=="submit_scan":
+        global _page_deadline
+        fid=payload.get("id")
+        if not params.get("active") or params.get("diagnose") or payload.get("confirmed") is not True:
+            raise ValueError("自动转存未开启或设置已变化，请刷新")
+        if fid not in {uid(f) for f in combined(params,state)}:
+            raise ValueError("订阅已暂停或移除")
+        defaults={i["name"]:i.get("default","") for i in manifest()["inputs"]}
+        focused=payload.get("season")
+        if focused and focused not in state.get("series",{}):
+            raise ValueError("番剧已变化，请刷新")
+        cfg=dict(context["params"],_only=fid,_season=focused)
+        for field,used in (("limit","used"),("fill_limit","fills")):
+            maximum=int(cfg.get(field,defaults[field]))
+            remaining=max(0,maximum-max(0,int(payload.get(used,0))))
+            if field=="limit" and not remaining:
+                return dict(accepted=0,fills=0,limited=True)
+            if field=="fill_limit" and not remaining:
+                cfg["auto_fill"]=False
+            cfg[field]=max(1,remaining)
+        _page_deadline=time.monotonic()+11
+        try:
+            result=run(cfg,context)
+            return {k:result[k] for k in ("accepted","fills","queued","baseline")}
+        finally:
+            _page_deadline=None
+    if action=="discover":
+        fid=payload.get("id")
+        if fid not in {uid(f) for f in combined(params,state) if personal(f)} or state["checks"].get(fid,{}).get("error"):
+            raise ValueError("请先成功检查该订阅")
+        with closing(catalog(context)) as db:
+            row=next(due_lanes(db,fid,state.get("series",{})),None)
+            if row:
+                fetch_lane(db,row,state["series"],params)
+                merge_mikan_titles(state["series"])
+                save_state(state,context)
+            if payload.get("brief"):
+                return dict(pending=sum(1 for _ in due_lanes(db,fid,state.get("series",{}))))
+        return dashboard(params,state,context)
     if action=="history_check":
         ticket=payload.get("ticket","")
         if not re.fullmatch("[a-f0-9]{12}",ticket):
@@ -987,16 +1199,22 @@ def handle_page_action(action, payload, context):
         return dashboard(params,state,context)
     if action in ("versions","pick"):
         sid=payload.get("id")
-        rows=state.get("versions",{}).get(sid,{})
+        rows=resource_index(state,params,context,sid).get(sid,{})
+        if not rows and any(sid in state["checks"].get(uid(f),{}).get("episodes",{}) for f in combined(params,state)):
+            rows=state.get("versions",{}).get(sid,{})
         picks=state.setdefault("picks",{}).setdefault(sid,{})
         if action=="versions":
-            return dict(items=[dict(key=k,selected=picks.get(str(v["ep"]))==k,**v) for k,v in rows.items()])
+            ordered=sorted(rows.items(),key=lambda kv:(kv[1]["ep"],bool(kv[1].get("reason"))))
+            offset=max(0,int(payload.get("offset",0)))
+            return dict(total=len(rows),items=[dict(key=k,selected=picks.get(str(v["ep"]))==k,**v) for k,v in ordered[offset:offset+150]])
         key=payload.get("key")
         if key not in rows:
             raise ValueError("资源已变化，请重新检查")
         ep=str(rows[key]["ep"])
         if picks.get(ep)==key:
             del picks[ep]
+        elif rows[key].get("reason"):
+            raise ValueError(rows[key]["reason"])
         else:
             picks[ep]=key
         save_state(state,context)
@@ -1045,6 +1263,9 @@ def handle_page_action(action, payload, context):
         if key not in state["sources"] or state["sources"][key]["url"] in manual(params):
             raise ValueError("请在设置中修改此订阅")
         if action == "remove":
+            with closing(catalog(context)) as db,db:
+                db.execute("DELETE FROM resources WHERE feed=?",(key,))
+                db.execute("DELETE FROM lanes WHERE feed=?",(key,))
             del state["sources"][key]
             state["checks"].pop(key, None)
             save_state(state, context)
@@ -1131,7 +1352,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             if category=="fill" and not (cfg["auto_fill"] or cfg["backfill"] or sid in wanted or picked):
                 db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
-            if smart:
+            if smart or category in ("fill","manual","pick"):
                 key=(sid,ep,disk)
                 upgrade=ep in sent.get(sid,set())
         options=preference(rule,show)
@@ -1168,7 +1389,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             if jid in skip:
                 log(title,skip[jid])
                 db.execute("UPDATE jobs SET status='absent',link='' WHERE id=? AND status='queue'",(jid,))
-    return sorted((r for _,r in best.values()),key=lambda r:(r[4]=="fill",r[5]))
+    return sorted((r for _,r in best.values()),key=lambda r:(r[4] in ("fill","manual"),r[5]))
 
 
 def effective(params,context):
@@ -1270,6 +1491,43 @@ def unknown_items(state,params):
     return out
 
 
+def resource_index(state,params,context,only=None):
+    book=state.get("series",{})
+    cfg={i["name"]:i.get("default","") for i in manifest()["inputs"]}
+    cfg.update(params)
+    result={}
+    with closing(catalog(context)) as db:
+        for feed in combined(params,state):
+            fid=uid(feed)
+            info=state["checks"].get(fid,{})
+            custom=state.get("rules",{}).get(fid,{})
+            rule=dict(cfg,**{k:v for k,v in custom.items() if v!=""})
+            for r in resource_rows(db,fid):
+                sid=book.get(r["sid"],{}).get("alias",r["sid"])
+                if sid not in book or (only and sid!=only):
+                    continue
+                title,key,ep=r["title"],r["digest"],r["ep"]
+                show=book[sid]
+                rows=result.setdefault(sid,{})
+                choice=state.get("picks",{}).get(sid,{}).get(str(ep))
+                live=bool(r["usable"] and not info.get("error") and ep<=min(show["latest"],show.get("total") or 999))
+                reason=""
+                if not live:
+                    reason="历史记录，待重新确认"
+                elif not series.allowed(title,cfg) or not series.allowed(title,custom):
+                    reason="关键词过滤"
+                else:
+                    rank,exact,why=follow.evaluate(title,preference(rule,show),r["mb"])
+                    if rank is None:
+                        reason=why
+                row=dict(title=title,ep=ep,kind=r["kind"],mb=round(r["mb"],1),date=r["published"][:16],
+                         group=r["label"] or follow.group(title),reason=reason,eligible=not reason and (not choice or choice==key))
+                old=rows.get(key)
+                if not old or (not reason,bool(r["label"]))>(not old["reason"],bool(old["group"])):
+                    rows[key]=row
+    return result
+
+
 def wall(state,params,context):
     path=Path(context["data_dir"])/"mikan.sqlite3"
     done,held,disks={},set(),{}
@@ -1279,6 +1537,16 @@ def wall(state,params,context):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone():
                 for disk in DRIVES:
                     disks[disk]=series.submitted(db,state.get("series",{}),disk)[0]
+    index=resource_index(state,params,context)
+    notes={}
+    with closing(catalog(context)) as db:
+        for f in combined(params,state):
+            for row in db.execute("SELECT * FROM lanes WHERE feed=? AND active",(uid(f),)):
+                sid=state.get("series",{}).get(row["sid"],{}).get("alias",row["sid"])
+                label=row["label"] or "蜜柑栏目"
+                when=time.strftime("%m-%d %H:%M",time.gmtime(row["checked"]+28800)) if row["checked"] else ""
+                msg="暂未核实，稍后重试" if row["failed"] else "等待检查" if row["due"]<=time.time() else "已检查"
+                notes.setdefault(sid,[]).append(f"{label} · {msg} {when}")
     visible={}
     active_feeds=combined(params,state)
     show_feeds={}
@@ -1315,7 +1583,12 @@ def wall(state,params,context):
         progress["disk_gaps"]={disk:series.progress(dict(show,inventory=[]),disks.get(disk,{}).get(k,set()))["gaps"] for disk in destinations}
         if len(destinations)>1:
             progress["gaps"]=sorted(set().union(*progress["disk_gaps"].values())-set(progress["pending_check"])-set(show.get("inventory",[])))
-        available=sorted(set(progress["gaps"]) & visible.get(k,set()))
+        rows=index.get(k,{})
+        found={v["ep"] for v in rows.values()} if rows else visible.get(k,set())
+        eligible={v["ep"] for v in rows.values() if v["eligible"]} if rows else found
+        available=sorted(set(progress["gaps"]) & eligible) if not progress["stopped"] else []
+        progress.update(found=len(found),resources=len(rows),suitable=len(eligible),lanes=notes.get(k,[])[:12],
+                        stale=bool(rows and not show_feeds.get(k)) or any(state["checks"].get(fid,{}).get("error") for fid in show_feeds.get(k,())))
         feeds=sorted(show_feeds.get(k,()))
         out.append(dict(id=k,feeds=feeds,attached=list(attached.get(k,{}).values())[:20],aliases=aliases.get(k,[])[:40],**show,**progress,available=available,repair=k in state.get("repair",[])))
     return out
