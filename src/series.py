@@ -1,5 +1,6 @@
 """RSS 剧集解析、候选排序及追更记录。"""
 import hashlib
+import datetime
 import re
 import unicodedata
 from urllib.parse import urlencode
@@ -18,11 +19,14 @@ def norm(text):
 def parse(title):
     text = unicodedata.normalize("NFKC", title).replace("【","[").replace("】","]")
     text = text.replace("–","-").replace("—","-")
+    text = re.sub(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\s+season\b",r"S\1",text)
     if PACK.search(text):
         return None
     match = None
-    for m in EP.finditer(text):
+    for m in sorted(EP.finditer(text),key=lambda x:not x[1]):
         n = int(m[2])
+        if not m[1] and re.search(r"(?i)season\s*$",text[:m.start()]):
+            continue
         if not 1 <= n <= 999 or text[m.end():].lower().startswith(("bit","fps","bit]")):
             continue
         if m[0].startswith("[") and not re.match(r"\s*\]",text[m.end():]):
@@ -109,15 +113,15 @@ def submitted(db,book,disk=None):
 
 
 def progress(show, sent):
-    have = set(show.get("owned",[]))
+    have = set(show.get("owned",[])) | set(show.get("inventory",[]))
     total = show.get("total",0)
-    end = min(total or 999,show["latest"])
+    end = min(total or 999,max(show["latest"],show.get("aired",0)))
     if show.get("ended"):
         end = total or end
     gaps = sorted(set(range(1,end+1))-have-sent)
     complete = bool(total and set(range(1,total+1)) <= have)
-    stopped = show.get("stop",False) or (show.get("auto",True) and complete)
-    return dict(gaps=gaps, sent=sorted(sent), complete=complete, stopped=stopped)
+    stopped = show.get("stop",False) or (show.get("auto",True) and show.get("auto_stop",True) and complete)
+    return dict(gaps=gaps, sent=sorted(sent), confirmed=sorted(have), complete=complete, stopped=stopped)
 
 
 def poster_url(value):
@@ -151,6 +155,12 @@ def apply_match(show, item, get):
     episodes = data.get("episodes") or []
     numbers = {int(x["episode_number"]) for x in episodes if isinstance(x,dict) and str(x.get("episode_number")).isdigit()}
     numbers.discard(0)
+    today=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+    aired=[int(e["episode_number"]) for e in episodes if isinstance(e,dict)
+           and str(e.get("episode_number","")).isdigit() and 0<int(e["episode_number"])<=999
+           and re.fullmatch(r"\d{4}-\d{2}-\d{2}",str(e.get("air_date",""))) and str(e["air_date"])<=today]
+    if aired:
+        show["aired"]=max(aired)
     total = data.get("episode_count") or (len(numbers) if numbers and max(numbers)==len(numbers) else 0)
     if str(total).isdigit() and 0<int(total)<=999 and not show.get("manual_total"):
         show.update(total=int(total))

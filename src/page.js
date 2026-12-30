@@ -28,6 +28,9 @@ function signals(){
  const ready=pass&&targets.length&&targets.every(k=>api.targets?.some(d=>d.id===k&&d.ready));
  const text=state.diagnose?'仅测试':!state.active?'自动转存 关闭':paused?'转存 已暂停':!ready?'转存 待确认':'转存至 '+targets.map(drive).join(' / ');
  signal('saveSignal',text,state.active&&!paused&&ready?'ok':'idle');
+ const route=api?.route||state.route;
+ if(state.strategy?.length)el(paths,'div','已读取 TTD 画质策略 · '+state.strategy.map(drive).join(' / '));
+ if(route||state.stock)el(paths,'div',[route?'RSS · '+route:'',state.stock,state.autoFill?(state.active&&!state.diagnose?'自动补番已开启':'自动补番待启用转存'):''].filter(Boolean).join('　'));
  const problems=[];
  if(bad.length)problems.push(bad[0].detail||'订阅读取失败，请测试连接。');
  if(fail)problems.push(api.detail);
@@ -93,6 +96,7 @@ $('test').onclick=async()=>{
   if(!feeds.length)el(box,'p','还没有启用的订阅。添加订阅时可先测试链接。');
   for(const c of feeds)await check(box,c.name==='等待检查'?'订阅 '+(feeds.indexOf(c)+1):c.name,{id:c.id});
   await check(box,'TgtoDrive 接口',{api:true});
+  if(state.connected)btn(box,'测试 TTD 代理',async e=>{const r=await invoke('proxy_test',{},e.currentTarget);if(r)note(r.text,box)});
   btn(box,'收起结果',()=>{box.hidden=true});
  }finally{b.disabled=false;b.textContent='测试连接'}
 };
@@ -163,21 +167,89 @@ function wizard(){
  if(state?.connected)read.click();
 }
 $('wizard').onclick=wizard;
+function subtitles(parent,value){
+ const box=el(el(parent,'label','字幕偏好'),'select');
+ for(const [v,t] of [['','跟随上级'],['sc','简体'],['tc','繁体'],['both','简繁双版本'],['any','不限']])el(box,'option',t).value=v;
+ box.value=value||'';return box;
+}
+function groupOrder(parent,field,known){
+ const bar=el(parent,'div','','tools');
+ const draw=()=>{
+  bar.replaceChildren();
+  const groups=[...new Set(field.value.split(/[,，]/).map(x=>x.trim()).filter(Boolean))];
+  const move=(from,to)=>{
+   if(to<0||to>=groups.length)return;
+   groups.splice(to,0,groups.splice(from,1)[0]);field.value=groups.join(',');draw();
+  };
+  let dragged;
+  groups.forEach((g,i)=>{
+   const row=el(bar,'div','','priority');row.draggable=true;
+   row.ondragstart=()=>{dragged=i};row.ondragover=e=>e.preventDefault();
+   row.ondrop=e=>{e.preventDefault();if(dragged!==undefined)move(dragged,i)};
+   el(row,'span',(i+1)+' · '+g);
+   btn(row,'↑',()=>move(i,i-1)).disabled=i===0;
+   btn(row,'↓',()=>move(i,i+1)).disabled=i===groups.length-1;
+   btn(row,'移除',()=>{groups.splice(i,1);field.value=groups.join(',');draw()});
+  });
+  for(const g of [...new Set(known)].filter(x=>!groups.includes(x)).slice(0,18))
+   btn(bar,'＋ '+g,()=>{field.value=[...groups,g].join(',');draw()});
+ };
+ field.oninput=draw;draw();
+}
+function batch(){
+ showPanel('批量管理');
+ note('选择当前页的番剧。修改偏好会统一覆盖所选番剧的字幕、字幕组和画质。');
+ const all=input('全选本页',false,'checkbox');
+ const list=el(body,'div','','batchList');
+ const boxes=state.wall.map(x=>[x.id,input(x.name+' · 第 '+x.season+' 季',false,'checkbox',list)]);
+ all.onchange=()=>boxes.forEach(([,b])=>b.checked=all.checked);
+ function apply(op,e){
+  const ids=boxes.filter(([,b])=>b.checked).map(([k])=>k);
+  if(!ids.length){$('panelError').textContent='先选择番剧';return}
+  update('batch',{ids,op,quality:q.value,subtitle:sub.value,groups:g.value},e);
+ }
+ btn(body,'暂停所选',e=>apply('pause',e));btn(body,'恢复所选',e=>apply('resume',e));
+ const sub=subtitles(body);
+ const q=el(el(body,'label','画质'),'select');
+ for(const [v,t] of [['','跟随订阅'],['auto','最高画质'],['2160','4K'],['1440','1440P'],['1080','1080P'],['720','720P']])el(q,'option',t).value=v;
+ const g=input('优先字幕组');groupOrder(body,g,state.wall.flatMap(x=>x.groups||[]));
+ btn(body,'应用偏好到所选番剧',e=>apply('preferences',e),'primary');
+}
+$('batch').onclick=batch;
+async function versions(x){
+ const r=await invoke('versions',{id:x.id});if(!r)return;
+ showPanel('选择版本 · '+x.name);
+ note('每集可指定一个版本，下次开启转存且资源仍在时处理。手选可补旧集或更换已受理的版本，仍遵守过滤规则。再点取消。');
+ if(!r.items.length)note('暂无资源，请先检查订阅。');
+ const filter=input('按集号筛选','','number');
+ const list=el(body,'div');
+ function draw(){
+  list.replaceChildren();
+  for(const item of r.items.filter(i=>!filter.value||i.ep===Number(filter.value))){
+   const card=el(list,'article');el(card,'strong','第 '+item.ep+' 集 · '+item.kind+(item.mb?' · '+item.mb+' MiB':''));
+   note(item.title,card);
+   btn(card,item.selected?'取消指定':'指定此版本',e=>update('pick',{id:x.id,key:item.key},e),item.selected?'primary':'');
+  }
+ }
+ filter.oninput=draw;draw();
+}
 function editRules(c){
  showPanel('订阅规则');
  note(c.name+' · 在全局筛选基础上继续筛选，留空使用默认规则。');
  const r=c.rule||{},include=input('标题包含（多个词用 +）',r.include),exclude=input('排除词（逗号分隔）',r.exclude);
  const groups=input('字幕组优先顺序（逗号分隔）',r.groups);groups.placeholder='喵萌奶茶屋,LoliHouse';
+ groupOrder(body,groups,state.wall.filter(x=>x.feeds?.includes(c.id)).flatMap(x=>x.groups||[]));
+ const sub=subtitles(body,r.subtitle);
  const select=el(el(body,'label','同集优先分辨率'),'select');
- for(const [v,t] of [['auto','最高画质'],['2160','4K'],['1080','1080P'],['720','720P']])el(select,'option',t).value=v;
- select.value=r.quality||'auto';
- note('先按字幕组顺序，再选分辨率。已提交的同集不会重复下载。');
+ for(const [v,t] of [['','跟随全局'],['auto','最高画质'],['2160','4K'],['1440','1440P'],['1080','1080P'],['720','720P']])el(select,'option',t).value=v;
+ select.value=r.quality||'';
+ note('留空继承全局设置。勾选自动升级后，更优版本可以再次转存。');
  const options=[];
  if(state.targets?.length>1||r.targets?.length){
   el(body,'h3','磁链网盘');note('留空时跟随「保存位置」的全部选择。');
   for(const id of state.targets||[])options.push([id,input(drive(id),r.targets?.includes(id),'checkbox')]);
  }
- btn(body,'保存规则' ,e=>update('rules',{id:c.id,targets:options.filter(([,v])=>v.checked).map(([id])=>id),include:include.value,exclude:exclude.value,groups:groups.value,quality:select.value},e),'primary')
+ btn(body,'保存规则' ,e=>update('rules',{id:c.id,targets:options.filter(([,v])=>v.checked).map(([id])=>id),include:include.value,exclude:exclude.value,groups:groups.value,subtitle:sub.value,quality:select.value},e),'primary')
 }
 function compact(xs){
  const parts=[];let i=0;
@@ -187,20 +259,26 @@ function compact(xs){
 function editSeason(x){
  showPanel(x.name+' · 第 '+x.season+' 季');
  note('已受理 '+(compact(x.sent)||'无')+'　·　缺集 '+(compact(x.gaps)||'无'));
- note('受理仅代表网盘接受了请求。核对文件后填写实际拥有的集数。');
+ note('受理表示 TTD 已收到请求，实际入库以库存和手动确认为准。');
+ if(x.inventory?.length)note('TTD 库存 · '+compact(x.inventory));
+ for(const [k,eps] of Object.entries(x.by_disk||{}))note(drive(k)+' 已受理 · '+compact(eps));
+ for(const [k,eps] of Object.entries(x.disk_gaps||{}))note(drive(k)+' 无受理记录（未按盘核实库存） · '+(compact(eps)||'无'));
+ if(x.pending_check?.length)note('待核对 · '+compact(x.pending_check));
+ btn(body,'选择其他版本',()=>versions(x));
  const owned=input('已拥有（示例 1-5,8）',compact(x.owned||[]));
  const total=input('本季总集数（未知留空）',x.total||'','number');
  const pref=el(body,'details');el(pref,'summary','本季字幕组与画质');
  const preferred=input('优先字幕组（按顺序，逗号分隔）',x.preferred||'','text',pref);
  preferred.placeholder='留空沿用订阅设置';
- for(const group of x.groups||[])btn(pref,group,()=>{preferred.value=[...new Set([...preferred.value.split(/[,，]/).filter(Boolean),group])].join(',')});
+ groupOrder(pref,preferred,x.groups||[]);
+ const subtitle=subtitles(pref,x.subtitle);
  const quality=el(el(pref,'label','优先画质'),'select');
- for(const [v,t] of [['','跟随订阅'],['auto','最高画质'],['2160','4K'],['1080','1080P'],['720','720P']])el(quality,'option',t).value=v;
+ for(const [v,t] of [['','跟随订阅'],['auto','最高画质'],['2160','4K'],['1440','1440P'],['1080','1080P'],['720','720P']])el(quality,'option',t).value=v;
  quality.value=x.quality||'';
  const ended=input('已播完，检查到最后一集',x.ended,'checkbox');
  const auto=input('确认全部拥有后自动停追',x.auto!==false,'checkbox');
  const stop=input('手动停追本季',x.stop,'checkbox');
- btn(body,'保存进度',e=>update('season',{id:x.id,preferred:preferred.value,quality:quality.value,owned:owned.value,total:total.value,ended:ended.checked,auto:auto.checked,stop:stop.checked},e),'primary');
+ btn(body,'保存进度',e=>update('season',{id:x.id,subtitle:subtitle.value,preferred:preferred.value,quality:quality.value,owned:owned.value,total:total.value,ended:ended.checked,auto:auto.checked,stop:stop.checked},e),'primary');
  if(x.available.length&&!x.stopped){
   note('当前订阅可补 '+compact(x.available)+' 集。仅使用已保存的进度，下轮检查时提交。');
   const repair=btn(body,x.repair?'已安排补集':'安排补集',e=>update('repair',{id:x.id},e));repair.disabled=x.repair;
@@ -229,7 +307,9 @@ function editSeason(x){
  const matches=el(body,'div')
 }
 let finding=0, timer, filling=false, subMode='all';
-const brokenImages=new Set();
+const brokenImages=new Set(),retried=new Set();
+let posterTimer;
+function schedulePosters(){clearTimeout(posterTimer);posterTimer=setTimeout(()=>{if(logs==='wall'&&!scanning&&!panel.open&&!dialog.open)fillPosters()},700)}
 async function wallPage(page=0,mode=state.mode||'all',b){
  const id=++finding,query=$('find').value.trim();
  const s=await invoke('wall_page',{page,mode,query},b);
@@ -251,18 +331,19 @@ function filterBar(s){
   const b=btn(chips,label,()=>{if(wall)wallPage(0,id);else{subMode=id;render(state)}});
   b.setAttribute('aria-pressed',String((wall?s.mode||'all':subMode)===id));
  }
+ $('batch').hidden=!wall||!s.wall?.length;
  $('posters').hidden=!wall||!s.metadata||!s.wall?.some(x=>!x.poster||brokenImages.has(x.id));
 }
 async function fillPosters(force=false){
  if(filling||!state.metadata)return;
- const missing=state.wall.filter(x=>(!x.poster||force&&brokenImages.has(x.id))&&(force||!x.attempt||Date.now()/1000-x.attempt>3600));
+ const missing=state.wall.filter(x=>(!x.poster||brokenImages.has(x.id))&&(force||!retried.has(x.id)));
  if(!missing.length)return;
  filling=true;
  const b=$('posters');b.disabled=true;
  try{
   for(const [i,x] of missing.entries()){
    b.textContent='补图 '+(i+1)+' / '+missing.length;
-   const before=state;
+   const before=state;retried.add(x.id);
    const s=await invoke('posters',{id:x.id,broken:brokenImages.has(x.id),page:state.page,mode:state.mode,query:state.query});
    if(!s||state!==before||logs==='wall'&&$('find').value!==(before.query||''))break;
    render(s);
@@ -308,11 +389,13 @@ function renderWall(list){
  for(const x of shows){
   const card=el(list,'div','','showCard');const a=el(card,'button','','cover');a.onclick=()=>editSeason(x);a.title=x.name;
   const art=el(a,'div','','art');el(art,'b',x.name);
-  if(x.poster){const img=el(art,'img');img.loading='lazy';img.alt='';img.referrerPolicy='no-referrer';img.onerror=()=>{img.remove();brokenImages.add(x.id);el(a,'small','海报加载失败','warn');if(state.metadata&&logs==='wall')$('posters').hidden=false};img.onload=()=>brokenImages.delete(x.id);img.src=x.poster}
+  if(x.poster){const img=el(art,'img');img.loading='lazy';img.alt='';img.referrerPolicy='no-referrer';img.onerror=()=>{img.remove();brokenImages.add(x.id);if(!retried.has(x.id))schedulePosters();el(a,'small','海报加载失败','warn');if(state.metadata&&logs==='wall')$('posters').hidden=false};img.onload=()=>brokenImages.delete(x.id);img.src=x.poster}
   el(art,'span',x.complete?'已收齐':x.stopped?'已停追':x.ended?'已播完':x.repair?'待补集':'追更中 · 第 '+x.season+' 季');
-  el(a,'strong',x.name);el(a,'small','更新至 '+x.latest+(x.total?' / '+x.total:'')+' 集');
-  if(x.gaps.length)el(a,'small','缺 '+x.gaps.length+' 集 · 可补 '+x.available.length,'warn');
+  el(a,'strong',x.name);el(a,'small','更新至 '+Math.max(x.latest,x.aired||0)+(x.total?' / '+x.total:'')+' 集');
+  const bar=el(a,'progress');bar.max=Math.max(1,x.latest,x.aired||0,x.ended?x.total||0:0);bar.value=Math.max(0,bar.max-x.gaps.length-(x.pending_check?.length||0));bar.setAttribute('aria-label','已确认或受理集数');
+  if(x.gaps.length)el(a,'small','预计缺 '+x.gaps.length+' 集 · 有资源 '+x.available.length,'warn');
   else el(a,'small',x.complete?'已收齐':x.sent.length?'已受理 '+x.sent.length+' 集':'暂无缺集','ok');
+  if(x.pending_check?.length)el(a,'small','待核对 '+x.pending_check.length+' 集','warn');
   if(x.preferred||x.groups?.length)el(a,'small',x.preferred||x.groups.join(' / '));
   const tools=el(card,'div','','actions');
   const check=btn(tools,'检查',async e=>{
@@ -334,6 +417,7 @@ async function logDetail(i,e){
  showPanel('本轮明细');
  for(const [title,ticket] of r.holds){
   el(body,'p',title);note('结果不明，请先核对网盘。编号 '+ticket);
+  btn(body,'核对 TTD 转存历史',async ev=>{const result=await invoke('history_check',{ticket},ev.currentTarget);if(result)note(result.text)});
   btn(body,'确认网盘未收到，重新入队',async ev=>{
    const b=ev.currentTarget;
    if(await invoke('retry_job',{ticket,confirmed:true},b)){b.disabled=true;b.textContent='已重新入队'}
@@ -370,10 +454,11 @@ function render(s){
  const enabled=s.cards.filter(c=>c.enabled);
  $('all').disabled=scanning||!enabled.length;
  $('all').hidden=!enabled.length||logs===false;
- $('summary').textContent=(s.totalShows||0)+' 部番剧 · '+enabled.length+' 个订阅启用 · 每 6 小时检查';
+ const next=((Math.floor((Date.now()/3600000+8)/6)+1)*6)%24;
+ $('summary').textContent=(s.totalShows||0)+' 部番剧 · '+enabled.length+' 个订阅启用 · 每 6 小时检查'+(enabled.length&&!s.diagnose?' · 下次 '+String(next).padStart(2,'0')+':00（北京时间）':'');
  $('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤';
  signals();
- if(logs==='wall'){renderWall(list);return}
+ if(logs==='wall'){renderWall(list);if(!filling)schedulePosters();return}
  if(logs){
   if(!s.history.length)el(list,'div','还没有检查记录。可在转存设置中运行一次，或等下轮自动检查。','empty');
   for(const [i,r] of s.history.entries()){
@@ -390,7 +475,7 @@ function render(s){
   const a=el(list,'article');el(a,'span',!c.enabled?'暂停中':c.error?'检查失败':!c.checked?'等待首次检查':c.new?'新增 '+c.new+' 条':'已检查','badge');
   el(a,'h3',c.name);el(a,'small',c.checked?c.checked+' · '+c.count+' 条内容 · '+c.matched+' 个匹配链接':'下轮自动检查，或在转存设置中立即运行');
   const tags=el(a,'div','','tags');
-  el(tags,'span',c.rule?.groups||'不限字幕组');el(tags,'span',!c.rule?.quality||c.rule.quality==='auto'?'最高画质':c.rule.quality+'P');
+  el(tags,'span',c.rule?.groups||'不限字幕组');el(tags,'span',!c.rule?.quality?'跟随全局':c.rule.quality==='auto'?'最高画质':c.rule.quality+'P');
   if(c.rule?.targets?.length)el(tags,'span',c.rule.targets.map(drive).join(' / '));
   if(c.error)el(a,'p',c.error,'warn');
   if(c.recent.length){
@@ -432,7 +517,7 @@ TTD.root.querySelector('form').onsubmit=async e=>{
   const extra=el(a,'details');el(extra,'summary','字幕组与画质（可选）');
   const groups=input('优先字幕组，按顺序填写','','text',extra);groups.placeholder='例如 喵萌奶茶屋,LoliHouse';
   const quality=el(el(extra,'label','优先画质'),'select');
-  for(const [v,t] of [['auto','最高画质'],['2160','4K'],['1080','1080P'],['720','720P']])el(quality,'option',t).value=v;
+  for(const [v,t] of [['','跟随全局'],['auto','最高画质'],['2160','4K'],['1440','1440P'],['1080','1080P'],['720','720P']])el(quality,'option',t).value=v;
   draft.preferences=()=>({groups:groups.value,quality:quality.value});
   b.textContent='确认添加';
  }else{

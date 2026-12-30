@@ -86,3 +86,12 @@ header .primary{color:#063f40;background:#99f2d9}header .primary:hover{backgroun
 #sample details{margin:12px 0}
 #list.cards article{min-width:0}
 #panelBody .drive small{white-space:normal}
+
+.priority{width:100%;display:flex;gap:3px;align-items:center}.priority span{margin-right:auto}
+#panelBody .priority button{margin:0;padding:5px 9px}
+.batchList{max-height:28vh;overflow:auto;padding:8px 14px;background:var(--soft);border-radius:14px}
+#batch{margin-left:auto;font-size:13px;border-radius:22px;padding:6px 14px}
+#batch:not([hidden])+#posters{margin-left:0}
+.cover progress{height:5px;width:calc(100% - 24px);margin:8px 12px;accent-color:var(--accent);border:none;border-radius:6px;overflow:hidden}
+.cover progress::-webkit-progress-bar{background:var(--line)}.cover progress::-webkit-progress-value{background:var(--accent)}
+@media(max-width:640px){#summary{line-height:1.6}#batch{margin-left:0}}

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "填入 RSS 与 OpenAPI 令牌，在追更墙查看保存位置。每 6 小时检查，自动转存需手动开启。",
+  "description": "订阅 RSS，按字幕、画质和字幕组选片。支持 TTD 库存核对和自动补番，默认只追踪。",
   "heartbeat": {
     "cron": "0 */6 * * *"
   },
@@ -35,7 +35,12 @@
       "alias",
       "wall_page",
       "posters",
-      "unknown"
+      "unknown",
+      "batch",
+      "versions",
+      "pick",
+      "proxy_test",
+      "history_check"
     ],
     "image_origins": [
       "https://image.tmdb.org",
@@ -136,9 +141,9 @@
     {
       "name": "backfill",
       "type": "switch",
-      "label": "把以前发布的也一起下载",
+      "label": "另行转存全部历史资源（谨慎）",
       "default": false,
-      "help": "关闭时每个新源首次只记录现有条目。开启可补存仍在 RSS 中的旧条目。已提交的不会重复。"
+      "help": "包含未识别的旧资源。只补缺集请在快速开始开启自动补番。"
     },
     {
       "name": "limit",
@@ -147,13 +152,13 @@
       "min": 1,
       "max": 50,
       "step": 1,
-      "default": 3
+      "default": 5
     },
     {
       "name": "proxy",
       "type": "text",
-      "label": "订阅专用 HTTP 代理（可选）",
-      "help": "蜜柑留空时使用容器的 HTTPS_PROXY（如有）。连接失败时可填容器可达的 HTTP 代理，例如 http://局域网地址:端口。电脑上的 127.0.0.1 通常无法在容器内使用。"
+      "label": "手动指定 RSS 代理（高级）",
+      "help": "留空自动读取 TTD 的 HTTP 代理。未配置或不可用时按容器网络设置处理。"
     },
     {
       "name": "retry",
@@ -195,6 +200,393 @@
       "label": "通过本体匹配海报与季集信息",
       "default": true,
       "help": "仅匹配唯一同名结果，自动重试缺图剧集。"
+    },
+    {
+      "name": "auto_fill",
+      "label": "自动补番",
+      "default": false,
+      "type": "switch",
+      "help": "开启自动转存后生效。包含首次订阅中已发布的单集。未匹配库存时按历史记录估算，可能与盘内文件重复。"
+    },
+    {
+      "name": "upgrade",
+      "label": "发现更优版本自动转存",
+      "default": false,
+      "type": "switch",
+      "help": "仅比较插件已受理的同一集。可能保留多份文件，不主动删除旧文件。"
+    },
+    {
+      "name": "auto_stop",
+      "label": "收齐后自动停追",
+      "default": true,
+      "type": "switch",
+      "help": "仅在总集数明确、库存或手动拥有的集数已齐时停追。"
+    },
+    {
+      "name": "quality",
+      "label": "分辨率",
+      "default": "ttd",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD，缺省优先 1080P"
+        },
+        {
+          "value": "auto",
+          "label": "最高画质"
+        },
+        {
+          "value": "2160",
+          "label": "4K"
+        },
+        {
+          "value": "1440",
+          "label": "1440P"
+        },
+        {
+          "value": "1080",
+          "label": "1080P"
+        },
+        {
+          "value": "720",
+          "label": "720P"
+        }
+      ]
+    },
+    {
+      "name": "subtitle",
+      "label": "字幕语言",
+      "default": "sc",
+      "type": "select",
+      "options": [
+        {
+          "value": "sc",
+          "label": "简体优先"
+        },
+        {
+          "value": "tc",
+          "label": "繁体优先"
+        },
+        {
+          "value": "both",
+          "label": "简繁双版本优先"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "dual",
+      "label": "双语偏好",
+      "default": "sj",
+      "type": "select",
+      "options": [
+        {
+          "value": "sj",
+          "label": "简日"
+        },
+        {
+          "value": "tj",
+          "label": "繁日"
+        },
+        {
+          "value": "single",
+          "label": "单语"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ],
+      "help": "与字幕语言冲突时，以字幕语言为准。"
+    },
+    {
+      "name": "subtype",
+      "label": "字幕形式",
+      "default": "hard",
+      "type": "select",
+      "options": [
+        {
+          "value": "hard",
+          "label": "内嵌"
+        },
+        {
+          "value": "soft",
+          "label": "内封"
+        },
+        {
+          "value": "external",
+          "label": "外挂"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "voice",
+      "label": "音轨",
+      "default": "original",
+      "type": "select",
+      "options": [
+        {
+          "value": "original",
+          "label": "原声优先"
+        },
+        {
+          "value": "jp",
+          "label": "日语"
+        },
+        {
+          "value": "cn",
+          "label": "国语"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "groups",
+      "label": "优先字幕组",
+      "default": "",
+      "type": "text",
+      "help": "用逗号分隔，排在前面优先。也可在追更墙直接选择已识别的字幕组。"
+    },
+    {
+      "name": "same_group",
+      "label": "同等条件保持上一集字幕组",
+      "default": true,
+      "type": "switch"
+    },
+    {
+      "name": "group_only",
+      "label": "只接受指定的字幕组",
+      "default": false,
+      "type": "switch",
+      "help": "填写优先字幕组后生效。"
+    },
+    {
+      "name": "mode",
+      "label": "选择模式",
+      "default": "smart",
+      "type": "select",
+      "options": [
+        {
+          "value": "smart",
+          "label": "智能优先"
+        },
+        {
+          "value": "strict",
+          "label": "严格匹配"
+        },
+        {
+          "value": "wait",
+          "label": "等待优选"
+        }
+      ],
+      "help": "严格模式仅接受符合明确选择的规格，未知规格也会跳过。等待模式超时后允许备选。"
+    },
+    {
+      "name": "hours",
+      "label": "等待时间",
+      "default": "24",
+      "type": "select",
+      "options": [
+        {
+          "value": "6",
+          "label": "6 小时"
+        },
+        {
+          "value": "12",
+          "label": "12 小时"
+        },
+        {
+          "value": "24",
+          "label": "24 小时"
+        },
+        {
+          "value": "48",
+          "label": "48 小时"
+        }
+      ]
+    },
+    {
+      "name": "video_codec",
+      "label": "编码",
+      "default": "ttd",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD"
+        },
+        {
+          "value": "H265",
+          "label": "H265"
+        },
+        {
+          "value": "H264",
+          "label": "H264"
+        },
+        {
+          "value": "AV1",
+          "label": "AV1"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "dynamic_range",
+      "label": "动态范围",
+      "default": "ttd",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD"
+        },
+        {
+          "value": "SDR",
+          "label": "SDR"
+        },
+        {
+          "value": "HDR",
+          "label": "HDR"
+        },
+        {
+          "value": "Dolby Vision",
+          "label": "Dolby Vision"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "bit_depth",
+      "label": "色深",
+      "default": "ttd",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD"
+        },
+        {
+          "value": "8bit",
+          "label": "8bit"
+        },
+        {
+          "value": "10bit",
+          "label": "10bit"
+        },
+        {
+          "value": "12bit",
+          "label": "12bit"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "source_type",
+      "label": "片源",
+      "default": "ttd",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD"
+        },
+        {
+          "value": "WEB-DL",
+          "label": "WEB-DL"
+        },
+        {
+          "value": "BDRip",
+          "label": "BDRip"
+        },
+        {
+          "value": "BluRay",
+          "label": "BluRay"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "blacklist",
+      "label": "字幕组黑名单",
+      "default": "",
+      "type": "text",
+      "help": "逗号分隔。命中后不再自动转存。"
+    },
+    {
+      "name": "min_mb",
+      "label": "最小体积（MiB）",
+      "default": "",
+      "type": "text",
+      "help": "留空不限。设置上下限后，体积未知的条目跳过。"
+    },
+    {
+      "name": "max_mb",
+      "label": "最大体积（MiB）",
+      "default": "",
+      "type": "text"
+    },
+    {
+      "name": "revision",
+      "label": "修正版优先",
+      "default": true,
+      "type": "switch"
+    },
+    {
+      "name": "skip_raw",
+      "label": "排除明确标记的生肉和无字幕资源",
+      "default": true,
+      "type": "switch"
+    },
+    {
+      "name": "skip_extra",
+      "label": "排除合集、特典、预告和宣传片",
+      "default": true,
+      "type": "switch",
+      "help": "仅限制自动选片，无法识别单集的磁链仍可在未知种子查看。"
+    },
+    {
+      "name": "inventory",
+      "label": "核对 TTD 已同步的 Emby 库存",
+      "default": true,
+      "type": "switch",
+      "help": "只读已有库存。只能确认媒体库有无，无法推断某个网盘已有。"
+    },
+    {
+      "name": "search_fill",
+      "label": "补番时扩展检索免费磁链",
+      "default": false,
+      "type": "switch",
+      "help": "仅对已匹配 TMDB 的季集，向 TTD 已启用的其他资源插件检索。只接受同名同季同集公开磁链，不解锁、不扣分。"
+    },
+    {
+      "name": "fill_limit",
+      "label": "每轮补集上限",
+      "default": "5",
+      "type": "text",
+      "help": "同时受每轮提交总上限约束，优先处理新集。"
     }
   ],
   "ui": {
@@ -235,6 +627,18 @@
               {
                 "type": "field",
                 "name": "active"
+              },
+              {
+                "type": "field",
+                "name": "auto_fill"
+              },
+              {
+                "type": "field",
+                "name": "upgrade"
+              },
+              {
+                "type": "field",
+                "name": "auto_stop"
               },
               {
                 "type": "button",
@@ -282,6 +686,110 @@
               {
                 "type": "field",
                 "name": "metadata"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "资源偏好",
+            "children": [
+              {
+                "type": "field",
+                "name": "quality"
+              },
+              {
+                "type": "field",
+                "name": "subtitle"
+              },
+              {
+                "type": "field",
+                "name": "dual"
+              },
+              {
+                "type": "field",
+                "name": "subtype"
+              },
+              {
+                "type": "field",
+                "name": "voice"
+              },
+              {
+                "type": "field",
+                "name": "groups"
+              },
+              {
+                "type": "field",
+                "name": "same_group"
+              },
+              {
+                "type": "field",
+                "name": "group_only"
+              },
+              {
+                "type": "field",
+                "name": "mode"
+              },
+              {
+                "type": "field",
+                "name": "hours"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "高级规则",
+            "children": [
+              {
+                "type": "field",
+                "name": "video_codec"
+              },
+              {
+                "type": "field",
+                "name": "dynamic_range"
+              },
+              {
+                "type": "field",
+                "name": "bit_depth"
+              },
+              {
+                "type": "field",
+                "name": "source_type"
+              },
+              {
+                "type": "field",
+                "name": "blacklist"
+              },
+              {
+                "type": "field",
+                "name": "min_mb"
+              },
+              {
+                "type": "field",
+                "name": "max_mb"
+              },
+              {
+                "type": "field",
+                "name": "revision"
+              },
+              {
+                "type": "field",
+                "name": "skip_raw"
+              },
+              {
+                "type": "field",
+                "name": "skip_extra"
+              },
+              {
+                "type": "field",
+                "name": "inventory"
+              },
+              {
+                "type": "field",
+                "name": "search_fill"
+              },
+              {
+                "type": "field",
+                "name": "fill_limit"
               }
             ]
           },
