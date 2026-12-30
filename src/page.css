@@ -282,3 +282,18 @@ button[aria-busy=true]::before{content:"";display:inline-block;border-radius:50%
 #panelBody .batchPreferences>summary{font-weight:600;color:var(--accent)}
 #panelBody .batchPreferences{margin-top:18px}
 #panelBody .stickyTools:not(.taskActions){top:auto;bottom:0}
+
+.discoverTools input{flex:1 1 240px;min-width:0}
+.discoverDays{margin-top:12px;gap:5px}
+.discoverDays button[aria-pressed=true]{background:var(--ttd-primary,#2563eb);color:white}
+.discoverGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(124px,45%),1fr));gap:16px 12px}
+button.discoverTile{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:6px;white-space:normal;text-align:left;padding:0;min-width:0;height:auto;background:none;border:0;box-shadow:none;color:inherit}
+.discoverTile strong{overflow-wrap:anywhere;font-size:14px;line-height:1.4}
+.discoverArt{position:relative;display:grid;place-items:center;aspect-ratio:3/4;overflow:hidden;border-radius:10px;background:linear-gradient(140deg,#35476d,#176765);color:white;font-size:24px}
+.discoverArt img{position:absolute;width:100%;height:100%;object-fit:cover;inset:0}
+.discoverArt small{position:absolute;bottom:6px;left:6px;padding:2px 6px;border-radius:5px;background:#112039df;color:#fff;font-size:12px}
+.discoverTag{font-size:13px;color:var(--ttd-primary,#2563eb);margin-top:auto}
+.discoverTile:disabled{opacity:.72}
+.discoverTile:disabled .discoverTag{color:inherit}
+
+#panelBody .discoverBox{min-width:0;overflow-wrap:anywhere}#panelBody .discoverBox button{width:100%;margin:0}#panelBody .discoverBox details{margin:6px 0;font-size:13px}#panelBody .discoverBox p{max-height:180px;overflow:auto}

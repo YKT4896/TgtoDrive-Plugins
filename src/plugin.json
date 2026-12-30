@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "name": "RSS追更订阅",
   "timeout": 280,
-  "description": "用个人 RSS 免登录追番，也支持通用 RSS 和 Atom。查看每集进度，按需补集，自动转存到所选网盘。",
+  "description": "在发现番剧中搜索或按播出日追番，支持备用 RSS。查看每集进度，按需补集，自动转存到所选网盘。",
   "heartbeat": {
     "cron": "*/3 * * * *"
   },
@@ -15,7 +15,7 @@
     "page_css": "page.css",
     "page_js": "page.js",
     "actions": [
-      "source_batch", "control", "libraries", "verify_stock", "calendar",
+      "browse", "show_info", "episode_number", "follow_show", "source_batch", "control", "libraries", "verify_stock", "calendar",
       "account_off",
       "status",
       "preview",
@@ -85,11 +85,19 @@
       "help": "可选。开启并保存后，下次检查会缓存匹配的磁链，供本体按片名搜索。关闭不影响自动转存。"
     },
     {
+      "name": "extra_sites",
+      "label": "附加资源站（选填）",
+      "type": "textarea",
+      "default": "",
+      "placeholder": "https://example.org/rss.xml?keyword={keyword}",
+      "help": "每行一个 HTTPS 搜索 RSS，最多两个。启用后会将所追片名发送给这些站点，只合并同名同季的磁链。"
+    },
+    {
       "name": "feeds",
       "label": "RSS 订阅地址",
       "type": "textarea",
-      "placeholder": "粘贴蜜柑「我的订阅」里的完整 RSS 链接",
-      "help": "蜜柑只填个人 RSS 即可。可每行填写一个地址，已在侧栏添加的无需再填。"
+      "placeholder": "选填，填写单条 RSS 或 Atom 地址",
+      "help": "在侧栏「发现番剧」追番即可留空。升级后可清空旧个人订阅地址以停止读取。"
     },
     {
       "name": "include",
@@ -470,16 +478,15 @@
             "children": [
               {
                 "type": "text",
-                "text": "先粘贴 RSS。需要转存时填写 TTD 的 OpenAPI 令牌。只有一个可用网盘时自动选中，保存后可在追更墙核对位置。"
+                "text": "先在侧栏「发现番剧」选择番剧。需要转存时填写 TTD 的 OpenAPI 令牌。只有一个可用网盘时自动选中，保存后可在追更墙核对位置。"
               },
               {
                 "type": "field",
                 "name": "feeds"
               },
               {
-                "type": "link",
-                "label": "打开蜜柑 · 我的订阅",
-                "href": "https://mikanani.me/Home/MyBangumi"
+                "type": "text",
+                "text": "无需蜜柑账号。备用 RSS 和独立追番可以分别暂停。"
               },
               {
                 "type": "field",
@@ -630,6 +637,10 @@
               {
                 "type": "field",
                 "name": "shares"
+              },
+              {
+                "type": "field",
+                "name": "extra_sites"
               },
               {
                 "type": "field",

@@ -28,7 +28,9 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  }
  if(a==='stage_default')return {id:'1',path:'/115闪推'};
  if(a==='stage_on'){s.stage={enabled:true,stage:{path:'/RSS追更暂存'},target:{path:'/115闪推'}};return s}
- if(a==='import_show'){(window.imported??=[]).push(p.mid);return {existing:false}}
+ if(a==='show_info')return {description:'公开番剧简介',total:'12'};
+ if(a==='browse'){window.searchArgs=p;return {items:[{mid:'3887',name:'星海',weekday:'星期三'},{mid:'4110',name:'雪女',weekday:'星期一'}]}}
+ if(a==='follow_show'){(window.followed??=[]).push(p.mid);return {id:p.mid,existing:false}}
  if(a==='versions')return {total:1,items:[{key:'one',group:'A',title:'星海',ep:2,quality:'1080',subtitle:'sc',recommended:true}]};
  if(a==='episodes')window.marked=p.episodes;
  if(a==='task_list'&&window.large)return {count:515,issues:0,rows:Array.from({length:Math.min(30,515-p.offset)},(_,i)=>({id:'big'+(i+p.offset),sid:'big',title:'test',phase:'已移交',checkable:true}))};
@@ -75,7 +77,7 @@ if(width===360){
  await busy.getByText(/影视发现 → 库存管理 → 添加服务器/).last().waitFor({timeout:2500});
  await busy.locator('#panelClose').click();
  await busy.locator('#connectMikan').click();
- await busy.getByText('蜜柑免登录追番',{exact:true}).waitFor({timeout:2000});
+ await busy.getByText('独立追番说明',{exact:true}).waitFor({timeout:2000});
  assert.strictEqual(await busy.locator('input[type=password]').count(),0);
  await busy.close();
 }
@@ -99,7 +101,7 @@ await click('关闭面板');await click('保存位置');await click('打开设�
 await page.evaluate(()=>window.demo.connected=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('保存位置');
 assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
 await click('保存设置');await page.locator('#moreOptions summary').click();await page.locator('#locations').getByText(/Video/).waitFor();
-await click('＋ 添加第一个订阅');await page.fill('#url','https://example.org/rss');await click('测试此链接');
+await click('添加备用 RSS');await page.fill('#url','https://example.org/rss');await click('测试此链接');
 await page.locator('#single').getByText('已读取订阅').waitFor();
 await click('预览内容');await click('确认添加');await page.locator('.cover').first().waitFor();await click('我的订阅');
 await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');
@@ -113,7 +115,7 @@ await click('运行记录');await click('查看明细');await page.getByText('�
 await click('关闭面板');await click('我的订阅');
 await click('测试连接');await page.locator('#checks').getByText('本体可访问').waitFor();
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 已连通');
-assert.strictEqual(await page.textContent('#rssSignal'),'RSS 上次正常');
+assert.strictEqual(await page.textContent('#rssSignal'),'订阅 上次正常');
 await click('追更墙');
 await page.evaluate(()=>{
  const s=window.demo;s.wall=Array.from({length:7},(_,i)=>({...s.wall[0],id:'x'+i,canCover:i===0,poster:i===1?'https://image.tmdb.org/t/p/w342/old.jpg':'',name:['星海','新网球王子 U-17 世界杯','萤火虫的出嫁','百妖谱·京师篇(日配版)','魔法少女育成计划 restart','时光旅行','夜空'][i],groups:['字幕组 A'],feeds:['example']}));
@@ -179,11 +181,15 @@ await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;w
 await page.waitForFunction(()=>!document.querySelector('#all').disabled);
 assert.strictEqual(await page.evaluate(()=>window.sent),1);
 assert(await page.evaluate(()=>!window.demo.active));
-await page.evaluate(()=>{window.demo.cards[0].personal=true});
-await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('我的订阅');await click('导入已有订阅');
-await page.locator('#panelBody textarea').fill('https://mikanani.me/Home/Bangumi/3887\\nhttps://mikanani.me/RSS/Bangumi?bangumiId=3887\\nhttps://mikanime.tv/Home/Bangumi/4110\\nhttps://invalid.example/Home/Bangumi/122'.replaceAll('\\n','\n'));
-await click('开始导入');await page.locator('#panelBody').getByText('新增 2 部 · 已有 0 部 · 失败 0 部',{exact:true}).waitFor();
-assert.deepStrictEqual(await page.evaluate(()=>window.imported),['3887','4110']);
+await click('发现番剧');await click('周三');
+assert.strictEqual(await page.locator('.discoverTile').count(),1);
+assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+await page.locator('.discoverBox summary').click();await page.getByText(/公开番剧简介/).waitFor();
+await click('追番 星海');await page.waitForFunction(()=>window.followed?.length===1);
+await page.getByLabel('搜索公开番剧').fill('雪女');await page.locator('.discoverTools button').first().click();
+await click('追番 雪女');await page.waitForFunction(()=>window.followed?.length===2);
+assert.deepStrictEqual(await page.evaluate(()=>window.followed),['3887','4110']);
+assert.strictEqual(await page.evaluate(()=>window.searchArgs.query),'雪女');
 await page.locator('#panelClose').click();assert.strictEqual(await page.locator('#account').count(),0);
 await click('保存位置');await click('115 自动改名 · 设置');
 await page.getByText('试试看文件会改成什么名字').click();await click('预览改名');await page.getByText('示例 S01E08 1080p.mkv').waitFor();

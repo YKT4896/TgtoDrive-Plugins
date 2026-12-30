@@ -2,9 +2,17 @@
 
 作者　一颗糖
 
-[使用说明](src/README.md) · [蜜柑历史订阅导出工具](mikan-export-v0.1.5.html)
+[使用说明](src/README.md)
 
 在 TgtoDrive 的「实用工具 → 我的插件」导入发行 ZIP。升级时保留原插件和持久卷，插件 ID 为 mikan-rss。
+
+## v0.1.9 源码更新
+
+- 主入口改为「发现番剧」，支持搜索、季度日历、按星期选番、简介和独立追番。旧来源保留，单条 RSS 作为备用入口。
+- 新增字幕组与集数覆盖对比、指定组、备用字幕和清晰度、长番范围确认、双集号核对、站内缺集提醒、名单备份与恢复。按周播窗口调整检查间隔。附加站点默认关闭。
+- 对照 [AniNest 源码](https://github.com/1010323691/AniNest/tree/735aa0fd1cf0799e2a08636cbab131a1a0f2fcfd/src-tauri/src) 的 subscription/rules、groups、service、providers/sites、scheduler/cadence 和 notify/missing 实现 Python 版本。订阅使用蜜柑编号，库存以 TTD 为准，沿用 TTD 心跳和转存流程。未引入桌面运行时、BT 引擎或独立数据库服务。
+- Python 3.13 源码测试 128 项通过，Chrome 360、1280、1680、2100 像素宽度模拟交互、旧版蜜柑导出工具模拟及清单字段和页面动作检查通过。
+- 本地联网抽查公开新番和 2025 年春季日历、片名搜索及两部单番资源。真实 TTD 容器、第三方附加站点和网盘写入尚未联调。
 
 ## v0.1.8 源码更新
 

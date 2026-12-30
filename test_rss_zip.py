@@ -85,7 +85,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.8")
+        self.assertEqual(manifest["version"],"0.1.9")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -303,6 +303,141 @@ class Test(unittest.TestCase):
 
     def act(self,action,**payload):
         return m.handle_page_action(action,payload,self.ctx)
+
+    def independent(self,*titles):
+        self.episodic(*titles)
+        self.ctx["params"].update(feeds="",inventory=False,metadata=False)
+        raw=json.dumps(dict(items=[dict(id=42,title="星海",dayOfWeek="星期三",seasons=[dict(year=2025,season="春")])])).encode()
+        with patch.object(m,"public_mikan",return_value=raw) as request:
+            self.assertEqual(self.act("browse",quarter="2025春")["items"][0]["mid"],"42")
+            self.assertIn("year=2025",request.call_args.args[0])
+            self.assertEqual(self.act("browse",quarter="2025秋")["items"],[])
+        self.key=self.act("follow_show",mid="42")["id"]
+        self.sid=m.uid("mikan:42")
+        return patch.object(m,"public_mikan",side_effect=lambda *args:self.srv.feed)
+
+    def test_independent_lifecycle(self):
+        with self.independent("[A] 星海 - 01 1080P","[B] Star Sky - 02 720P"):
+            self.assertTrue(self.act("follow_show",mid=42)["existing"])
+            with self.assertRaises(ValueError):self.act("follow_show",mid="42&evil")
+            row=self.act("scan",id=self.key)["wall"]
+            self.assertEqual([(x["latest"],x["resources"]) for x in row],[(2,2)])
+            self.assertEqual(len(self.act("versions",id=self.sid)["groups"]),2)
+            self.assertFalse(self.srv.calls)
+            self.srv.feed=b"<rss><channel/></rss>"
+            self.assertEqual(self.act("scan",id=self.key)["wall"][0]["feeds"],[self.key])
+            self.assertEqual(self.act("status")["totalShows"],1)
+
+    def test_independent_backup(self):
+        self.independent()
+        raw=json.dumps(self.act("workspace",op="list_export"))
+        self.assertNotIn("https:",raw)
+        self.act("remove",id=self.key)
+        result=self.act("workspace",op="list_restore",data=raw)
+        self.assertEqual(result["restored"],1)
+        self.assertFalse(result["cards"][0]["enabled"])
+        self.assertEqual(self.act("workspace",op="list_restore",data=raw)["restored"],0)
+        with self.assertRaises(ValueError):self.act("workspace",op="list_restore",data=raw.replace('"42"','"0"'))
+
+    def test_independent_long_range(self):
+        with self.independent("[A] 星海 - 26 1080P","[B] 星海 - 27 720P"):
+            self.assertTrue(self.act("scan",id=self.key)["wall"][0]["rangeHold"])
+            self.assertEqual(self.go(feeds="",inventory=False,auto_fill=True)["accepted"],0)
+            self.act("season",id=self.sid,first_ep="27",last_ep="27",range_ok=True,locked_group="B",fallback="720")
+            self.assertEqual(self.go(feeds="",inventory=False,auto_fill=True)["accepted"],1)
+            self.assertEqual(self.go(feeds="",inventory=False,auto_fill=True)["accepted"],0)
+
+    def test_independent_number(self):
+        with self.independent("[A] 星海 S01E02 (14) 1080P"):
+            row=self.act("scan",id=self.key)["wall"][0]
+            self.assertEqual(row["resources"],0)
+            key=row["ambiguous"][0]["key"]
+            with self.assertRaises(ValueError):self.act("episode_number",id=self.sid,key=key,ep=99)
+            self.act("episode_number",id=self.sid,key=key,ep=14)
+            self.assertEqual(self.act("scan",id=self.key)["wall"][0]["latest"],14)
+
+    def test_independent_scheduler(self):
+        with self.independent("[A] 星海 - 01 1080P") as calls:
+            m.run(self.ctx["params"],self.ctx)
+            m.run(self.ctx["params"],self.ctx)
+            self.assertEqual(calls.call_count,1)
+        now=1735689600
+        self.assertEqual(m.cadence(dict(air="2025-01-01T08:00:00",weekday="星期三"),1,now),1800)
+        self.assertEqual(m.cadence(dict(air="2025-02-01T08:00:00"),1,now),21600)
+        self.assertEqual(m.cadence(dict(ended=True,latest=1,total=1,owned=[1]),1,now),43200)
+
+    def test_independent_alerts(self):
+        with self.independent("[A] 星海 - 01 1080P"):
+            self.act("scan",id=self.key)
+        self.ctx["params"]["inventory"]=True
+        state=m.load_state(self.ctx)
+        x=state["series"][self.sid]
+        now=m.time.time()
+        x.update(stock_ok=True,inventory_time=now,synced=now,stock_key=m.follow.identity(x),
+                 stock_missing=[1],inventory=[],missing_since={"1":now})
+        m.save_state(state,self.ctx)
+        self.assertEqual(self.act("status")["alerts"],[])
+        x["missing_since"]["1"]=now-86401
+        m.save_state(state,self.ctx)
+        alerts=self.act("status")["alerts"]
+        self.assertEqual([a["ep"] for a in alerts],[1])
+        self.act("workspace",op="ack_alerts",keys=[alerts[0]["key"]])
+        self.assertEqual(self.act("status")["alerts"],[])
+
+    def test_independent_extra_sites(self):
+        self.episodic("[A] 星海 - 01 1080P","[B] 星海 - 02 1080P","[C] 星海 S02E03","[D] 其他 - 04")
+        items=list(m.entries(self.srv.feed,True))[:1]
+        params=dict(extra_sites="https://example.org/rss.xml?keyword={keyword}",_proxy="")
+        with patch.object(m,"request",return_value=self.srv.feed) as remote:
+            m.extra_candidates(params,dict(name="星海",season=1),items,{},{},self.fail,m.time.monotonic()+3)
+        self.assertEqual(len(items),2)
+        self.assertNotIn("星海",remote.call_args.args[0])
+
+    def test_independent_only_new_after_preview(self):
+        with self.independent("[A] 星海 - 01 1080P"):
+            self.act("scan",id=self.key)
+            self.episodic("[A] 星海 - 01 1080P","[B] 星海 - 02 720P")
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],1)
+            self.assertEqual(self.go(feeds="",inventory=False)["accepted"],0)
+
+    def test_independent_error_recovery(self):
+        self.independent()
+        with patch.object(m,"public_mikan",side_effect=RuntimeError("offline")):
+            with self.assertRaises(RuntimeError):m.run(self.ctx["params"],self.ctx)
+            saved=m.load_state(self.ctx)
+            self.assertIn("retry_at",saved["sources"][self.key])
+            self.assertEqual(self.act("status")["wall"][0]["name"],"星海")
+            self.assertFalse(self.srv.calls)
+            m.run(self.ctx["params"],self.ctx)
+        with patch.object(m,"public_mikan",return_value=self.srv.feed):
+            self.assertFalse(self.act("scan",id=self.key)["cards"][0]["error"])
+
+    def test_independent_detail_and_cache(self):
+        self.independent()
+        with patch.object(m,"public_mikan",return_value=b'{"id":42,"description":"test","totalEpisode":12}'):
+            self.assertEqual(self.act("show_info",mid="42")["total"],"12")
+            with self.assertRaises(ValueError):self.act("show_info",mid="43")
+        with patch.object(m,"public_mikan",return_value=b'{"items":[{"id":42,"title":"ABC"}]}') as net:
+            self.act("browse")
+            self.assertEqual(self.act("browse")["items"][0]["status"],"已追番")
+            self.assertEqual(net.call_count,1)
+
+    def test_independent_order(self):
+        rule=dict(quality="1080",subtitle="sc",fallback="720",locked_group="AA")
+        def score(group,q,lang="简"):
+            return m.follow.evaluate(f"[{group}] 星海 - 01 {q}P {lang}",rule)[0]
+        self.assertIsNone(score("AAA",1080))
+        self.assertGreater(score("AA",1080),score("AA",720))
+        self.assertGreater(score("AA",720),score("AA",2160))
+        self.assertGreater(score("AA",720),score("AA",1080,"繁"))
+
+    def test_independent_search(self):
+        self.episodic()
+        html=b'<a href="/Home/Bangumi/7"><span data-src="https://example.org/art.jpg"></span><div class="an-text" title="A &amp; B"></div></a>'
+        with patch.object(m,"public_mikan",return_value=html):
+            x=self.act("browse",query="A")["items"][0]
+            self.assertEqual((x["name"],x["poster"]),("A & B",""))
+            with self.assertRaises(ValueError):self.act("browse",query="https://invalid.example")
 
     def test_priority(self):
         self.episodic("[A] 星海 S01E01 2160P","[B] 星海 S01E01 720P","[B] 星海 S01E01 1080P",
