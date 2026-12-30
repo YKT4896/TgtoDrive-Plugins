@@ -1,0 +1,133 @@
+import sys,time,unittest,json,tempfile
+from pathlib import Path
+from unittest.mock import patch
+import test_rss_v012 as old
+from test_rss_v012 import p,s,Disk
+import reconcile as r
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        d=tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.c=Disk()
+        self.opts=s.setup(self.c,"auto","1")
+        self.feed="https://example.org/rss"
+        self.params=dict(feeds=self.feed,active=True,auto_fill=True,target="115",metadata=False,inventory=False,token="example")
+        self.ctx=dict(params=self.params,data_dir=d.name)
+        self.n=1
+        self.area=1
+        self.status="success"
+        self.dl=2
+        self.c.fs_file_skim=lambda fid,**kw:dict(state=True,data=[dict(file_id=fid,area_id=self.area)])
+        self.c.clouddownload_task_list=lambda *args,**kw:dict(state=True,tasks=[dict(info_hash=d["url"][-40:],status=self.dl) for d in self.c.downloads])
+        p.save_state(dict(sources={},history=[],checks={},stage=self.opts),self.ctx)
+        self.enterContext(patch.object(p,"request",self.route))
+        self.enterContext(patch.object(p,"cloud",return_value=self.c))
+
+    def route(self,url,*args,**kw):
+        if url==self.feed:
+            return ("<rss><channel>"+"".join(f"<item><title>[Sub{i}] 星海 S02E01 1080p</title><link>magnet:?xt=urn:btih:{i:040x}</link></item>" for i in range(1,self.n+1))+"</channel></rss>").encode()
+        if url.endswith("preview"):
+            return dict(items=[dict(share_url=kw["body"]["items"][0]["link"])])
+        if "organize-history?" in url:
+            return dict(source_data=dict(records=[dict(source="115网盘",file_id="100",id=17,status=self.status,target_path="/动漫/星海")]))
+        if url.endswith("offline"):
+            self.fail("unexpected direct download")
+        return {}
+
+    def submit(self):
+        return p.full_run(self.params,self.ctx)["accepted"]
+
+    def file(self,name="星海 S02E01.mkv"):
+        self.c.items["100"]=[self.c.downloads[-1]["wp_path_id"],name,True]
+
+    def check(self,advance=True):
+        return p.handle_page_action("task_check",dict(advance=advance),self.ctx)["wall"][0]
+
+    def task(self):
+        return p.handle_page_action("task_list",{},self.ctx)["rows"][0]
+
+    def op(self,op):
+        return p.handle_page_action("task_change",dict(op=op,ids=[self.task()["id"]],confirmed=True),self.ctx)
+
+    def test_season_conflict(self):
+        self.submit()
+        self.file("星海.S01E01.1080p.mkv")
+        self.check()
+        self.assertEqual(self.task()["phase"],"改名待核对")
+        self.assertEqual(self.c.moves,0)
+        self.assertEqual(self.c.items["100"][1],"星海.S01E01.1080p.mkv")
+
+    def test_download_failed_and_alternate(self):
+        self.submit()
+        self.dl=-1
+        x=self.check()
+        self.assertEqual(self.task()["phase"],"下载失败")
+        self.assertEqual(x["gaps"],[1])
+        self.assertFalse(x["sent"])
+        self.n=2
+        self.assertEqual(self.submit(),1)
+        self.assertTrue(self.c.downloads[-1]["url"].endswith("2"))
+
+    def test_retry_bound(self):
+        self.submit()
+        self.dl=-1
+        self.check()
+        self.assertEqual(self.submit(),1)
+        self.check()
+        self.assertEqual(self.submit(),0)
+        self.assertNotIn("problem",self.op("retry"))
+        self.assertEqual(self.submit(),1)
+        self.assertEqual(len(set(d["wp_path_id"] for d in self.c.downloads)),3)
+
+    def test_ignore(self):
+        self.submit()
+        self.dl=-1
+        self.check()
+        self.op("ignore")
+        self.assertEqual(self.submit(),0)
+        self.op("restore")
+        self.assertEqual(self.submit(),1)
+
+    def test_missing_twice(self):
+        self.submit();self.file()
+        self.assertEqual(self.check()["downloaded"],[1])
+        self.assertEqual(self.check()["library"],[1])
+        self.area=7
+        del self.c.items["100"]
+        self.assertEqual(self.check()["library"],[])
+        self.assertEqual(self.submit(),0)
+        with patch.object(time,"time",return_value=time.time()+200):
+            x=self.check()
+            self.assertEqual(self.task()["phase"],"文件缺失")
+            self.assertEqual(x["gaps"],[1])
+            self.assertFalse(x["confirmed"])
+            self.assertEqual(self.submit(),1)
+
+    def test_organize_failure(self):
+        self.submit();self.file()
+        self.status="unrecognized"
+        self.check()
+        self.assertFalse(self.check()["confirmed"])
+        self.assertEqual(self.task()["phase"],"整理失败")
+        self.assertEqual(self.submit(),0)
+        self.assertNotIn("problem",self.op("missing"))
+        self.assertEqual(self.task()["phase"],"文件缺失")
+
+    def test_offline_not_deleted(self):
+        self.submit();self.file();self.check()
+        self.c.fs_file_skim=lambda *args,**kwargs:dict(state=False)
+        self.check();self.check()
+        self.assertFalse(self.check()["gaps"])
+        self.assertEqual(self.submit(),0)
+
+    def test_preview_no_move(self):
+        self.submit();self.file()
+        self.assertFalse(self.check(False)["confirmed"])
+        self.assertEqual(self.c.moves,0)
+
+    def test_filter_by_season(self):
+        self.assertEqual(r.page(self.ctx,p.load_state(self.ctx),season="unrelated")["count"],0)
+
+if __name__=="__main__":unittest.main()

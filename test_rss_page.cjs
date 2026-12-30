@@ -1,0 +1,133 @@
+const {chromium}=require('playwright'),assert=require('assert'),fs=require('fs');
+(async()=>{
+const b=await chromium.launch({channel:'chrome',headless:true});
+try{
+for(const width of [360,1280,1680,2100]){
+const page=await b.newPage({viewport:{width,height:780}});
+page.setDefaultTimeout(3500);
+const errors=[];page.on('pageerror',e=>errors.push(e.message));
+const read=f=>fs.readFileSync(process.argv[2]+'/'+f,'utf8');
+await page.setContent('<meta charset=utf-8><style>'+read('page.css')+'</style><div id="app">'+read('page.html')+'</div>');
+await page.evaluate(()=>{
+const s=window.demo={cards:[],history:[],shares:[],target:'none',wall:[]};
+window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',notify(){},openSettings(){window.opened=true},async call(a,p){
+ if(a==='status'&&!window.loaded){window.loaded=true;await new Promise(resolve=>window.ready=resolve);throw Error('模拟加载失败')}
+ if(a==='submit_scan'){window.sent=(window.sent||0)+1;return {accepted:1,fills:0,queued:0}}
+ if(a==='unknown')return {count:1,items:[{id:'one',source:'来源',title:'测试合集'}],shows:[]};
+ if(a==='posters'){window.filled=(window.filled||0)+1;return s}
+ if(a==='wall_page')return {...s,mode:p.mode,query:p.query,wall:s.wall.filter(x=>x.name.includes(p.query))};
+ if(a==='probe'){
+ if(window.failed)return {status:'失败',ms:32,detail:p.api?'HTTP 401，请核对令牌':'订阅超时'};
+ return {status:'通过',ms:52,detail:p.api?'本体可访问':'已读取订阅',targets:[{id:'123',path:'/Video',ready:!window.unset}]};
+ }
+ if(a==='stage_default')return {id:'1',path:'/115闪推'};
+ if(a==='stage_on'){s.stage={enabled:true,stage:{path:'/RSS追更暂存'},target:{path:'/115闪推'}};return s}
+ if(a==='import_show'){(window.imported??=[]).push(p.mid);return {existing:false}}
+ if(a==='versions')return {total:1,items:[{key:'one',group:'A',title:'星海',ep:2,quality:'1080',subtitle:'sc',recommended:true}]};
+ if(a==='episodes')window.marked=p.episodes;
+ if(a==='task_list')return {count:1,issues:1,rows:[{id:'demo',sid:'show',title:'星海 S01E02',phase:'下载失败',issue:true}]};
+ if(a==='task_change'){window.changed=p.op;return s}
+ if(a==='providers')return {drives:[{id:'123',path:'/Video',ready:true},{id:'115',ready:false}]};
+ if(a==='connect'){s.wizard=true;s.connected=true;s.targets=p.targets;s.target=p.targets[0]}
+ if(a==='scan'){
+ s.wall=[{id:'show',name:'星海',season:1,latest:3,sent:[1],gaps:[2,3],available:[2]}];
+ s.history=[{time:'今天',text:'模拟检查',sent:[],errors:[],count:1}]
+ }
+ if(a==='log')return {details:[['星海','同集另有优先版本']],holds:[]};
+ if(a==='preview')return {name:'测试订阅',count:4,links:2,examples:['更新一','更新二'],key:'example'};
+ if(a==='add')s.cards.push({id:'example',name:p.name,enabled:true,recent:['第一集','第二集'],count:2,matched:2});
+ if(a==='toggle')s.cards[0].enabled=p.enabled;
+ if(a==='remove')s.cards=[];
+ return s;
+}}});
+await page.addScriptTag({content:read('page.js')});
+await page.locator('.ghost').first().waitFor();
+assert((await page.textContent('#activity')).includes('正在加载'));
+assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
+await page.locator('#retryLoad').click();
+await page.locator('.ghost').first().waitFor({state:'detached'});
+const click=t=>page.getByRole('button',{name:t,exact:true}).click();
+assert((await page.locator('#settings').boundingBox()).height<54);
+assert.strictEqual(await page.textContent('h1'),'RSS追更订阅');
+assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
+assert((await page.textContent('#summary')).includes('6 小时'));
+assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
+await click('保存位置');await click('打开设置');
+await page.evaluate(()=>window.demo.connected=true);await click('刷新状态');await click('保存位置');
+assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
+await click('保存设置');await page.locator('#locations').getByText(/Video/).waitFor();
+await click('＋ 添加第一个订阅');await page.fill('#url','https://example.org/rss');await click('测试此链接');
+await page.locator('#single').getByText('已读取订阅').waitFor();
+await click('预览内容');await click('确认添加');await page.locator('.cover').first().waitFor();await click('我的订阅');
+await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');
+await click('立即检查');await click('追更墙');await page.locator('.cover').click();
+await page.getByLabel('第 2 集 可补集').click();await click('查看版本');await page.getByText('偏好推荐').waitFor();
+await click('剧集管理');await page.getByLabel('第 3 集 暂无合适资源').click();await click('标记已拥有');
+assert.deepStrictEqual(await page.evaluate(()=>window.marked),[3]);
+await click('运行记录');await click('查看明细');await page.getByText('同集另有优先版本').waitFor();
+await click('关闭面板');await click('我的订阅');
+await click('测试连接');await page.locator('#checks').getByText('本体可访问').waitFor();
+assert.strictEqual(await page.textContent('#apiSignal'),'本体 已连通');
+assert.strictEqual(await page.textContent('#rssSignal'),'RSS 上次正常');
+await click('追更墙');
+await page.evaluate(()=>{
+ const s=window.demo;s.wall=Array.from({length:7},(_,i)=>({...s.wall[0],id:'x'+i,name:['星海','新网球王子 U-17 世界杯','萤火虫的出嫁','百妖谱·京师篇(日配版)','魔法少女育成计划 restart','时光旅行','夜空'][i],groups:['字幕组 A'],feeds:['example']}));
+ s.wallCount=s.totalShows=7;s.unknownCount=3;s.metadata=true;
+ if(innerWidth>=1500)document.querySelector("main").classList.add("dark");if(innerWidth>=1500)document.documentElement.style.cssText='--ttd-bg:#111b2b;--ttd-text:#ebf1fa;--ttd-sub:#b1bfd2;--ttd-border:#314054';
+});
+await click('刷新状态');await page.locator('.showCard').nth(7).waitFor();
+const layout=await page.evaluate(()=>[document.querySelector('#list').clientWidth/innerWidth,getComputedStyle(document.querySelector('#list')).gridTemplateColumns.split(' ').length,document.documentElement.scrollWidth]);
+assert(layout[0]>.90&&layout[2]<=width,layout);
+if(width>=1500)assert.strictEqual(layout[1],8);
+if(width===360)assert.strictEqual(layout[1],2);
+if(process.env.RSS_SHOT)await page.screenshot({path:process.env.RSS_SHOT+width+'.png'});
+await page.locator('.art.unknown').click();await page.getByText('测试合集').waitFor();await click('关闭面板');
+await page.fill('#find','星海');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===1);
+await page.fill('#find','');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===8);
+await page.waitForFunction(()=>window.filled>=7);
+await click('批量管理');await page.getByLabel('全选本页').check();await click('暂停所选');
+await page.locator('.cover').first().click();if(process.env.RSS_SHOT)await page.screenshot({path:process.env.RSS_SHOT+'detail'+width+'.png'});
+assert(await page.evaluate(()=>document.querySelector('#panel').scrollWidth<=document.querySelector('#panel').clientWidth+1));
+await click('追更偏好');await page.getByLabel('沿用订阅与全局偏好').uncheck();await click('＋ 字幕组 A');
+await click('关闭面板');
+await click('补全海报');await page.waitForFunction(()=>window.filled>=14);
+await page.evaluate(()=>window.failed=true);await click('测试连接');
+await page.locator('#issue').getByText(/401/).waitFor();
+assert.strictEqual(await page.textContent('#apiSignal'),'本体 连接失败');
+assert((await page.textContent('#rssSignal')).includes('异常'));
+await page.evaluate(()=>{window.failed=false;window.unset=true});
+await click('测试连接');await page.locator('#issue').getByText(/未配置/).waitFor();
+await click('我的订阅');await click('测试连接');
+assert.strictEqual(await page.locator('#checks .probe').count(),2);
+assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await click('收起结果');
+await click('暂停');await click('恢复');await click('运行记录');await click('我的订阅');
+await click('设置');assert(await page.evaluate(()=>window.opened));
+assert(!await page.evaluate(()=>window.sent));
+await page.evaluate(()=>window.demo.active=true);await click('刷新状态');await click('追更墙');
+await click('立即检查');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('仅检查资源'));
+assert(!await page.evaluate(()=>window.sent));
+const [send,scan]=await Promise.all(['#sendNow','#all'].map(sel=>page.locator(sel).boundingBox()));
+assert(send.x+send.width<=scan.x && Math.abs(send.y-scan.y)<12);
+await page.evaluate(()=>window.demo.active=false);
+await click('立即检查并转存');await page.waitForFunction(()=>window.sent===1);
+assert(await page.evaluate(()=>!window.demo.active));
+await page.evaluate(()=>{window.demo.cards[0].personal=true});
+await click('刷新状态');await click('我的订阅');await click('导入已有订阅');
+await page.locator('#panelBody textarea').fill('https://mikanani.me/Home/Bangumi/3887\\nhttps://mikanani.me/RSS/Bangumi?bangumiId=3887\\nhttps://mikanime.tv/Home/Bangumi/4110\\nhttps://invalid.example/Home/Bangumi/122'.replaceAll('\\n','\n'));
+await click('开始导入');await page.locator('#panelBody').getByText('新增 2 部 · 已有 0 部 · 失败 0 部',{exact:true}).waitFor();
+assert.deepStrictEqual(await page.evaluate(()=>window.imported),['3887','4110']);
+await page.locator('#panelClose').click();assert.strictEqual(await page.locator('#account').count(),0);
+await click('保存位置');await click('115 自动改名 · 设置');
+await click('保存并开启自动改名');assert((await page.textContent('#panelError')).includes('监控'));
+await page.locator('#panelBody input[type=checkbox]').check();await click('保存并开启自动改名');
+await click('任务中心');await page.getByText('下载失败',{exact:true}).waitFor();
+await page.locator('#panelBody input[type=checkbox]').check();await click('换源补集');
+assert(!await page.evaluate(()=>window.changed));await click('换源补集');
+await page.waitForFunction(()=>window.changed==='alternate');await page.locator('#panelClose').click();
+assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+await click('我的订阅');await click('移除');await click('确认移除');await click('查看设置步骤');
+assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));assert.deepStrictEqual(errors,[]);console.log(width,'OK')
+}
+}finally{await b.close()}
+})().catch(e=>{console.error(e);process.exitCode=1})

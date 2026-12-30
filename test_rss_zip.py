@@ -1,0 +1,881 @@
+import ast
+import inspect
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from unittest.mock import patch
+import sys
+sys.path.insert(0,sys.argv.pop(1))
+import plugin as m
+
+
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def reply(self, data, status=200):
+        self.send_response(status)
+        self.send_header("Content-Type","application/json")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path in ("/api/proxy_settings","/api/env","/api/media/inventory/servers"):
+            self.reply(b'{"success":true,"data":{}}')
+            return
+        if self.path.startswith("/api/media/search?"):
+            assert self.headers.get("Authorization")=="Bearer fake"
+            self.reply(b'{"success":true,"data":{"items":[]}}')
+            return
+        if self.path == "/api/media/providers":
+            if self.headers.get("Authorization") != "Bearer fake":
+                self.reply(b"{}",401)
+            else:
+                self.reply(b'{"success":true,"data":{"secret":"must-hide","transfer":{"targets":{"123":{"configured":true,"path":"/Video"}}}}}')
+            return
+        assert not self.headers.get("Authorization")
+        self.reply(self.server.feed, 502 if self.path == "/fail" else 200)
+
+    def do_POST(self):
+        assert self.headers["Authorization"] == "Bearer fake"
+        p=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        route=self.path.split("/")[-1]
+        if route=="preview":
+            i=p["items"][0]
+            data={"items":[{"share_url":i.get("link", i.get("url")), "provider":"115","supported_targets":["115","123","guangya"]}]}
+        else:
+            assert route in ("offline","transfer")
+            self.server.calls.append((route,p))
+            if self.server.fail:
+                self.reply(b'{"code":"session_persistence_failed"}',503)
+                return
+            data={}
+        self.reply(json.dumps(dict(success=True,data=data)).encode())
+
+
+class Test(unittest.TestCase):
+    def setUp(self):
+        srv=self.srv=HTTPServer(("127.0.0.1",0),Mock)
+        srv.calls=[]
+        srv.fail=False
+        threading.Thread(target=srv.serve_forever,args=(.01,),daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.d=tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+        self.base="http://127.0.0.1:"+str(srv.server_port)
+        env=patch.dict(os.environ,TGTO_OPENAPI_BASE_URL=self.base,TGTO_OPENAPI_TOKEN="fake")
+        env.start()
+        self.addCleanup(env.stop)
+        self.feed(1,2)
+
+    def feed(self,*ids):
+        items="".join(f'<item><title>Anime {i} 1080p</title><enclosure url="https://mikanani.me/Download/20261230/{i:040x}.torrent"/></item>' for i in ids)
+        self.srv.feed=f"<rss><channel>{items}</channel></rss>".encode()
+
+    def go(self,**kw):
+        p=dict(feeds=self.base,active=True,target="115")
+        p.update(kw)
+        r=m.full_run(p,{"data_dir":self.d.name})
+        self.assertLess(len(json.dumps(r,allow_nan=False)),900000)
+        return r
+
+    def test_manifest(self):
+        t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
+        manifest=m.manifest()
+        self.assertEqual(manifest["version"],"0.1.5")
+        self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
+        for source in manifest.get("media_sources", []):
+            if source.get("search", True):
+                self.assertEqual(str(inspect.signature(m.search_resources)), "(query, params, context)")
+                self.assertFalse(inspect.iscoroutinefunction(m.search_resources))
+            else:
+                self.assertTrue(source.get("message_patterns") or source.get("auth"),
+                                "关闭检索的站点需声明消息或授权能力")
+        self.assertEqual(manifest["entry"],"plugin.py")
+        self.assertEqual(len([n for n in t.body if isinstance(n,ast.FunctionDef) and n.name=="run"]),1)
+        self.assertLess(len(json.dumps(manifest)),65536)
+        self.assertEqual(str(inspect.signature(m.run)),"(params, context)")
+        self.assertFalse(inspect.iscoroutinefunction(m.run))
+        fields=manifest["inputs"]
+        self.assertEqual(len({f["name"] for f in fields}),len(fields))
+        for f in fields:
+            if f["type"]=="select":
+                self.assertIn(f["default"],[x["value"] for x in f["options"]])
+            if f["type"]=="switch":
+                self.assertIs(type(f["default"]),bool)
+        self.assertEqual(m.feed_url("https://mikanani.me/Home/Bangumi/3953"),"https://mikanani.me/RSS/Bangumi?bangumiId=3953")
+
+    def test_local_search(self):
+        self.go(active=False, show_magnets=True)
+        params = dict(feeds=self.base, show_magnets=True)
+        ctx = dict(data_dir=self.d.name)
+        q = dict(title="Anime", source_id="rss")
+        with patch.object(m, "request", side_effect=AssertionError("unexpected request")):
+            self.assertEqual(m.search_resources(q, {}, ctx)["items"], [])
+            result = m.search_resources(q, params, ctx)["items"]
+            self.assertEqual(len(result), 2)
+            self.assertEqual(result[0]["link"], "magnet:?xt=urn:btih:" + f"{1:040x}")
+            self.assertEqual(m.search_resources(dict(title="unknown"), params, ctx)["items"], [])
+        self.assertEqual(self.srv.calls, [])
+
+    def test_personal(self):
+        url="https://mikanani.me/RSS/MyBangumi?token=private-example"
+        original=m.request
+        def route(address,*args,**kwargs):
+            if address==url:
+                return self.srv.feed
+            if address.startswith("https://mikanani.me/"):raise RuntimeError("offline")
+            return original(address,*args,**kwargs)
+        with patch.object(m,"request",route):
+            self.feed()
+            self.assertEqual(self.go(feeds=url)["accepted"],0)
+            self.feed(1,2,3)
+            self.assertEqual(self.go(feeds=url,limit=1)["queued"],0)
+            self.srv.feed=b"<html/>"
+            with self.assertRaises(RuntimeError): self.go(feeds=url)
+            self.assertEqual(len(self.srv.calls),3)
+            self.feed(1,3)
+            self.assertEqual(self.go(feeds=url)["accepted"],0)
+            self.assertEqual(self.go(feeds=url)["accepted"],0)
+            self.feed(1,3,4)
+            self.assertEqual(self.go(feeds=url)["accepted"],1)
+            self.assertEqual([c[1]["link"][-1] for c in self.srv.calls],list("1234"))
+            ctx=dict(data_dir=self.d.name,params=dict(feeds=url))
+            panel=m.handle_page_action("status",{},ctx)
+            self.assertNotIn("private-example",json.dumps(panel))
+            self.assertEqual(panel["cards"][0]["name"],"蜜柑 · 我的订阅")
+
+    def test_proxy_route(self):
+        url="https://mikanani.me/RSS/MyBangumi?token=private-example"
+        with patch.object(m, "getproxies_environment",return_value={"https":"http://proxy:8888"}), patch.object(m,"build_opener") as op:
+            op.return_value.open.side_effect=TimeoutError(url)
+            with self.assertRaisesRegex(RuntimeError,"容器代理设置") as err: m.request(url)
+            self.assertNotIn("private-example",str(err.exception))
+            with self.assertRaisesRegex(RuntimeError,"本体接口"): m.request(self.base,token="fake")
+            self.assertEqual(op.call_args.args[0].proxies,{})
+        with self.assertRaises(ValueError): m.feed_url("https://mikanani.me/Home/MyBangumi")
+        with self.assertRaises(ValueError): m.feed_url("https://mikanani.me/RSS/MyBangumi?token=")
+
+    def test_connection_checks(self):
+        self.assertEqual(m.manifest()["name"],"RSS追更订阅")
+        self.assertEqual(m.manifest()["sidebar"]["label"],"RSS追更订阅")
+        url=self.base+"/news?token=must-hide"
+        r=self.go(diagnose=True,backfill=True,feeds=url+"\n"+self.base+"/fail")
+        self.assertEqual([c["status"] for c in r["checks"].values()],["通过","失败","通过"])
+        self.assertNotIn("must-hide",json.dumps(r))
+        self.assertFalse(list(Path(self.d.name).iterdir()))
+        ctx=dict(data_dir=self.d.name,params=dict(feeds=url))
+        result=m.handle_page_action("probe",dict(id=m.uid(url)),ctx)
+        self.assertIn("2 条内容",result["detail"])
+        self.feed()
+        self.assertIn("0 条内容",m.handle_page_action("probe",dict(url=url),ctx)["detail"])
+        self.srv.feed=b"<html/>"
+        self.assertEqual(m.probe({},url)["status"],"失败")
+        self.assertEqual(self.srv.calls,[])
+
+    def test_api_diagnostics(self):
+        with patch.dict(os.environ,TGTO_OPENAPI_TOKEN="wrong"):
+            self.assertIn("401",self.go(diagnose=True)["checks"]["TgtoDrive"]["detail"])
+        with patch.dict(os.environ,TGTO_OPENAPI_TOKEN=""):
+            self.assertEqual(self.go(diagnose=True)["checks"]["TgtoDrive"]["status"],"未配置")
+        self.go()
+        self.feed(1,2,3)
+        p=Path(self.d.name)
+        before={f.name:f.read_bytes() for f in p.iterdir()}
+        self.go(diagnose=True,backfill=True)
+        self.assertEqual(before,{f.name:f.read_bytes() for f in p.iterdir()})
+        self.assertEqual(self.srv.calls,[])
+        self.assertEqual(self.go()["accepted"],1)
+
+    def test_new_user_openapi(self):
+        manifest=m.manifest()
+        self.assertEqual(manifest["inputs"][0]["type"], "password")
+        self.assertEqual(manifest["ui"]["components"][0]["children"][0]["children"][3]["name"],"token")
+        with patch.dict(os.environ,TGTO_OPENAPI_TOKEN="",TGTO_OPENAPI_BASE_URL=""):
+            params=dict(token="  Bearer fake  ",api_port=str(self.srv.server_port))
+            self.assertEqual(m.credentials({"token":"fake"}),("http://127.0.0.1:12366","fake"))
+            self.assertEqual(self.go(**params,diagnose=True)["checks"]["TgtoDrive"]["status"],"通过")
+            result=self.go(**params,backfill=True)
+            self.assertEqual(result["accepted"],2)
+            ctx=dict(params=params,data_dir=self.d.name)
+            panel=m.handle_page_action("status",{},ctx)
+            self.assertTrue(panel["connected"])
+            self.assertEqual(m.handle_page_action("probe",dict(api=True),ctx)["status"],"通过")
+            self.assertNotIn("fake",json.dumps([result,panel]))
+            for f in Path(self.d.name).iterdir():
+                self.assertNotIn(b"Bearer fake",f.read_bytes())
+
+    def test_settings_token_isolation(self):
+        self.assertEqual(m.credentials({"token":"","api_port":"9000"}),(self.base,"fake"))
+        self.assertEqual(m.credentials({"token":"new"}),("http://127.0.0.1:12366","new"))
+        for config in (dict(token="https://example.org/rss?token=secret"),dict(token="secret",api_port="65536"),
+                       dict(token="secret\r\nX-Header: invalid"),dict(token="secret",api_port="external.example")):
+            with patch.object(m,"request",side_effect=AssertionError("unexpected network")):
+                r=m.probe(config)
+                self.assertEqual(r["status"],"失败")
+                self.assertNotIn("secret",json.dumps(r))
+        self.assertEqual(m.probe({"token":"wrong","api_port":str(self.srv.server_port)})["status"],"失败")
+        self.assertEqual(self.srv.calls,[])
+
+    def test_baseline(self):
+        self.assertEqual(self.go(active=False)["matched"],2)
+        self.assertFalse((Path(self.d.name)/"mikan.sqlite3").exists())
+        self.assertEqual(self.go()["baseline"],2)
+        self.feed(1,2,3)
+        self.assertEqual(self.go()["accepted"],1)
+        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(backfill=True)["accepted"],2)
+        self.assertEqual(self.go(backfill=True)["accepted"],0)
+
+    def test_queue(self):
+        self.assertEqual(self.go(backfill=True,limit=1,feeds=self.base+"\n"+self.base+"/2")["queued"],0)
+        self.feed()
+        self.assertEqual(self.go(backfill=True,limit=1,feeds=self.base+"\n"+self.base+"/2")["accepted"],0)
+
+    def test_filter(self):
+        self.assertEqual(self.go(include="anime+1080P\nfoo",exclude="2",backfill=True)["accepted"],1)
+
+    def test_error(self):
+        self.assertEqual(self.go(feeds="",active=False)["accepted"],0)
+        for kw in [dict(feeds=""),dict(feeds="file:///test"),dict(feeds="https://mikanani.me/")]:
+            with self.assertRaises(ValueError): self.go(**kw)
+        with self.assertRaisesRegex(RuntimeError,"502"):self.go(feeds=self.base+"/fail")
+        self.srv.feed=b"<!DOCTYPE rss><rss/>"
+        with self.assertRaises(RuntimeError):self.go()
+        self.srv.feed=b"<html/>"
+        with self.assertRaises(RuntimeError):self.go()
+
+    def test_unknown(self):
+        self.feed(5)
+        self.srv.fail=True
+        with self.assertRaisesRegex(RuntimeError,"503") as err:self.go(backfill=True)
+        ticket=str(err.exception)[-12:]
+        self.srv.fail=False
+        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(retry=ticket)["accepted"],1)
+        self.assertEqual(self.go(retry=ticket)["accepted"],0)
+
+    def test_atom(self):
+        h="3d69093e9ed8c39cc254312866a3f71b8fa05a80"
+        link="magnet:?xt=urn:btih:"+h+"&tr=http%3a%2f%2ft.nyaatracker.com%2fannounce&tr=http%3a%2f%2ftracker.kamigami.org%3a2710%2fannounce&tr=http%3a%2f%2fshare.camoe.cn%3a8080%2fannounce&tr=http%3a%2f%2fopentracker.acgnx.se%2fannounce&tr=http%3a%2f%2fanidex.moe%3a6969%2fannounce&tr=http%3a%2f%2ft.acg.rip%3a6699%2fannounce&tr=https%3a%2f%2ftr.bangumi.moe%3a9696%2fannounce&tr=udp%3a%2f%2ftr.bangumi.moe%3a6969%2fannounce&tr=http%3a%2f%2fopen.acgtracker.com%3a1096%2fannounce&tr=udp%3a%2f%2ftracker.opentrackr.org%3a1337%2fannounce"
+        self.srv.feed=f'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Anime</title><link href="https://mikanani.me/Home/Episode/{h}"/><content><![CDATA[{link}]]></content></entry></feed>'''.encode()
+        self.assertEqual(self.go(target="123",backfill=True)["accepted"],1)
+        self.assertEqual(self.srv.calls[0],("offline",dict(provider="123",source="plugin:mikan-rss:rss",link=link)))
+
+    def test_mix(self):
+        self.srv.feed=b"<rss><channel><item><description>https://115.com/s/example ed2k://|file|test|10|0123456789abcdef0123456789abcdef|/</description></item></channel></rss>"
+        self.assertEqual(self.go(shares=["115"],backfill=True,target="guangya")["accepted"],2)
+        self.assertEqual(self.srv.calls[0][0],"transfer")
+        self.assertEqual(self.srv.calls[1][1]["provider"],"guangya")
+        self.assertEqual(self.go(shares=["115"],backfill=True,target="123")["accepted"],0)
+
+    def test_panel(self):
+        ctx=dict(data_dir=self.d.name,params={})
+        def act(a,**kw):return m.handle_page_action(a,kw,ctx)
+        url=self.base+"/feed?secret=hidden"
+        self.srv.feed=b'<feed xmlns="http://www.w3.org/2005/Atom"><title>News</title><entry><title>Story</title><id>one</id></entry></feed>'
+        x=act("preview",url=url)
+        self.assertEqual(x["name"],"News")
+        self.assertFalse(act("status")["cards"])
+        k=x["key"]
+        act("add",url=url,key=k,name=x["name"])
+        self.assertEqual(m.full_run({},ctx)["scanned"],1)
+        self.srv.feed=self.srv.feed.replace(b"one",b"two")
+        m.full_run({},ctx)
+        r=act("status")
+        self.assertNotIn("secret",json.dumps(r))
+        self.assertEqual(r["cards"][0]["new"],1)
+        act("toggle",id=k,enabled=False)
+        self.assertEqual(m.full_run({},ctx)["accepted"],0)
+        act("toggle",id=k,enabled=True)
+        self.assertEqual(m.full_run({},ctx)["scanned"],1)
+        self.assertFalse(act("remove",id=k)["cards"])
+        self.assertEqual(self.srv.calls,[])
+
+    def episodic(self,*titles):
+        data="".join(f'<item><title>{t}</title><link>https://mikanani.me/Home/Episode/{i:040x}</link></item>' for i,t in enumerate(titles,1))
+        self.srv.feed=f"<rss><channel>{data}</channel></rss>".encode()
+        self.ctx=dict(params=dict(feeds=self.base,target="115",active=True),data_dir=self.d.name)
+        self.key=m.uid(self.base)
+
+    def act(self,action,**payload):
+        return m.handle_page_action(action,payload,self.ctx)
+
+    def test_priority(self):
+        self.episodic("[A] 星海 S01E01 2160P","[B] 星海 S01E01 720P","[B] 星海 S01E01 1080P",
+                      "[A] 星海 S02E01 1080P","[A] 星海 S01E02 1080P 排除")
+        self.act("rules",id=self.key,groups="B,A",quality="1080",exclude="排除")
+        r=self.act("scan",id=self.key)
+        self.assertEqual(len(r["wall"]),2)
+        self.assertEqual(self.srv.calls,[])
+        self.assertEqual(self.go(backfill=True)["accepted"],2)
+        self.assertEqual([c[1]["link"][-1] for c in self.srv.calls],list("34"))
+        self.assertEqual(self.go(backfill=True)["accepted"],0)
+        self.assertIn("同集",str(self.act("log",index=1))+str(self.act("log",index=0)))
+        self.assertEqual(self.act("status")["wall"][0]["sent"],[1])
+
+    def test_alias_and_pages(self):
+        self.episodic("[A] 星海 - 02 [1080P]", "[B] Stars - 02 [720P]")
+        r=self.act("scan",id=self.key)
+        a,b=r["wall"]
+        merged=self.act("alias",id=b["id"],dest=a["id"])
+        self.assertEqual(merged["wallCount"],1)
+        self.assertEqual(self.go(backfill=True)["accepted"],1)
+        self.assertEqual(self.act("status")["wall"][0]["sent"],[2])
+        self.assertEqual(self.act("alias",id=b["id"],dest="")["wallCount"],2)
+        self.episodic(*[f"Show{i} S02E03" for i in range(30)])
+        r=self.act("scan",id=self.key)
+        self.assertEqual(len(r["wall"]),24)
+        self.assertEqual(len(self.act("wall_page",page=1)["wall"]),8)
+
+    def test_gap_repair(self):
+        self.episodic("[A] 星海 - 01 [1080P]","[A] 星海 - 02 [1080P]","[A] 星海 - 03 [1080P]")
+        self.go()
+        key=self.act("status")["wall"][0]["id"]
+        x=self.act("season",id=key,owned="1,3",total="4",ended=True,auto=True)["wall"][0]
+        self.assertEqual(x["gaps"],[2,4])
+        self.assertEqual(x["available"],[2])
+        self.act("repair",id=key)
+        self.assertEqual(self.go()["accepted"],1)
+        self.assertTrue(self.srv.calls[0][1]["link"].endswith("2"))
+        x=self.act("season",id=key,owned="1-4",total=4,auto=True)["wall"][0]
+        self.assertTrue(x["stopped"] and x["complete"])
+        self.assertEqual(self.go(backfill=True)["accepted"],0)
+        with self.assertRaises(ValueError):self.act("season",id=key,owned="10-2")
+
+    def test_tmdb(self):
+        self.episodic("[组] 星海 第二季 - 03 [1080P]")
+        def get(path):
+            if path in ("/api/proxy_settings","/api/media/inventory/servers"):return {}
+            if "/search?" in path:
+                return {"items":[{"tmdb_id":42,"title":"星海","poster_path":"/abc.jpg"}]}
+            self.assertTrue(path.endswith("/season/2"))
+            return {"episodes":[{"episode_number":i} for i in range(1,13)]}
+        with patch.object(m,"media_get",return_value=get):
+            self.go(active=False)
+            item=self.act("status")["wall"][0]
+            self.assertEqual(item["season"],2)
+            self.assertEqual(item["total"],12)
+            self.assertTrue(item["poster"].startswith("https://image.tmdb.org/"))
+            self.act("lookup",id=item["id"],name="星海")
+            self.act("match",id=item["id"],tmdb="42")
+
+    def test_provider_wizard(self):
+        self.episodic()
+        kw=dict(token="fake",port=str(self.srv.server_port),target="123")
+        self.assertIn("/Video",str(self.act("providers",**kw)))
+        r=self.act("connect",**kw)
+        self.assertTrue(r["wizard"])
+        self.assertNotIn("fake",str(r))
+        self.assertEqual(r["target"],"123")
+        before=(Path(self.d.name)/"connection.json").read_bytes()
+        with self.assertRaises(RuntimeError): self.act("connect",**dict(kw,token="bad"))
+        with self.assertRaises(ValueError): self.act("connect",**dict(kw,target="115"))
+        self.assertEqual((Path(self.d.name)/"connection.json").read_bytes(),before)
+        self.assertFalse(self.act("disconnect")["wizard"])
+
+    def test_multi_drive_upgrade(self):
+        self.episodic("[A] 星海 - 01","[B] 星海 - 01")
+        path=Path(self.d.name)/"connection.json"
+        path.write_text(json.dumps(dict(enabled=True,target="115",token="fake",port=str(self.srv.server_port))))
+        data={"transfer":{"targets":{k:{"configured":True,"path":"/Video"} for k in ["115","123"]}}}
+        with patch.object(m,"media_get",return_value=lambda path:data):
+            self.assertEqual(self.act("status")["targets"],["115"])
+            self.assertEqual(self.go(backfill=True)["accepted"],1)
+            self.act("connect",targets=["115","123"])
+            self.assertEqual(self.go(backfill=True)["accepted"],1)
+            self.assertEqual(self.go(backfill=True)["accepted"],0)
+            self.assertEqual([p["provider"] for _,p in self.srv.calls],["115","123"])
+            self.episodic("[A] 星海 - 01","[B] 星海 - 01","[A] 星海 - 02","[B] 星海 - 02")
+            self.assertEqual(self.go(limit=1)["queued"],0)
+            self.assertEqual(self.go()["accepted"],0)
+            self.assertEqual([p["provider"] for _,p in self.srv.calls],["115","123"]*2)
+            self.act("rules",id=self.key,quality="auto",targets=["123"])
+            self.episodic("星海 - 01","星海 - 01","星海 - 02","星海 - 02","星海 - 03")
+            self.assertEqual(self.go()["accepted"],1)
+            self.assertEqual(self.srv.calls[-1][1]["provider"],"123")
+            data["transfer"]["targets"]["123"]["configured"]=False
+            with self.assertRaises(ValueError):self.go()
+            self.assertEqual(len(self.srv.calls),5)
+
+    def test_share_magnet_overlap(self):
+        self.srv.feed=b"<rss><channel><item><title>Show S01E02</title><description>https://115.com/s/example magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</description></item></channel></rss>"
+        self.assertEqual(self.go(shares=["115"],backfill=True)["accepted"],1)
+        self.assertEqual(self.go(shares=["115"],backfill=True,target="123")["accepted"],1)
+        self.assertEqual([p["provider"] for _,p in self.srv.calls],["115","123"])
+        self.assertEqual(self.go(shares=["115"],backfill=True,target="123")["accepted"],0)
+
+    def test_auto_single(self):
+        self.assertEqual(self.go(target="auto",backfill=True)["accepted"],2)
+        self.assertTrue(all(p["provider"]=="123" for _,p in self.srv.calls))
+        with patch.object(m,"drives",return_value=[dict(id="115",ready=True)]):
+            with self.assertRaises(ValueError):self.go(target="auto")
+
+    def test_mikan_poster(self):
+        x={"mikan_hash":"a"*40,"name":"示例","season":1}
+        with patch.object(m,"connected",return_value=False),patch.object(m,"request",return_value=b'<div class="bangumi-poster div-hover" style="background-image: url(/images/Bangumi/202604/ba7e6e5e.jpg?width=400)">'):
+            m.fill_poster(x,{})
+            self.assertEqual(x["poster"],"https://mikanani.me/images/Bangumi/202604/ba7e6e5e.jpg")
+
+    def test_missing_posters(self):
+        self.episodic(*[f"星海{i}(日配版) - 01" for i in range(6)])
+        def get(path):
+            if path in ("/api/proxy_settings","/api/media/inventory/servers"):return {}
+            if "search?" in path:
+                name=m.parse_qs(m.urlsplit(path).query)["q"][0]
+                self.assertNotIn("日配版",name)
+                return {"items":[{"tmdb_id":42,"title":name}]}
+            return {} if "/season/" in path else {"poster_path":"/image.jpg"}
+        with patch.object(m,"media_get",return_value=get):
+            self.go(active=False)
+            self.assertEqual(sum(bool(x.get("poster")) for x in self.act("status")["wall"]),6)
+            self.assertFalse(self.srv.calls)
+
+    def test_unknown_wall(self):
+        self.episodic("[A] 星海 - 01","电影 合集","花絮")
+        s=self.act("scan",id=self.key)
+        self.assertEqual(s["unknownCount"],2)
+        self.assertEqual(s["wallCount"],1)
+        q=self.act("unknown")["items"]
+        k=s["wall"][0]["id"]
+        self.act("unknown",id=q[0]["id"],dest=k)
+        self.act("unknown",id=q[1]["id"],dest="ignore")
+        s=self.act("scan",id=self.key)
+        self.assertEqual(s["unknownCount"],0)
+        self.assertEqual(s["wall"][0]["attached"],["电影 合集"])
+        self.assertEqual(self.act("wall_page",query="A")["wallCount"],1)
+        self.assertEqual(self.act("wall_page",query="无")["wallCount"],0)
+
+    def test_season_group(self):
+        self.episodic("[A] 星海 - 01 2160p","[B] 星海 - 01 1080p")
+        k=self.act("scan",id=self.key)["wall"][0]["id"]
+        self.act("season",id=k,preferred="B",quality="1080")
+        self.assertEqual(self.go(backfill=True)["accepted"],1)
+        self.assertTrue(self.srv.calls[0][1]["link"].endswith("2"))
+
+    def test_auto_fill_cap_and_cancel(self):
+        self.episodic("星海 - 01","星海 - 02","星海 - 03","星海 - 04","星海 合集")
+        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(auto_fill=True,fill_limit="2")["accepted"],4)
+        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+        self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+        self.assertEqual(len(self.srv.calls),4)
+
+    def test_filter_auto(self):
+        self.episodic("[A] 星海 - 01 [繁日][2160P]","[B] 星海 - 01 [简日][1080P]","预告 - 03","[B] 花海 - 02 [生肉]")
+        self.assertEqual(self.go(auto_fill=True)["accepted"],1)
+        self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
+
+    def test_preference_modes(self):
+        self.episodic("[A] 星海 - 01 [繁日][2160P]")
+        self.assertEqual(self.go(backfill=True,mode="strict")["accepted"],0)
+        self.assertEqual(self.go(backfill=True,mode="wait")["accepted"],0)
+        later=m.time.time()+26*3600
+        with patch.object(m.time,"time",return_value=later):
+            self.assertEqual(self.go(backfill=True,mode="wait")["accepted"],1)
+
+    def test_upgrade_only_better(self):
+        self.episodic("星海 - 01 [720P]")
+        self.assertEqual(self.go(backfill=True)["accepted"],1)
+        self.episodic("星海 - 01 [720P]","星海 - 01 [1080P]")
+        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(upgrade=True)["accepted"],1)
+        self.episodic("星海 - 01 [720P]","星海 - 01 [1080P]","星海 - 01 [480P]")
+        self.assertEqual(self.go(upgrade=True)["accepted"],0)
+
+    def test_provider_strategy(self):
+        self.episodic("星海 - 01 [1080P]","星海 - 01 [2160P]")
+        data={"order":["resolution"],"rules":{"resolution":{"enabled":True,"priorities":["2160p","1080p"]}}}
+        env=[dict(key="ENV_115_ORGANIZE_WASH_STRATEGY_JSON",value=json.dumps(data))]
+        with patch.object(m,"media_get",return_value=lambda path:env if path=="/api/env" else {}):
+            self.assertEqual(self.go(auto_fill=True,quality="ttd")["accepted"],1)
+            self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
+
+    def test_inventory_match(self):
+        self.episodic("星海 - 01","星海 - 02","星海 - 03")
+        def get(path):
+            if "/search?" in path:return {"items":[{"tmdb_id":42,"title":"星海","poster_path":"/abc.jpg"}]}
+            if path.endswith("/servers"):return {"servers":[{"id":5}]}
+            if "/works?" in path:return {"items":[{"key":"tv:42","tmdb_id":42}],"inventory_token":["demo"]}
+            if "/gaps?" in path:
+                self.assertIn("season=1",path)
+                self.assertIn("inventory_token",path)
+                return {"present":[1,3],"missing":[2]}
+            return {}
+        with patch.object(m,"media_get",return_value=get):
+            self.assertEqual(self.go(auto_fill=True)["accepted"],1)
+            self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
+            self.assertEqual(self.act("status")["wall"][0]["confirmed"],[1,3])
+
+    def test_proxy_and_redaction(self):
+        params={}
+        with patch.object(m,"media_get",return_value=lambda _:dict(proxy="http://proxy:8080",bot_token="private")):
+            self.assertEqual(m.checked_proxy(params),"http://proxy:8080")
+            self.assertNotIn("private",str(params))
+            self.assertNotIn("private",str(m.probe(params)))
+
+    def test_batch_and_pick(self):
+        self.episodic("[A] 星海 - 01 [720P]","[B] 星海 - 01 [1080P]")
+        sid=self.act("scan",id=self.key)["wall"][0]["id"]
+        self.act("batch",ids=[sid],op="pause")
+        self.assertEqual(self.go(backfill=True)["accepted"],0)
+        self.act("batch",ids=[sid],op="resume")
+        self.act("batch",ids=[sid],op="preferences",quality="1080",subtitle="sc")
+        choices=self.act("versions",id=sid)["items"]
+        self.assertEqual(choices[0]["quality"],"1080")
+        item=next(c for c in choices if c["quality"]=="720")
+        self.assertNotIn("magnet:",str(item))
+        self.act("pick",id=sid,key=item["key"])
+        self.assertEqual(self.go(backfill=True)["accepted"],1)
+        self.assertTrue(self.srv.calls[0][1]["link"].endswith('1'))
+
+    def test_history_source(self):
+        self.episodic("星海 - 03")
+        self.go()
+        st=m.load_state(self.ctx)
+        show=next(iter(st["series"].values()))
+        show.update(mikan_hash="a"*40,bangumi="123")
+        m.save_state(st,self.ctx)
+        orig=m.request
+        def lookup(url,*args,**kw):
+            if url.startswith("https://mikanani.me/RSS/Bangumi?"):
+                return ("<rss><channel><item><title>星海 - 01</title><link>magnet:?xt=urn:btih:"+"a"*40+"</link></item></channel></rss>").encode()
+            return orig(url,*args,**kw)
+        with patch.object(m,"request",lookup):
+            self.assertEqual(self.go(auto_fill=True,metadata=False)["accepted"],2)
+            self.assertEqual(self.act("status")["cards"][0]["count"],1)
+
+    def test_search_no_unlock(self):
+        self.episodic("星海 - 03")
+        self.go()
+        state=m.load_state(self.ctx)
+        next(iter(state["series"].values()))["tmdb"]="9"
+        m.save_state(state,self.ctx)
+        orig=m.request
+        def route(url,*args,**kw):
+            if url.endswith("/resources/plugins"):
+                return dict(sources=[dict(key="plugin:test:rss",available=True),dict(key="plugin:mikan-rss:rss",available=True)])
+            if url.endswith("/resources/search"):
+                self.assertEqual(kw["body"]["sources"],["plugin:test:rss"])
+                row=dict(source="plugin:test:rss",title="星海 - 01",link_type="offline",share_url="magnet:?xt=urn:btih:"+"e"*40)
+                return dict(items=[row,dict(row,title="星海 - 02",resolve_id="paid",share_url="magnet:?xt=urn:btih:"+"f"*40)])
+            return orig(url,*args,**kw)
+        with patch.object(m,"request",route):
+            self.assertEqual(self.go(auto_fill=True,search_fill=True,metadata=False)["accepted"],2)
+        self.assertEqual({body["link"][-1] for _,body in self.srv.calls},{"e","1"})
+
+    def test_no_future_gaps(self):
+        show=dict(name="星海",latest=1,season=1)
+        m.series.apply_match(show,dict(tmdb="2",poster=""),lambda _:dict(episodes=[
+            {"episode_number":2,"air_date":"2020-01-01"},{"episode_number":3,"air_date":"2099-10-10"}]))
+        self.assertEqual(m.series.progress(show,set())["gaps"],[1,2])
+
+    def test_retry_429(self):
+        self.feed(1)
+        orig=m.request
+        def reject(url,*a,**kw):
+            if url.endswith("/resources/offline"):raise m.Rejected("429")
+            return orig(url,*a,**kw)
+        with patch.object(m,"request",reject):
+            with self.assertRaisesRegex(RuntimeError,"下轮重试"):self.go(backfill=True)
+        self.assertEqual(self.go()["accepted"],1)
+        self.assertEqual(self.go()["accepted"],0)
+
+    def test_mikan_same_season(self):
+        self.episodic("[A] 星海 / Star 4th Season - 24 [1080P]","[B] 海洋「星 第4期」Star S04E24 1080p","[C] 星海别名 - 24 [1080P]")
+        url="https://mikanani.me/RSS/Bangumi?bangumiId=3953"
+        orig=m.request
+        def route(u,*a,**kw):
+            return self.srv.feed if u==url else orig(u,*a,**kw)
+        with patch.object(m,"request",route):
+            self.assertEqual(self.go(feeds=url,metadata=False,backfill=True)["accepted"],1)
+            wall=self.act("status")["wall"]
+            self.assertEqual(len(wall),1)
+            self.assertEqual((wall[0]["season"],wall[0]["latest"]),(4,24))
+
+    def personal_setup(self):
+        self.episodic("[A] 星海 - 12 [1080P]")
+        url="https://mikanani.me/RSS/MyBangumi?token=private-example"
+        self.key=m.uid(url)
+        self.ctx["params"].update(feeds=url,metadata=False,inventory=False)
+        original=m.request
+        self.history_ok=True
+        def route(address,*args,**kw):
+            if address==url:
+                return self.srv.feed
+            self.assertNotIn("private-example",address)
+            if address.startswith("https://mikanani.me/Home/Episode/"):
+                if not self.history_ok:raise RuntimeError("offline")
+                return b'<a href="/RSS/Bangumi?bangumiId=4114&subgroupid=615"></a><a href="/Home/PublishGroup/392">Kirara Fantasia</a>'
+            if address.startswith("https://mikanani.me/RSS/"):
+                if not self.history_ok:raise RuntimeError("offline")
+                self.assertTrue(address.endswith("4114&subgroupid=615"))
+                saved=self.srv.feed
+                context=self.ctx
+                self.episodic(*[f"[A] 星海 - {i:02} [1080P]" for i in range(12,0,-1)],"[A] 星海 S02E03","[A] 星海 01-12 合集")
+                raw=self.srv.feed
+                self.srv.feed=saved
+                self.ctx=context
+                self.key=m.uid(url)
+                self.ctx["params"].update(feeds=url,metadata=False,inventory=False)
+                return raw
+            return original(address,*args,**kw)
+        return patch.object(m,"request",route)
+
+    def test_history_read_only_and_restart(self):
+        with self.personal_setup():
+            r=self.act("scan",id=self.key)
+            self.assertEqual(r["cards"][0]["pending"],1)
+            self.assertEqual(r["wall"][0]["available"],[12])
+            self.act("discover",id=self.key)
+            x=self.act("status")["wall"][0]
+            self.assertEqual(x["resources"],12)
+            self.assertEqual(x["available"],list(range(1,13)))
+            self.assertIn("Kirara Fantasia",x["lanes"][0])
+            self.assertNotIn("private-example",str(x))
+            self.assertEqual(self.srv.calls,[])
+            self.ctx["params"]["blacklist"]="1080P"
+            self.assertFalse(self.act("status")["wall"][0]["available"])
+            self.ctx["params"]["blacklist"]=""
+            self.history_ok=False
+            with patch.object(m.time,"time",return_value=m.time.time()+90000):
+                x=self.act("discover",id=self.key)["wall"][0]
+                self.assertEqual((x["found"],x["available"]),(12,[12]))
+            self.feed()
+            x=self.act("scan",id=self.key)["wall"][0]
+            self.assertEqual((x["found"],x["available"]),(12,[]))
+            self.ctx["params"]["auto_fill"]=True
+            self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],0)
+
+    def test_import_seven_plus_two(self):
+        self.episodic(*[f"星海{i} S01E02" for i in range(7)])
+        url="https://mikanani.me/RSS/MyBangumi?token=sample"
+        self.ctx["params"].update(feeds=url,metadata=False,inventory=False)
+        fid=m.uid(url)
+        original=m.request
+        def route(address,*args,**kw):
+            if address==url:return self.srv.feed
+            if "bangumiId=" in address:
+                mid=int(address.split("=")[-1])
+                name={3887:"飙马野郎",4110:"雪女与诅咒戒指"}[mid]
+                return f"<rss><channel><title>Mikan Project - {name}</title><item><title>[A] {name} - 01</title><link>magnet:?xt=urn:btih:{mid:040x}</link></item></channel></rss>".encode()
+            return original(address,*args,**kw)
+        with patch.object(m,"request",route):
+            self.assertEqual(self.act("scan",id=fid)["wallCount"],7)
+            for mid in ("3887","4110","4110"):
+                self.act("import_show",id=fid,mid=mid)
+            self.assertEqual(self.act("scan",id=fid)["wallCount"],9)
+            self.assertEqual(self.act("status")["wallCount"],9)
+            self.assertFalse(self.srv.calls)
+
+    def test_import_then_new_release(self):
+        self.episodic()
+        url="https://mikanani.me/RSS/MyBangumi?token=example"
+        self.ctx["params"].update(feeds=url,auto_fill=False,metadata=False,inventory=False)
+        fid=m.uid(url)
+        original=m.request
+        def route(address,*args,**kw):
+            if address==url:return b"<rss><channel/></rss>"
+            if address.endswith("bangumiId=3887"):
+                return self.srv.feed.replace(b"<channel>","<channel><title>Mikan Project - 星海</title>".encode())
+            return original(address,*args,**kw)
+        def resources(n):
+            rows="".join(f"<item><title>[A] 星海 - {i:02}</title><link>magnet:?xt=urn:btih:{i:040x}</link></item>" for i in range(1,n+1))
+            self.srv.feed=f"<rss><channel>{rows}</channel></rss>".encode()
+        with patch.object(m,"request",route):
+            resources(2)
+            with self.assertRaises(ValueError):self.act("import_show",id=fid,mid="3887&evil")
+            self.assertFalse(self.act("import_show",id=fid,mid="3887")["existing"])
+            self.assertTrue(self.act("import_show",id=fid,mid="3887")["existing"])
+            self.assertEqual(self.act("status")["wall"][0]["feeds"],[fid])
+            resources(3)
+            self.assertEqual(self.act("scan",id=fid)["cards"][0]["pending"],1)
+            self.assertEqual(self.act("discover",id=fid)["wall"][0]["latest"],3)
+            self.assertEqual(self.srv.calls,[])
+            self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],1)
+            self.assertTrue(self.srv.calls[0][1]["link"].endswith("3"))
+            self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],0)
+            self.ctx["params"]["auto_fill"]=True
+            self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],2)
+
+    def test_archived_group_and_backup(self):
+        with self.personal_setup():
+            fid=self.key
+            self.act("scan",id=fid)
+            self.act("discover",id=fid)
+            self.feed()
+            self.act("scan",id=fid)
+            self.assertEqual(self.act("discover",id=fid)["wall"][0]["feeds"],[fid])
+            self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],0)
+            original=m.request
+            def backup(address,*a,**kw):
+                if address.endswith("bangumiId=4114"):
+                    return ("<rss><channel>"+"".join(f"<item><title>[B] 星海 - {i:02} [2160P]</title><link>magnet:?xt=urn:btih:{i+100:040x}</link></item>" for i in (1,13))+"</channel></rss>").encode()
+                return original(address,*a,**kw)
+            with patch.object(m,"request",backup):
+                self.ctx["params"]["auto_fill"]=True
+                self.act("scan",id=fid)
+                for i in range(2):self.act("discover",id=fid)
+                self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],13)
+                self.assertFalse(any(x[1]["link"].endswith("065") for x in self.srv.calls))
+                self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],0)
+
+    def test_manual_submit_and_switch(self):
+        with self.personal_setup():
+            self.act("scan",id=self.key)
+            self.act("discover",id=self.key)
+            def submit():
+                return self.act("submit_scan",id=self.key,confirmed=True)
+            self.ctx["params"]["active"]=False
+            with self.assertRaises(ValueError):self.act("submit_scan",id=self.key)
+            self.assertEqual(submit()["accepted"],0)
+            self.assertFalse(self.act("status")["active"])
+            self.ctx["params"].update(active=True)
+            self.assertEqual(submit()["accepted"],0)
+            self.ctx["params"]["auto_fill"]=True
+            self.assertEqual(submit()["accepted"],12)
+            self.ctx["params"]["auto_fill"]=False
+            self.assertEqual(submit()["accepted"],0)
+            self.ctx["params"]["auto_fill"]=True
+            self.assertEqual(submit()["accepted"],0)
+            self.assertEqual(submit()["accepted"],0)
+            self.assertEqual(submit()["accepted"],0)
+            self.assertEqual(len({r[1]["link"] for r in self.srv.calls}),12)
+
+    def test_focused_submit(self):
+        self.episodic("星海 S01E01","月光 S01E01")
+        row=self.act("scan",id=self.key)["wall"][0]
+        def submit():
+            return self.act("submit_scan",id=self.key,season=row["id"],confirmed=True)
+        self.assertEqual(submit()["accepted"],0)
+        self.episodic("星海 S01E01","月光 S01E01","星海 S01E02","月光 S01E02")
+        self.assertEqual(submit()["accepted"],1)
+        self.assertTrue(self.srv.calls[0][1]["link"].endswith("3"))
+        self.assertEqual(submit()["accepted"],0)
+        self.assertEqual(self.go()["accepted"],0)
+
+    def test_manual_repair_continues(self):
+        with self.personal_setup():
+            self.act("scan",id=self.key)
+            x=self.act("discover",id=self.key)["wall"][0]
+            self.act("repair",id=x["id"])
+            for n in [12,0]:
+                self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],n)
+
+    def test_daily_fill_ceiling(self):
+        self.episodic(*[f"星海 - {n:02}" for n in range(1,23)])
+        self.assertEqual(self.go(auto_fill=True,limit=30,fill_limit="30")["accepted"],22)
+        self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+        with patch.object(m.time,"time",return_value=m.time.time()+86400):
+            self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+
+    def test_lanes_resume(self):
+        with self.personal_setup():
+            self.srv.feed=("<rss><channel>"+"".join(f"<item><title>星海{i} S01E12</title><link>magnet:?xt=urn:btih:{i:040x}</link></item>" for i in range(100))+"</channel></rss>").encode()
+            r=self.act("scan",id=self.key)
+            self.assertEqual(r["cards"][0]["pending"],100)
+            self.history_ok=False
+            self.assertEqual(self.act("discover",id=self.key,brief=True)["pending"],99)
+            self.assertEqual(self.act("status")["cards"][0]["pending"],99)
+
+    def test_one_time_without_schedule(self):
+        self.episodic("星海 - 01")
+        self.ctx["params"].update(active=False,auto_fill=True)
+        self.act("scan",id=self.key)
+        self.assertEqual(self.srv.calls,[])
+        self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],1)
+        self.assertFalse(self.act("status")["active"])
+        self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],0)
+        self.assertTrue(m.defaults()["active"])
+        self.assertFalse(m.defaults()["auto_fill"])
+        self.assertEqual(len(m.manifest()["ui"]["components"][0]["children"]),3)
+
+    def test_pack_only_discovery(self):
+        with self.personal_setup():
+            self.srv.feed=("<rss><channel><item><title>[A] 星海 / Stars [01-12 Fin][1080P]</title><link>magnet:?xt=urn:btih:"+f"{1:040x}"+"</link></item></channel></rss>").encode()
+            x=self.act("scan",id=self.key)["wall"][0]
+            self.assertEqual(x["packs"],["1–12"])
+            self.assertEqual(x["available"],[])
+            x=self.act("discover",id=self.key)["wall"][0]
+            self.assertEqual(x["available"],list(range(1,13)))
+            self.assertEqual(self.srv.calls,[])
+
+    def test_verified_alternate_name(self):
+        self.episodic("[组] 标题甲 / Same English Name [01-02 Fin]")
+        url="https://mikanani.me/RSS/MyBangumi?token=example"
+        self.ctx["params"].update(feeds=url,auto_fill=True)
+        feed=self.srv.feed
+        original=m.request
+        def route(address,*args,**kw):
+            if address==url:return feed
+            if "/Home/Episode/" in address:return b'<a href="/RSS/Bangumi?bangumiId=1&subgroupid=2">'
+            if "/RSS/Bangumi?" in address:
+                items="".join(f"<item><title>{title}</title><link>magnet:?xt=urn:btih:{idx:040x}</link></item>" for idx,title in enumerate([
+                    "[组] 标题乙 / Same English Name [01]","[组] 标题甲 / Same English Name [02]","[组] 别的剧 / Different [01]"],2))
+                return feed.replace(b"</channel>",items.encode()+b"</channel>")
+            return original(address,*args,**kw)
+        with patch.object(m,"request",route):
+            key=m.uid(url)
+            self.act("scan",id=key)
+            r=self.act("discover",id=key)
+            self.assertEqual(r["wallCount"],1)
+            self.assertEqual(r["wall"][0]["resources"],2)
+            self.assertEqual(self.act("submit_scan",id=key,confirmed=True)["accepted"],2)
+            self.assertEqual(self.act("submit_scan",id=key,confirmed=True)["accepted"],0)
+
+    def test_nine_shows(self):
+        self.episodic(*[f"星海{i} S01E02" for i in range(7)],
+            "[桜都字幕组] 不擅交际的未亡人雪女与诅咒戒指 / Yubiwa [01-08 Fin][1080P][简繁内封]",
+            "[桜都字幕组] 飙马野郎 JOJO的奇妙冒险 / Steel Ball Run [01-12 Fin][1080P]")
+        r=self.act("scan",id=self.key)
+        self.assertEqual(r["wallCount"],9)
+        self.assertEqual(r["unknownCount"],0)
+        self.assertEqual(self.go(auto_fill=True,limit=20)["accepted"],7)
+        self.assertFalse(any(m.series.collection(t) for t in ["动画 - 12","动画 [13-02]","动画 [1080-720]"]))
+
+    def test_selected_only(self):
+        self.episodic("星海 S01E01","星海 S01E02","星海 S01E03","月光 S01E02")
+        self.ctx["params"]["auto_fill"]=True
+        show=next(x for x in self.act("scan",id=self.key)["wall"] if x["name"]=="星海")
+        def submit():
+            return self.act("submit_scan",id=self.key,confirmed=True,season=show["id"],episodes=[2])
+        self.assertEqual(submit()["accepted"],1)
+        self.assertEqual(submit()["accepted"],0)
+        self.assertEqual(len(self.srv.calls),1)
+        self.assertTrue(self.srv.calls[0][1]["link"].endswith("2"))
+        self.assertEqual(self.act("task_list",sid=show["id"],episodes=[2])["count"],1)
+        self.assertEqual(self.act("task_list",sid=show["id"],episodes=[1])["count"],0)
+        with self.assertRaises(ValueError):
+            self.act("submit_scan",id=self.key,confirmed=True,episodes=[2])
+
+    def test_episode_management(self):
+        self.episodic("[A] 星海 S01E01 1080P","[B] 星海 S01E01 720P","星海 S01E02")
+        key=self.act("scan",id=self.key)["wall"][0]["id"]
+        def change(op):
+            return self.act("episodes",id=key,op=op,episodes=[1,2])["wall"][0]
+        self.assertEqual(change("owned")["confirmed"],[1,2])
+        self.assertEqual(change("unown")["confirmed"],[])
+        self.assertEqual(change("ignore")["gaps"],[])
+        self.assertEqual(change("restore")["gaps"],[1,2])
+        with self.assertRaises(ValueError):self.act("episodes",id=key,op="owned",episodes=[0])
+        rows=self.act("versions",id=key,ep=1,group="A",quality="1080")
+        self.assertEqual(rows["total"],1)
+        self.assertTrue(rows["items"][0]["recommended"])
+        self.assertEqual(self.srv.calls,[])
+
+    def test_parsing(self):
+        for title,season,ep in [("[组] 星海 / Stars S04 - 19 [1080P]",4,19),("星海S02E08",2,8),
+                                ("星海 第7集",1,7),("[组][星海][09][1080p]",1,9)]:
+            self.assertEqual(m.series.parse(title)[2:],(season,ep))
+        for title in ("星海 01-12 合集","星海 第1-3集","星海 1080p","星海 - 01.5"):
+            self.assertIsNone(m.series.parse(title))
+
+
+if __name__=="__main__":
+    unittest.main()
+
+
