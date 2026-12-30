@@ -3,6 +3,7 @@ from contextlib import closing, redirect_stdout
 import io
 from pathlib import Path
 import hashlib
+import control
 import json
 import re
 import sqlite3
@@ -22,23 +23,50 @@ def stem(name,season,ep,source):
     if not title or not (0<season<=99 and 0<ep<=999):
         raise ValueError("片名或季集不明确")
     specs=[]
-    def add(pattern,value):
-        if re.search(pattern,source,re.I):
-            specs.append(value)
-    q=re.search(r"(?i)(2160|1080|720|480)p?",source)
-    if q:
-        specs.append(q[1]+"p")
-    elif re.search(r"(?i)\b4k\b",source):
-        specs.append("2160p")
-    for pattern,value in [(r"web[ .-]?dl","WEB-DL"),("webrip","WEBRip"),("blu-?ray","BluRay"),
-                          (r"hevc|[hx]\.?265","HEVC"),(r"avc|[hx]\.?264","AVC"),("AV1","AV1"),
-                          ("10[ -]?bit","10bit"),("HDR","HDR"),("AAC","AAC"),("FLAC","FLAC"),
-                          ("CHS|简|簡","CHS"),("CHT|繁","CHT")]:
-        add(pattern,value)
-    group=series.GROUP.match(source)
-    if group and safe(group[1]) and not re.search("新番|1080|2160|720",group[1]):
-        specs.append(safe(group[1])[:24])
+    # 优先取文件中的明确参数。缺项再参考发布标题。
+    sources=source if isinstance(source,tuple) else (source,)
+    families=[
+        r"(?<!\d)(?:4320|2160|1440|1080|720|576|480)[pi]\b|\b[48]k\b",
+        r"\b(?:CR|B-Global|Baha|Netflix|NF|AMZN|DSNP|ATVP|BiliBili)\b",
+        r"\b(?:WEB[ .-]?DL|WEBRip|Blu[ -]?Ray|BDRip|HDTV|UHD)\b",
+        r"\bRemux\b",r"\b(?:HEVC|AVC|AV1|[hx]\.?26[45])\b",
+        r"\b(?:8|10|12)[ -]?bit\b",r"\b(?:DV|DoVi|Dolby[ .-]?Vision)\b",
+        r"\b(?:HDR10\+|HDR10Plus|HDR10|HDR|HLG)",
+        r"\b(?:TrueHD|DTS[ .-]?HD[ .-]?MA|DTS|FLAC|AAC|EAC3|AC3|DDP|Opus)\b",
+        r"\bAtmos\b",r"(?<!\d)[1257]\.[01](?!\d)",r"\b(?:SC_TC|CHS_CHT|CHS|CHT|SC|TC|ENG)\b|简|繁|簡",
+        r"内封|内嵌|外挂|双语",r"\bv[2-9]\b"]
+    aliases={"webdl":"WEB-DL","bluray":"BluRay","4k":"2160p","8k":"4320p","简":"CHS","簡":"CHS","繁":"CHT",
+             "dolbyvision":"DV","dovi":"DV","hdr10plus":"HDR10+","dtshdma":"DTS-HD-MA"}
+    for expr in families:
+        for text in sources:
+            tags=re.findall(expr,text,re.I)
+            if not tags:continue
+            for tag in tags:
+                key=re.sub(r"[ .-]","",tag.lower())
+                value=aliases.get(key,tag)
+                if key.endswith(("bit","p","i")) and key[:1].isdigit():value=key
+                if value.lower() not in [v.lower() for v in specs]:specs.append(value)
+            break
+    for text in sources:
+        group=series.GROUP.match(text)
+        if group and safe(group[1]) and not re.search(r"新番|1080|2160|720|WEB-DL|HEVC",group[1],re.I):
+            specs.append(safe(group[1])[:24])
+            break
     return (f"{title} - S{season:02}E{ep:02} "+".".join(specs)).strip()
+
+
+def contents(c,root):
+    seen=set()
+    for _ in range(6):
+        if root in seen:break
+        seen.add(root)
+        rows=list(listing(c,root))
+        if len(rows)==1 and not rows[0][2]:
+            root=rows[0][0]
+            continue
+        if any(not file for _,_,file in rows):break
+        return rows
+    raise ValueError("目录包含多个分支或层级过深，请核对")
 
 
 def database(context):
@@ -169,7 +197,7 @@ def setup(c,stage,target):
     return dict(stage=src,target=dest,account=account(c),enabled=True)
 
 
-def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid=""):
+def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid="",target_season=None,offset=0):
     with closing(database(context)) as db:
         row=db.execute("SELECT body FROM handoff WHERE id=?",(jid,)).fetchone()
         old=json.loads(row[0]) if row else {}
@@ -178,18 +206,17 @@ def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid=""):
             raise RuntimeError("已有暂存记录，禁止重复提交")
         base=settings["stage"]["id"]
         folder=safe(name)
-        newname=stem(name,season,ep,title)
-        dirs=[k for k,n,file in listing(c,base) if not file and n==folder]
-        if len(dirs)>1:
-            raise ValueError("暂存子目录冲突")
-        parent=dirs[0] if dirs else create(c,base,folder)
-        leaf=f"S{season:02}E{ep:02}-{digest}"
+        newname=stem(name,target_season or season,ep+offset,title)
+        parent=base
+        # 一个任务一个目录。任务 ID 的短摘要只用于目录隔离，完整下载指纹留在账本。
+        suffix=hashlib.sha256(jid.encode()).hexdigest()[:12]
+        leaf=f"{folder[:48]} S{season:02}E{ep:02}-{suffix}"
         if attempt>1:
             leaf+=f"-r{attempt}"
         if any(n==leaf for _,n,_ in listing(c,parent)):
             raise ValueError("已存在同名任务目录，需核对")
         cid=create(c,parent,leaf)
-        t=dict(id=jid,sid=sid,attempt=attempt,settings=settings,cid=cid,parent=parent,hash=digest,stem=newname,ep=ep,season=season)
+        t=dict(id=jid,sid=sid,attempt=attempt,settings=settings,cid=cid,parent=parent,hash=digest,target_season=target_season or season,target_ep=ep+offset,display=name,release=title,stem=newname,ep=ep,season=season)
         put(db,t,"提交待核对")
         checked(c.clouddownload_task_add_url({"url":link,"wp_path_id":cid},timeout=5))
         put(db,t,"下载中")
@@ -197,11 +224,7 @@ def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid=""):
 
 def files(c,t):
     root=t["cid"]
-    items=list(listing(c,root))
-    if len(items)==1 and not items[0][2]:
-        items=list(listing(c,items[0][0]))
-    if any(not file for _,_,file in items):
-        raise ValueError("包含其他子目录，请核对")
+    items=contents(c,root)
     videos=[(k,n) for k,n,file in items if file and Path(n).suffix.lower() in VIDEO]
     if len(videos)!=1:
         raise ValueError("未找到唯一正片或包含多集，请核对")
@@ -222,6 +245,9 @@ def files(c,t):
         raise ValueError("疑似样片或特典，未改名")
     if series.PACK.search(Path(n).stem) or series.collection(Path(n).stem) or (p and (p[3]!=t["ep"] or (p[2]!=1 and p[2]!=t["season"]))):
         raise ValueError("实际文件季集与订阅冲突")
+    t.setdefault("original",{k:v for k,v,file in items if file})
+    if t.get("display") and not t.get("names"):
+        t["stem"]=stem(t["display"],t.get("target_season",t["season"]),t.get("target_ep",t["ep"]),(raw,t.get("release","")))
     mapping={key:t["stem"]+Path(n).suffix}
     for k,v,file in items:
         suffix=Path(v).suffix
@@ -236,11 +262,13 @@ def files(c,t):
     return mapping
 
 
-def advance(c,db,t,completed):
+def advance(c,db,t,completed,verify=None,blocked=lambda:False):
     settings=t["settings"]
     validate(c,settings)
     ids=[k for k,_ in pathof(c,t["cid"])]
-    if ids[-3:]!=[settings["stage"]["id"],t["parent"],t["cid"]]:
+    expected=[settings["stage"]["id"],t["cid"]]
+    if t["parent"]!=expected[0]:expected.insert(1,t["parent"])
+    if ids[-len(expected):]!=expected:
         raise ValueError("任务目录发生变化")
     if t["phase"] in ("下载中","提交待核对","下载待核对"):
         status=completed.get(t["hash"])
@@ -252,6 +280,8 @@ def advance(c,db,t,completed):
             return
         if status!=2:
             t["note"]="等待 115 返回完成记录" if status is None else ""
+            if status is None and list(listing(c,t["cid"])):
+                t["note"]="目录已有文件，115 未返回完成记录，暂缓改名"
             return
         try:
             t["names"]=files(c,t)
@@ -276,14 +306,16 @@ def advance(c,db,t,completed):
             t["note"]="移动结果未确认，请检查 115 或 TTD 记录"
         return
     def current():
-        rows=list(listing(c,t["cid"]))
-        if len(rows)==1 and not rows[0][2]:
-            rows=list(listing(c,rows[0][0]))
+        rows=contents(c,t["cid"])
         return {k:n for k,n,file in rows if file}
     source=current()
     if not set(names)<=source.keys():
         raise ValueError("文件已变化，请核对")
     if t["phase"]=="待改名":
+        if verify and not t.get("prechecked"):
+            verify(t)
+            t["prechecked"]=True
+        if blocked():return
         changes=[(k,v) for k,v in names.items() if source[k]!=v]
         if changes:
             if any(v.casefold() in {s.casefold() for s in source.values()} for _,v in changes):
@@ -295,6 +327,7 @@ def advance(c,db,t,completed):
         put(db,t,"待移交")
     if not names.items()<=current().items():
         raise ValueError("移交前文件名发生变化")
+    if blocked():return
     put(db,t,"移交待核对")
     result=c.fs_move(list(names),dest,timeout=5)
     if isinstance(result,dict) and result.get("state") is False:
@@ -307,14 +340,14 @@ def advance(c,db,t,completed):
         t["note"]="115 已受理移动，目标文件待核对，可能已被 TTD 整理"
 
 
-def poll(c,context,deadline):
+def poll(c,context,deadline,verify=None):
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         completed={}
         needed={t["hash"] for t in tasks if t["phase"] in ("下载中","提交待核对","下载待核对")}
         if any(t["phase"] in ("下载中","提交待核对","下载待核对") for t in tasks):
             page=1
-            while time.monotonic()<deadline:
+            while time.monotonic()<deadline and not control.blocked(context):
                 r=checked(c.clouddownload_task_list(page,timeout=5))
                 for row in r.get("tasks",[]):
                     completed[str(row.get("info_hash","")).lower()]=int(row.get("status",0))
@@ -322,11 +355,11 @@ def poll(c,context,deadline):
                     break
                 page+=1
         for t in tasks:
-            if time.monotonic()>=deadline:
+            if time.monotonic()>=deadline or control.blocked(context):
                 break
             t["note"]=""
             try:
-                advance(c,db,t,completed)
+                advance(c,db,t,completed,verify,lambda:control.blocked(context))
             except (ValueError,RuntimeError) as exc:
                 tb=exc.__traceback__
                 while tb.tb_next:

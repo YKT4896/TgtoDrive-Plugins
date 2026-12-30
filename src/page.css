@@ -233,3 +233,17 @@ button[aria-busy=true]::before{content:"";display:inline-block;border-radius:50%
 @media(prefers-reduced-motion:reduce){button[aria-busy=true]::before{animation:none}}
 .seasonTop small{font-size:13px}
 @media(max-width:480px){.seasonTop small{font-size:12px}}
+
+#controls:not([hidden]){display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+#controls[hidden],#runTools[hidden]{display:none!important}
+#halt{color:#d94b40;border-color:currentColor}
+#stockNote:not(:empty),#moreOptions{font-size:13px;margin:9px 0;overflow-wrap:anywhere}
+#moreOptions summary{cursor:pointer;color:var(--sub)}
+#panelBody select{max-width:100%}
+@media(max-width:640px){#guide{flex-wrap:wrap}#controls:not([hidden]){width:100%;margin:6px 0}#controls button{flex:auto}}
+
+.selectTools{padding:8px 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.selectTools strong{margin-right:auto;font-size:13px}
+.selectTools button{font-size:13px;padding:6px 10px}
+.taskRow details{overflow-wrap:anywhere;font-size:13px;color:var(--sub)}
+.episodeIntro{flex-wrap:wrap;gap:6px}

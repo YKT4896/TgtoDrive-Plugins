@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "mikan-rss",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "name": "RSS追更订阅",
   "timeout": 280,
   "description": "用个人 RSS 免登录追番，也支持通用 RSS 和 Atom。查看每集进度，按需补集，自动转存到所选网盘。",
@@ -15,6 +15,8 @@
     "page_css": "page.css",
     "page_js": "page.js",
     "actions": [
+      "source_batch", "control", "libraries", "verify_stock", "calendar",
+      "account_prepare", "account_login", "account_verify", "account_sync", "account_off",
       "status",
       "preview",
       "add",
@@ -400,11 +402,18 @@
       "type": "switch"
     },
     {
+      "name": "preflight",
+      "label": "移交前严格核对 TTD 识别结果",
+      "type": "switch",
+      "default": false,
+      "help": "仅用于 115 自动改名。需要已匹配 TMDB，预检不明时保留暂存文件。"
+    },
+    {
       "name": "inventory",
       "label": "核对 TTD 已同步的 Emby 库存",
       "default": true,
       "type": "switch",
-      "help": "只读已有库存。只能确认媒体库有无，无法推断某个网盘已有。"
+      "help": "读取 TTD 已同步的 Emby。未核实库存时暂缓自动补旧集。关闭后按插件记录判断，可能重复下载。"
     },
     {
       "name": "search_fill",
@@ -592,6 +601,7 @@
                     "type": "field",
                     "name": "auto_stop"
                   },
+                  {"type": "field", "name": "preflight"},
                   {
                     "type": "field",
                     "name": "inventory"

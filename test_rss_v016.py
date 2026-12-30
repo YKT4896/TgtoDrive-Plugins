@@ -1,0 +1,143 @@
+"""直接使用源码目录和本地模拟数据，无需网盘或容器。"""
+import sys,time,tempfile,unittest,json
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(sys.argv.pop(1) if len(sys.argv)>1 else "src").resolve()))
+import plugin as p, control, staging, series, follow, mikan_account
+
+
+class Verification(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.feed="https://mikanani.me/RSS/MyBangumi?token=example"
+        self.ctx={"data_dir":tmp.name,"params":{"feeds":self.feed,"token":"sample"}}
+        self.show=dict(tmdb="42",season=1,latest=4,name="星海")
+        self.state=dict(history=[],checks={},sources={},series={"s":self.show})
+        self.rows=[dict(id="a",last_sync_at=time.time())]
+
+    def get(self,path):
+        if path.endswith("/servers"):return self.rows
+        if "/works?" in path:return dict(items=[dict(tmdb_id=42,key="tv:42")],inventory_token=["x"])
+        self.assertIn("inventory_token=",path)
+        return dict(present=[1,3],season=1)
+
+    def stock(self,server=""):
+        return follow.inventory(self.get,[self.show],time.monotonic()+5,server)
+
+    def test_unknown_never_zero(self):
+        self.rows=[]
+        self.stock()
+        x=p.wall(self.state,{},self.ctx)[0]
+        self.assertFalse(x["verified"])
+        self.assertEqual(x["gaps"],[])
+
+    def test_multiple(self):
+        self.rows.append(dict(id="b",last_sync_at=time.time()))
+        self.assertIn("选择",self.stock())
+        self.stock("b")
+        self.assertTrue(follow.verified(self.show))
+        self.assertEqual(series.progress(self.show,set())["gaps"],[2,4])
+
+    def test_old_snapshot(self):
+        self.rows[0]["last_sync_at"]-=22000
+        self.stock()
+        self.assertFalse(follow.verified(self.show))
+        self.assertFalse(p.wall(self.state,{},self.ctx)[0]["available"])
+
+    def test_bound_season(self):
+        self.show.update(season=2,target_season=1,offset=-12)
+        self.stock()
+        self.assertEqual(self.show["inventory"],[13,15])
+        self.show["offset"]=0
+        self.assertFalse(follow.verified(self.show))
+
+    def test_mikan_nine(self):
+        fid=p.uid(self.feed)
+        self.state["series"]={}
+        entries={str(i):dict(name="作品"+str(i),poster="") for i in range(1,10)}
+        result=dict(entries=entries,at=time.time(),windows={},total=2)
+        with patch.object(p,"checked_proxy",return_value=""),patch.object(mikan_account,"sync",return_value=result):
+            p.sync_account(self.state,self.ctx["params"],self.ctx,fid)
+        self.assertEqual(len(self.state["series"]),9)
+        with p.closing(p.catalog(self.ctx)) as db:
+            p.snapshot(db,self.feed,[],self.state["series"],{},{},None)
+            self.assertEqual(len(list(p.due_lanes(db,fid,self.state["series"]))),9)
+        p.save_state(self.state,self.ctx)
+        with patch.object(p,"checked_proxy",return_value=""),patch.object(mikan_account,"sync",side_effect=RuntimeError("登录失效")):
+            p.handle_page_action("account_sync",dict(id=fid),self.ctx)
+        self.assertEqual(len(p.load_state(self.ctx)["binding"]["entries"]),9)
+
+    def test_mikan_pages(self):
+        home='<a href="/RSS/MyBangumi?token=example"></a><a data-year="2026" data-season="秋"></a>'
+        cover='<a title="星海" href="/Home/Bangumi/42"></a>'
+        self.assertEqual(mikan_account.tokens(home),{"example"})
+        self.assertEqual(mikan_account.Page(home).seasons,["2026秋"])
+        self.assertEqual(mikan_account.Page(cover).cards,{"42":"星海"})
+
+    def test_source_batch_atomic(self):
+        self.state["sources"]={str(n):dict(url="https://example.org/"+str(n),enabled=True) for n in range(2)}
+        p.save_state(self.state,self.ctx)
+        with self.assertRaises(ValueError):
+            p.handle_page_action("source_batch",dict(ids=["0","gone"],enabled=False),self.ctx)
+        self.assertTrue(p.load_state(self.ctx)["sources"]["0"]["enabled"])
+        p.handle_page_action("source_batch",dict(ids=["0","1"],enabled=False),self.ctx)
+        self.assertFalse(any(v["enabled"] for v in p.load_state(self.ctx)["sources"].values()))
+
+    def test_nested_and_sidecar(self):
+        tree={"root":[("inner","剧名",False)],"inner":[("leaf","video",False)],
+              "leaf":[("1","星海 S01E02 1080p AVC.mkv",True),("2","星海 S01E02 1080p AVC.chs.ass",True)]}
+        t=dict(cid="root",season=1,ep=2,display="星海",target_season=3,target_ep=4)
+        with patch.object(staging,"listing",side_effect=lambda c,k:tree[k]):
+            files=staging.files(None,t)
+            self.assertEqual(files["1"],"星海 - S03E04 1080p.AVC.mkv")
+            self.assertEqual(files["2"],"星海 - S03E04 1080p.AVC.chs.ass")
+            self.assertEqual(t["original"]["1"],tree["leaf"][0][1])
+
+    def test_control(self):
+        def cmd(op):return p.handle_page_action("control",dict(op=op,ids=[p.uid(self.feed)],send=True),self.ctx)
+        cmd("start")
+        with control.exclusive(self.ctx):
+            cmd("pause")
+            self.assertTrue(control.blocked(self.ctx))
+            with self.assertRaises(RuntimeError):
+                with control.exclusive(self.ctx):pass
+        self.assertTrue(cmd("status")["plan"]["send"])
+        self.assertEqual(p.run({},self.ctx)["accepted"],0)
+        cmd("resume")
+        self.assertFalse(control.blocked(self.ctx))
+        cmd("stop")
+        self.assertEqual(p.run({},self.ctx)["accepted"],0)
+        cmd("off")
+        self.assertEqual(p.run({},self.ctx)["accepted"],0)
+
+    def test_names(self):
+        raw="[Nix-Raws] The Prince of Tennis II S03E02 [CR WEB-DL 1080p AVC AAC][SC_TC]"
+        name=staging.stem("新网球王子 (2012)",3,2,(raw,"RSS 720p"))
+        for tag in ("S03E02","CR","WEB-DL","1080p","AVC","AAC","SC_TC","Nix-Raws"):
+            self.assertIn(tag,name)
+        self.assertNotIn("720p",name)
+        title=staging.stem("星海",1,2,"2160p HEVC 10bit DV HDR10+ TrueHD Atmos 7.1")
+        self.assertIn("2160p.HEVC.10bit.DV.HDR10+.TrueHD.Atmos.7.1",title)
+
+    def test_preflight_conflict(self):
+        task=dict(sid="s",season=1,ep=2,names={"1":"星海 S01E02.mkv"},settings={"target":{"path":"/in"}})
+        check=p.preflight(dict(self.ctx["params"],preflight=True),self.state)
+        with patch.object(p,"request",return_value=dict(tmdb_id=42,season=1,episode=3)) as req:
+            self.assertRaises(ValueError,check,task)
+            self.assertTrue(req.call_args.args[0].endswith("/recognize-test"))
+        with patch.object(p,"request",return_value=dict(tmdb_id=42,season=1,episode=2)):
+            check(task)
+
+    def test_fields(self):
+        m=p.manifest()
+        def names(nodes):
+            for c in nodes:
+                if c["type"]=="field":yield c["name"]
+                yield from names(c.get("children",[]))
+        self.assertEqual(sorted(names(m["ui"]["components"])),sorted(x["name"] for x in m["inputs"]))
+        self.assertEqual(len(set(m["sidebar"]["actions"])),len(m["sidebar"]["actions"]))
+        self.assertEqual(m["id"],"mikan-rss")
+        self.assertTrue(len(json.dumps(p.handle_page_action("status",{},self.ctx)))<900000)
+
+if __name__=="__main__":unittest.main()

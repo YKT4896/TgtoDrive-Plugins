@@ -3,7 +3,7 @@ import os, json, tempfile, zipfile, subprocess, sys, re
 d=Path('src')
 p=json.loads((d/'plugin.json').read_text(encoding='utf8'))
 assert re.fullmatch(r'[0-9]\.[0-9]\.[0-9]',p['version'])
-files=['plugin.json','plugin.py','staging.py','reconcile.py','series.py','follow.py','README.md','page.html','page.css','page.js']
+files=['plugin.json','plugin.py','staging.py','reconcile.py','series.py','follow.py','mikan_account.py','control.py','README.md','page.html','page.css','page.js']
 def fields(children):
     for c in children:
         if c['type']=='field':yield c['name']
@@ -22,5 +22,6 @@ with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(name) as z:
     env=os.environ.copy()
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v012.py',tmp],check=True,env=env)
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v013.py',tmp],check=True,env=env)
+    subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v016.py',tmp],check=True,env=env)
     subprocess.run(['node','test_rss_page.cjs',tmp],check=True)
 print(name,Path(name).stat().st_size)

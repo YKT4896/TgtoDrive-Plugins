@@ -12,6 +12,8 @@ await page.evaluate(()=>{
 const s=window.demo={cards:[],history:[],shares:[],target:'none',wall:[]};
 window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',notify(){},openSettings(){window.opened=true},async call(a,p){
  if(a==='status'&&!window.loaded){window.loaded=true;await new Promise(resolve=>window.ready=resolve);throw Error('模拟加载失败')}
+ if(a==='control'&&p.op==='pause'&&!window.wasBusy){window.wasBusy=true;throw Object.assign(Error('busy'),{code:'PLUGIN_BUSY'})}
+ if(a==='control'){s.control={mode:({start:'running',pause:'paused',stop:'stopped'})[p.op]||'idle'};return s.control}
  if(a==='submit_scan'){window.sent=(window.sent||0)+1;return {accepted:1,fills:0,queued:0}}
  if(a==='unknown')return {count:1,items:[{id:'one',source:'来源',title:'测试合集'}],shows:[]};
  if(a==='posters'){window.filled=(window.filled||0)+1;return s}
@@ -25,11 +27,13 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='import_show'){(window.imported??=[]).push(p.mid);return {existing:false}}
  if(a==='versions')return {total:1,items:[{key:'one',group:'A',title:'星海',ep:2,quality:'1080',subtitle:'sc',recommended:true}]};
  if(a==='episodes')window.marked=p.episodes;
+ if(a==='task_list'&&window.many)return {count:32,issues:1,rows:Array.from({length:p.offset?2:30},(_,i)=>({id:'job'+(p.offset+i),sid:'show',title:'星海 '+(p.offset+i),phase:i?'已移交':'下载失败',issue:!i}))};
  if(a==='task_list')return {count:1,issues:1,rows:[{id:'demo',sid:'show',title:'星海 S01E02',phase:'下载失败',issue:true}]};
  if(a==='task_change'){window.changed=p.op;return s}
  if(a==='providers')return {drives:[{id:'123',path:'/Video',ready:true},{id:'115',ready:false}]};
  if(a==='connect'){s.wizard=true;s.connected=true;s.targets=p.targets;s.target=p.targets[0]}
  if(a==='scan'){
+ if(window.freeze)await new Promise(resolve=>window.thaw=resolve);
  s.wall=[{id:'show',name:'星海',season:1,latest:3,sent:[1],gaps:[2,3],available:[2]}];
  s.history=[{time:'今天',text:'模拟检查',sent:[],errors:[],count:1}]
  }
@@ -56,7 +60,7 @@ assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
 await click('保存位置');await click('打开设置');
 await page.evaluate(()=>window.demo.connected=true);await click('刷新状态');await click('保存位置');
 assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
-await click('保存设置');await page.locator('#locations').getByText(/Video/).waitFor();
+await click('保存设置');await page.locator('#moreOptions summary').click();await page.locator('#locations').getByText(/Video/).waitFor();
 await click('＋ 添加第一个订阅');await page.fill('#url','https://example.org/rss');await click('测试此链接');
 await page.locator('#single').getByText('已读取订阅').waitFor();
 await click('预览内容');await click('确认添加');await page.locator('.cover').first().waitFor();await click('我的订阅');
@@ -110,7 +114,16 @@ assert(!await page.evaluate(()=>window.sent));
 const [send,scan]=await Promise.all(['#sendNow','#all'].map(sel=>page.locator(sel).boundingBox()));
 assert(send.x+send.width<=scan.x && Math.abs(send.y-scan.y)<12);
 await page.evaluate(()=>window.demo.active=false);
-await click('立即检查并转存');await page.waitForFunction(()=>window.sent===1);
+await page.evaluate(()=>window.freeze=true);
+await click('立即检查并转存');await page.waitForFunction(()=>window.thaw);
+await click('暂停');await page.evaluate(()=>{window.freeze=false;window.thaw()});
+await click('继续');await page.waitForFunction(()=>window.sent===1);
+await page.waitForFunction(()=>document.querySelector('#controls').hidden);
+await page.evaluate(()=>{window.freeze=true;window.thaw=null});
+await click('立即检查并转存');await page.waitForFunction(()=>window.thaw);
+await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;window.thaw()});
+await page.waitForFunction(()=>!document.querySelector('#all').disabled);
+assert.strictEqual(await page.evaluate(()=>window.sent),1);
 assert(await page.evaluate(()=>!window.demo.active));
 await page.evaluate(()=>{window.demo.cards[0].personal=true});
 await click('刷新状态');await click('我的订阅');await click('导入已有订阅');
@@ -121,6 +134,14 @@ await page.locator('#panelClose').click();assert.strictEqual(await page.locator(
 await click('保存位置');await click('115 自动改名 · 设置');
 await click('保存并开启自动改名');assert((await page.textContent('#panelError')).includes('监控'));
 await page.locator('#panelBody input[type=checkbox]').check();await click('保存并开启自动改名');
+await page.evaluate(()=>window.many=true);
+await click('任务中心');await click('全选本页');
+assert.strictEqual(await page.locator('.taskRow input:checked').count(),30);
+await click('反选本页');assert.strictEqual(await page.locator('.taskRow input:checked').count(),0);
+await click('全选筛选结果');await click('下一页');await page.getByText('已选 32 / 32',{exact:true}).waitFor();
+await click('清空选择');await click('只选失败');
+assert.strictEqual(await page.locator('.taskRow input:checked').count(),1);
+await page.locator('#panelClose').click();await page.evaluate(()=>window.many=false);
 await click('任务中心');await page.getByText('下载失败',{exact:true}).waitFor();
 await page.locator('#panelBody input[type=checkbox]').check();await click('换源补集');
 assert(!await page.evaluate(()=>window.changed));await click('换源补集');

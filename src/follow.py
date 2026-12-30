@@ -144,59 +144,103 @@ def strategies(get):
     return found
 
 
-def inventory(get,shows,deadline):
-    # 仅采用有唯一 TMDB 标识、季号和完整集号的已有库存。
+def servers(get):
+    data=get("/api/media/inventory/servers")
+    rows=data if isinstance(data,list) else data.get("servers",data.get("items",[]))
+    return [r for r in rows if isinstance(r,dict) and re.fullmatch(r"[\w-]+",str(r.get("id") or r.get("server_id") or ""))]
+
+
+def server_id(row):
+    return str(row.get("id") or row.get("server_id"))
+
+
+def synced(row):
+    from datetime import datetime,timezone,timedelta
+    info=row.get("last_successful_sync") or row.get("last_sync") or {}
+    if not isinstance(info,dict):
+        info={"finished_at":info}
+    for value in (row.get("last_success_at"),row.get("last_successful_sync_at"),row.get("last_sync_at"),
+                  row.get("last_synced_at"),row.get("synced_at"),info.get("finished_at"),info.get("completed_at")):
+        if not value:continue
+        try:
+            if str(value).replace(".","",1).isdigit():
+                ts=float(value)
+                return ts/1000 if ts>1e12 else ts
+            dt=datetime.fromisoformat(str(value))
+            return (dt if dt.tzinfo else dt.replace(tzinfo=timezone(timedelta(hours=8)))).timestamp()
+        except (ValueError,OverflowError,OSError):
+            continue
+    return 0
+
+
+def identity(show):
+    return [str(show.get("tmdb")),show.get("target_season",show.get("season")),show.get("offset",0)]
+
+
+def verified(show):
+    now=time.time()
+    return (show.get("stock_ok") is True and 0<=now-show.get("inventory_time",0)<21600
+            and 0<=now-show.get("synced",0)<21600
+            and show.get("stock_key")==identity(show))
+
+
+def inventory(get,shows,deadline,selected=""):
+    # 只采纳同一服务器、同一索引版本的明确季集。读取失败保留去重依据，禁止据此补旧集。
+    for x in shows:
+        x["stock_ok"]=False
     try:
-        data=get("/api/media/inventory/servers")
-        servers=data if isinstance(data,list) else data.get("servers",data.get("items",[]))
+        choices=servers(get)
+        if not choices:return "请在 TTD 影视库存连接 Emby"
+        if selected:choices=[r for r in choices if server_id(r)==selected]
+        if len(choices)!=1:return "请选择要核对的 Emby 服务器"
+        server=choices[0]
+        sid=server_id(server)
+        ts=synced(server)
+        if server.get("indexing"):return "Emby 库存同步中"
+        root="/api/media/inventory/servers/"+quote(sid,safe="")
         targets={}
-        for show in shows:
-            if show.get("tmdb") and not show.get("alias"):
-                targets.setdefault(str(show["tmdb"]),[]).append(show)
-        if not targets:
-            return "等待匹配片名"
-        if not servers:
-            return "无可用库存"
-        matched=0
-        for server in servers:
-            sid=server.get("id") or server.get("server_id")
-            if not sid or not re.fullmatch(r"[\w-]+",str(sid)):
-                continue
-            root="/api/media/inventory/servers/"+quote(str(sid),safe="")
-            page=1
-            while time.monotonic()<deadline and page<=50:
-                result=get(root+"/works?"+urlencode(dict(page=page,page_size=100)))
-                if result.get("indexing"):
-                    return "库存正在索引"
-                rows=result.get("items",[])
-                for row in rows:
-                    tid=str(row.get("tmdb_id",""))
-                    if tid not in targets or not row.get("key") or row.get("type")=="movie" or row.get("status")=="conflict":
-                        continue
-                    for show in targets[tid]:
-                        if time.monotonic()>=deadline:
-                            return "已核对部分库存"
-                        args=dict(key=row["key"],season=show["season"])
-                        if isinstance(result.get("inventory_token"),list):
-                            args["inventory_token"]=json.dumps(result["inventory_token"])
-                        gaps=get(root+"/gaps?"+urlencode(args))
-                        present=gaps.get("present")
-                        if not isinstance(present,list) or str(gaps.get("season",show["season"]))!=str(show["season"]):
-                            continue
-                        if not all(str(n).isdigit() and 1<=int(n)<=999 for n in present):
-                            continue
-                        if show.get("_fresh") is not True:
-                            show["inventory"]=[]
-                        show["_fresh"]=True
-                        show["inventory"]=sorted(set(show["inventory"])|set(map(int,present)))
-                        show["inventory_time"]=time.time()
-                        matched+=1
-                if not rows or page>=int((result.get("pagination") or {}).get("pages") or result.get("pages") or (page+1 if len(rows)>=100 else page)):
-                    break
-                page+=1
-        return "库存命中 "+str(matched)+" 季" if matched else "库存未匹配"
-    except ERRORS:
-        return "库存暂不可用"
-    finally:
         for x in shows:
-            x.pop("_fresh",None)
+            if x.get("stock_server")!=sid:
+                x.pop("inventory",None)
+                x.pop("inventory_time",None)
+            if x.get("tmdb") and not x.get("alias"):
+                targets.setdefault(str(x["tmdb"]),[]).append(x)
+        if not targets:return "等待匹配番剧"
+        hits={}
+        token=None
+        for page in range(1,501):
+            if time.monotonic()>=deadline:return "库存未查完，已暂停补旧集"
+            result=get(root+"/works?"+urlencode(dict(page=page,page_size=100)))
+            if result.get("indexing"):return "Emby 库存同步中"
+            if page==1:token=result.get("inventory_token")
+            if result.get("inventory_token")!=token:return "库存已变化，请重新核对"
+            rows=result["items"]
+            for row in rows:
+                tid=str(row.get("tmdb_id",""))
+                if tid not in targets or not row.get("key") or row.get("type")=="movie":continue
+                if tid in hits or row.get("status")=="conflict":hits[tid]=None
+                else:hits[tid]=row["key"]
+            pages=(result.get("pagination") or {}).get("pages") or result.get("pages")
+            if (pages and page>=int(pages)) or (not pages and len(rows)<100):break
+        else:return "库存过大，未完成核对"
+        matched=0
+        fresh=0<=time.time()-ts<21600
+        for tid,group in targets.items():
+            if not hits.get(tid):continue
+            for x in group:
+                if time.monotonic()>=deadline:return "仅核对部分库存"
+                args=dict(key=hits[tid],season=x.get("target_season",x["season"]))
+                if isinstance(token,list):args["inventory_token"]=json.dumps(token)
+                gaps=get(root+"/gaps?"+urlencode(args))
+                present=gaps.get("present")
+                if gaps.get("error") or gaps.get("code")=="SELECTION_CHANGED" or gaps.get("inventory_token",token)!=token:
+                    return "库存已变化，请重新核对"
+                if not isinstance(present,list) or not present or str(gaps.get("season",args["season"]))!=str(args["season"]):continue
+                if not all(str(n).isdigit() and 1<=int(n)<=999 for n in present):continue
+                x.update(stock_server=sid,stock_key=identity(x),synced=ts,stock_ok=fresh,
+                         inventory=sorted({int(n)-x.get("offset",0) for n in present if 1<=int(n)-x.get("offset",0)<=999}),inventory_time=time.time())
+                matched+=1
+        if not fresh:return "库存过期或同步时间未知，请在 TTD 同步 Emby"
+        return f"Emby 已核对 {matched} 季" if matched else "未匹配到库存，请核对番剧和季号"
+    except ERRORS+(OSError,):
+        return "库存暂不可用，已暂停自动补旧集"

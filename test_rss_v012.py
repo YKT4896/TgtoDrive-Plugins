@@ -86,6 +86,17 @@ class New(unittest.TestCase):
         self.assertEqual(self.disk.items[new][0],self.disk.items[folder][0])
         self.assertNotEqual(new,folder)
 
+    def test_previous_two_level_stage(self):
+        folder=self.seed()
+        self.disk.items["999"]=[self.disk.items[folder][0],"星海",False]
+        self.disk.items[folder][0]="999"
+        with p.closing(s.database(self.ctx)) as db:
+            task=__import__("json").loads(db.execute("SELECT body FROM handoff").fetchone()[0])
+            task.update(parent="999")
+            for k in ("display","target_season","target_ep","release"):task.pop(k,None)
+            s.put(db,task,"下载中")
+        self.assertEqual(self.poll()[1],"已移交")
+
     def test_conflict(self):
         self.seed()
         self.disk.items["200"]=["1","星海 - S01E01 1080p.mkv",True]
@@ -138,7 +149,7 @@ class New(unittest.TestCase):
             self.disk.items["123"]=[self.disk.downloads[0]["wp_path_id"],"Kurumi [12].mkv",True]
             self.assertEqual(self.poll()[1],"已移交")
             self.assertEqual(self.disk.items["123"][0],"1")
-            self.assertEqual(s.browse(self.disk,"2")["folders"][0][1],"Kurumi")
+            self.assertRegex(s.browse(self.disk,"2")["folders"][0][1],r"^Kurumi S01E12-[0-9a-f]{12}$")
 
     def test_large_batch(self):
         doc=("<rss><channel>"+"".join(f"<item><title>Star S01E{i:02}</title><link>magnet:?xt=urn:btih:{i:040x}</link></item>" for i in range(1,109))+"</channel></rss>").encode()
@@ -168,8 +179,8 @@ class New(unittest.TestCase):
                 self.assertEqual(view["cards"][0]["pending"],1)
         self.assertNotIn("account",p.load_state(self.ctx))
 
-    def test_no_credentials(self):
-        self.assertFalse(any(a.startswith("account_") for a in p.manifest()["sidebar"]["actions"]))
+    def test_optional_credentials(self):
+        self.assertIn("account_off",p.manifest()["sidebar"]["actions"])
         self.assertEqual(p.manifest()["author"],"一颗糖")
         self.assertEqual(p.interval({}),6)
         self.assertEqual(p.interval(dict(interval="12")),12)

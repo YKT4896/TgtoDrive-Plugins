@@ -8,14 +8,18 @@
 
 ## 开发与验证
 
-使用 Python 3.13、Node.js、Playwright 和 Chrome。确保 Node.js 可以加载 playwright。在仓库根目录执行以下命令。
+使用 Python 3.13、Node.js、Playwright 和 Chrome。确保 Node.js 可以加载 playwright。在仓库根目录直接运行源码测试，参数 src 指向插件目录。
 
 ~~~sh
-python -B -X utf8 build_rss_zip.py
+python -B -X utf8 test_rss_zip.py src
+python -B -X utf8 test_rss_v012.py src
+python -B -X utf8 test_rss_v013.py src
+python -B -X utf8 test_rss_v016.py src
+node test_rss_page.cjs src
 node test_mikan_export.cjs
 ~~~
 
-构建脚本从 src 按清单打包到 dist，解压后运行 Python 测试和页面测试。仅在全部通过后交付。
+明确要求打包后才运行 build_rss_zip.py。构建脚本从 src 按清单打包到 dist，解压后运行 Python 测试和页面测试。仅在全部通过后交付。
 
 ## 版本与回退
 

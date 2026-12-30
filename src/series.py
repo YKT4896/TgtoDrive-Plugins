@@ -140,7 +140,7 @@ def progress(show, sent):
         end = total or end
     gaps = sorted(set(range(1,end+1))-have-set(show.get("ignored",[])))
     complete = bool(total and set(range(1,total+1)) <= have)
-    stopped = show.get("stop",False) or (show.get("auto",True) and show.get("auto_stop",True) and complete)
+    stopped = show.get("stop",False) or show.get("unfollowed",False) or (show.get("auto",True) and show.get("auto_stop",True) and complete)
     return dict(gaps=gaps, sent=sorted(sent), confirmed=sorted(have), complete=complete, stopped=stopped)
 
 
@@ -168,8 +168,12 @@ def search(get, name):
 
 
 def apply_match(show, item, get):
+    if item.get("title"):
+        show.update(tmdb_title=item["title"],year=item.get("year",""))
     show.update(tmdb=item["tmdb"],poster=item["poster"])
-    data = get(f"/api/media/details/tmdb/tv/{item['tmdb']}/season/{show['season']}")
+    season=show.get("target_season",show["season"])
+    offset=show.get("offset",0)
+    data = get(f"/api/media/details/tmdb/tv/{item['tmdb']}/season/{season}")
     if not isinstance(data,dict):
         return
     episodes = data.get("episodes") or []
@@ -179,11 +183,14 @@ def apply_match(show, item, get):
     aired=[int(e["episode_number"]) for e in episodes if isinstance(e,dict)
            and str(e.get("episode_number","")).isdigit() and 0<int(e["episode_number"])<=999
            and re.fullmatch(r"\d{4}-\d{2}-\d{2}",str(e.get("air_date",""))) and str(e["air_date"])<=today]
+    future=sorted((e["air_date"],int(e["episode_number"])) for e in episodes if isinstance(e,dict)
+                  and str(e.get("episode_number","")).isdigit() and re.fullmatch(r"\d{4}-\d{2}-\d{2}",str(e.get("air_date",""))) and e["air_date"]>today)
+    show["next_air"]=next(([date,num-offset] for date,num in future if num>offset),[])
     if aired:
-        show["aired"]=max(aired)
+        show["aired"]=max(0,max(aired)-offset)
     total = data.get("episode_count") or (len(numbers) if numbers and max(numbers)==len(numbers) else 0)
     if str(total).isdigit() and 0<int(total)<=999 and not show.get("manual_total"):
-        show.update(total=int(total))
+        show.update(total=max(0,int(total)-offset))
     show["poster"] = poster_url(data.get("poster_path")) or poster_url(data.get("poster_url")) or item["poster"]
 
 

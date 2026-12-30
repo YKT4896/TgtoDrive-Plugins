@@ -93,7 +93,7 @@ class Recovery(unittest.TestCase):
     def test_missing_twice(self):
         self.submit();self.file()
         self.assertEqual(self.check()["downloaded"],[1])
-        self.assertEqual(self.check()["library"],[1])
+        self.assertEqual(self.check()["organized"],[1])
         self.area=7
         del self.c.items["100"]
         self.assertEqual(self.check()["library"],[])

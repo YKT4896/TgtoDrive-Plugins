@@ -85,7 +85,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.5")
+        self.assertEqual(manifest["version"],"0.1.6")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -333,6 +333,7 @@ class Test(unittest.TestCase):
 
     def test_gap_repair(self):
         self.episodic("[A] 星海 - 01 [1080P]","[A] 星海 - 02 [1080P]","[A] 星海 - 03 [1080P]")
+        self.ctx["params"]["inventory"]=False
         self.go()
         key=self.act("status")["wall"][0]["id"]
         x=self.act("season",id=key,owned="1,3",total="4",ended=True,auto=True)["wall"][0]
@@ -459,15 +460,15 @@ class Test(unittest.TestCase):
     def test_auto_fill_cap_and_cancel(self):
         self.episodic("星海 - 01","星海 - 02","星海 - 03","星海 - 04","星海 合集")
         self.assertEqual(self.go()["accepted"],0)
-        self.assertEqual(self.go(auto_fill=True,fill_limit="2")["accepted"],4)
+        self.assertEqual(self.go(auto_fill=True,inventory=False,fill_limit="2")["accepted"],4)
         self.assertEqual(self.go()["accepted"],0)
-        self.assertEqual(self.go(auto_fill=True)["accepted"],0)
-        self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+        self.assertEqual(self.go(auto_fill=True,inventory=False)["accepted"],0)
+        self.assertEqual(self.go(auto_fill=True,inventory=False)["accepted"],0)
         self.assertEqual(len(self.srv.calls),4)
 
     def test_filter_auto(self):
         self.episodic("[A] 星海 - 01 [繁日][2160P]","[B] 星海 - 01 [简日][1080P]","预告 - 03","[B] 花海 - 02 [生肉]")
-        self.assertEqual(self.go(auto_fill=True)["accepted"],1)
+        self.assertEqual(self.go(auto_fill=True,inventory=False)["accepted"],1)
         self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
 
     def test_preference_modes(self):
@@ -492,14 +493,38 @@ class Test(unittest.TestCase):
         data={"order":["resolution"],"rules":{"resolution":{"enabled":True,"priorities":["2160p","1080p"]}}}
         env=[dict(key="ENV_115_ORGANIZE_WASH_STRATEGY_JSON",value=json.dumps(data))]
         with patch.object(m,"media_get",return_value=lambda path:env if path=="/api/env" else {}):
-            self.assertEqual(self.go(auto_fill=True,quality="ttd")["accepted"],1)
+            self.assertEqual(self.go(auto_fill=True,inventory=False,quality="ttd")["accepted"],1)
             self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
+
+    def test_page_control_limits_dispatch(self):
+        self.episodic("星海 S01E01","星海 S01E02","星海 S01E03")
+        self.ctx["params"].update(inventory=False,auto_fill=True)
+        self.act("control",op="start",ids=[self.key],send=True)
+        self.act("scan",id=self.key)
+        self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],1)
+        self.act("control",op="pause")
+        self.assertIn("problem",self.act("submit_scan",id=self.key,confirmed=True))
+        self.act("control",op="resume")
+        self.act("control",op="start",ids=[self.key],send=True)
+        self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],1)
+        self.assertEqual(len(self.srv.calls),2)
+        self.assertNotEqual(self.srv.calls[0][1]["link"],self.srv.calls[1][1]["link"])
+
+    def test_inventory_unknown_defers_history(self):
+        self.episodic("星海 - 01","星海 - 02")
+        with patch.object(m,"media_get",return_value=lambda path:{}):
+            self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+            self.assertEqual(self.act("status")["wall"][0]["available"],[])
+            self.episodic("星海 - 01","星海 - 02","星海 - 03")
+            self.assertEqual(self.go(auto_fill=True)["accepted"],1)
+            self.assertTrue(self.srv.calls[0][1]["link"].endswith("3"))
 
     def test_inventory_match(self):
         self.episodic("星海 - 01","星海 - 02","星海 - 03")
+        self.ctx["params"]["inventory"]=True
         def get(path):
             if "/search?" in path:return {"items":[{"tmdb_id":42,"title":"星海","poster_path":"/abc.jpg"}]}
-            if path.endswith("/servers"):return {"servers":[{"id":5}]}
+            if path.endswith("/servers"):return {"servers":[{"id":5,"last_sync_at":__import__("time").time()}]}
             if "/works?" in path:return {"items":[{"key":"tv:42","tmdb_id":42}],"inventory_token":["demo"]}
             if "/gaps?" in path:
                 self.assertIn("season=1",path)
@@ -507,7 +532,7 @@ class Test(unittest.TestCase):
                 return {"present":[1,3],"missing":[2]}
             return {}
         with patch.object(m,"media_get",return_value=get):
-            self.assertEqual(self.go(auto_fill=True)["accepted"],1)
+            self.assertEqual(self.go(auto_fill=True,inventory=True)["accepted"],1)
             self.assertTrue(self.srv.calls[0][1]["link"].endswith('2'))
             self.assertEqual(self.act("status")["wall"][0]["confirmed"],[1,3])
 
@@ -546,7 +571,7 @@ class Test(unittest.TestCase):
                 return ("<rss><channel><item><title>星海 - 01</title><link>magnet:?xt=urn:btih:"+"a"*40+"</link></item></channel></rss>").encode()
             return orig(url,*args,**kw)
         with patch.object(m,"request",lookup):
-            self.assertEqual(self.go(auto_fill=True,metadata=False)["accepted"],2)
+            self.assertEqual(self.go(auto_fill=True,inventory=False,metadata=False)["accepted"],2)
             self.assertEqual(self.act("status")["cards"][0]["count"],1)
 
     def test_search_no_unlock(self):
@@ -565,7 +590,7 @@ class Test(unittest.TestCase):
                 return dict(items=[row,dict(row,title="星海 - 02",resolve_id="paid",share_url="magnet:?xt=urn:btih:"+"f"*40)])
             return orig(url,*args,**kw)
         with patch.object(m,"request",route):
-            self.assertEqual(self.go(auto_fill=True,search_fill=True,metadata=False)["accepted"],2)
+            self.assertEqual(self.go(auto_fill=True,inventory=False,search_fill=True,metadata=False)["accepted"],2)
         self.assertEqual({body["link"][-1] for _,body in self.srv.calls},{"e","1"})
 
     def test_no_future_gaps(self):
@@ -768,10 +793,10 @@ class Test(unittest.TestCase):
 
     def test_daily_fill_ceiling(self):
         self.episodic(*[f"星海 - {n:02}" for n in range(1,23)])
-        self.assertEqual(self.go(auto_fill=True,limit=30,fill_limit="30")["accepted"],22)
-        self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+        self.assertEqual(self.go(auto_fill=True,inventory=False,limit=30,fill_limit="30")["accepted"],22)
+        self.assertEqual(self.go(auto_fill=True,inventory=False)["accepted"],0)
         with patch.object(m.time,"time",return_value=m.time.time()+86400):
-            self.assertEqual(self.go(auto_fill=True)["accepted"],0)
+            self.assertEqual(self.go(auto_fill=True,inventory=False)["accepted"],0)
 
     def test_lanes_resume(self):
         with self.personal_setup():
@@ -784,7 +809,7 @@ class Test(unittest.TestCase):
 
     def test_one_time_without_schedule(self):
         self.episodic("星海 - 01")
-        self.ctx["params"].update(active=False,auto_fill=True)
+        self.ctx["params"].update(active=False,auto_fill=True,inventory=False)
         self.act("scan",id=self.key)
         self.assertEqual(self.srv.calls,[])
         self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True)["accepted"],1)
@@ -807,7 +832,7 @@ class Test(unittest.TestCase):
     def test_verified_alternate_name(self):
         self.episodic("[组] 标题甲 / Same English Name [01-02 Fin]")
         url="https://mikanani.me/RSS/MyBangumi?token=example"
-        self.ctx["params"].update(feeds=url,auto_fill=True)
+        self.ctx["params"].update(feeds=url,auto_fill=True,inventory=False)
         feed=self.srv.feed
         original=m.request
         def route(address,*args,**kw):
@@ -834,11 +859,12 @@ class Test(unittest.TestCase):
         r=self.act("scan",id=self.key)
         self.assertEqual(r["wallCount"],9)
         self.assertEqual(r["unknownCount"],0)
-        self.assertEqual(self.go(auto_fill=True,limit=20)["accepted"],7)
+        self.assertEqual(self.go(auto_fill=True,inventory=False,limit=20)["accepted"],7)
         self.assertFalse(any(m.series.collection(t) for t in ["动画 - 12","动画 [13-02]","动画 [1080-720]"]))
 
     def test_selected_only(self):
         self.episodic("星海 S01E01","星海 S01E02","星海 S01E03","月光 S01E02")
+        self.ctx["params"]["inventory"]=False
         self.ctx["params"]["auto_fill"]=True
         show=next(x for x in self.act("scan",id=self.key)["wall"] if x["name"]=="星海")
         def submit():
@@ -854,6 +880,7 @@ class Test(unittest.TestCase):
 
     def test_episode_management(self):
         self.episodic("[A] 星海 S01E01 1080P","[B] 星海 S01E01 720P","星海 S01E02")
+        self.ctx["params"]["inventory"]=False
         key=self.act("scan",id=self.key)["wall"][0]["id"]
         def change(op):
             return self.act("episodes",id=key,op=op,episodes=[1,2])["wall"][0]
