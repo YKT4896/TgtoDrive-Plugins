@@ -21,6 +21,17 @@ def video(t):
     return ids[0] if len(ids)==1 else None
 
 
+def history_rows(data,source):
+    if isinstance(data,dict):
+        if data.get("source",source)!=source:raise ValueError("记录来源不符")
+        data=data.get("source_data",data)
+        if isinstance(data,dict) and not data.get("error") and data.get("source",source)==source:
+            data=data.get("records",data.get("items"))
+    if not isinstance(data,list) or not all(isinstance(x,dict) for x in data):
+        raise ValueError("历史记录暂不可读")
+    return [x for x in data if x.get("source",source)==source]
+
+
 def pick_history(get,t,fid):
     # 只接受相同来源、相同文件 ID 的整理记录。同名无法证明归属。
     if not get:
@@ -35,14 +46,19 @@ def pick_history(get,t,fid):
         row=max(rows,key=lambda r:int(r["id"]))
         if int(row["id"])<int(t.get("record",0)):
             return None
-        if row.get("status")=="success" and row.get("target_path"):
+        status=row.get("status_category") or row.get("status")
+        if status in ("completed","success") and row.get("target_path"):
+            for field,key in (("season_num","season"),("episode_num","ep")):
+                expected=t.get("target_"+key,t.get(key))
+                if expected and row.get(field) not in (None,"") and str(row[field])!=str(expected):
+                    return "conflict"
             t.update(record=str(row["id"]),last_result="success")
             return "success"
-        if row.get("status") in ("unrecognized","failed","error"):
+        if status in ("unrecognized","failed","error"):
             t.update(record=str(row["id"]),last_result="failed")
             return "failed"
     data=get("/api/organize-history?"+urlencode(dict(source="115网盘",keyword=t["names"][fid],page=1,limit=50)))
-    return match(data["source_data"]["records"])
+    return match(history_rows(data,"115网盘"))
 
 
 def inspect_file(c,t,get,now):
@@ -75,6 +91,8 @@ def inspect_file(c,t,get,now):
         return
     if result=="success":
         t.update(phase="已入库",verified=now)
+    elif result=="conflict":
+        t.update(phase="整理失败",note="TTD 整理季集与任务不符，请核对文件")
     elif result=="failed":
         t.update(phase="整理失败",note="TTD 未识别或整理失败，文件仍在网盘，请核对原文件")
     elif t["phase"]=="移交待核对":
@@ -153,11 +171,17 @@ def tasks(context,ids=None):
         return {key:json.loads(body) for key,body in rows}
 
 
-def sync_failures(context,known=None):
-    failed=[(t["id"],) for t in (known if known is not None else tasks(context)).values() if t["phase"] in FAILED]
-    if failed and jobs_path(context).exists():
-        with closing(sqlite3.connect(jobs_path(context))) as db,db:
-            db.executemany("UPDATE jobs SET status='failed',ticket=NULL WHERE id=? AND status IN ('done','hold')",failed)
+def sync_jobs(context,known=None):
+    if not jobs_path(context).exists():return
+    ledger=known if known is not None else tasks(context)
+    if not ledger:return
+    with closing(sqlite3.connect(jobs_path(context))) as db,db:
+        failed=[(k,) for k,t in ledger.items() if t["phase"] in FAILED]
+        db.executemany("UPDATE jobs SET status='failed',ticket=NULL WHERE id=? AND status IN ('done','hold')",failed)
+        # 115 提交超时后，只有实际找到该任务的正片才解除待核对。
+        confirmed=[(k,) for k, in db.execute("SELECT id FROM jobs WHERE status='hold'")
+                   if ledger.get(k,{}).get("was_live") and ledger[k]["phase"] not in TERMINAL]
+        db.executemany("UPDATE jobs SET status='done',ticket=NULL,link='' WHERE id=? AND status='hold'",confirmed)
 
 
 def position(t,shows):

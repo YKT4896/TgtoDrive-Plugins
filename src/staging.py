@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
 import series
 
 VIDEO={".mkv",".mp4",".avi",".mov",".ts",".m4v",".webm"}
@@ -34,12 +35,13 @@ def stem(name,season,ep,source):
         r"\b(?:HDR10\+|HDR10Plus|HDR10|HDR|HLG)",
         r"\b(?:TrueHD|DTS[ .-]?HD[ .-]?MA|DTS|FLAC|AAC|EAC3|AC3|DDP|Opus)\b",
         r"\bAtmos\b",r"(?<!\d)[1257]\.[01](?!\d)",r"\b(?:SC_TC|CHS_CHT|CHS|CHT|SC|TC|ENG)\b|简|繁|簡",
-        r"内封|内嵌|外挂|双语",r"\bv[2-9]\b"]
+        r"内封|内嵌|外挂|双语",r"(?<![a-z])v[2-9]\b"]
     aliases={"webdl":"WEB-DL","bluray":"BluRay","4k":"2160p","8k":"4320p","简":"CHS","簡":"CHS","繁":"CHT",
              "dolbyvision":"DV","dovi":"DV","hdr10plus":"HDR10+","dtshdma":"DTS-HD-MA"}
+    normalized_sources=[re.sub(r"(?i)\b(SC TC|CHS CHT)\b",lambda m:m[0].replace(" ","_"),text.replace("_"," ")) for text in sources]
     for expr in families:
-        for text in sources:
-            tags=re.findall(expr,text,re.I)
+        for normalized in normalized_sources:
+            tags=re.findall(expr,normalized,re.I)
             if not tags:continue
             for tag in tags:
                 key=re.sub(r"[ .-]","",tag.lower())
@@ -233,9 +235,15 @@ def files(c,t):
     if len(videos)!=1:
         raise ValueError("未找到唯一正片或包含多集，请核对")
     key,n=videos[0]
-    raw=Path(n).stem
+    raw=unicodedata.normalize("NFKC",Path(n).stem).replace("【","[").replace("】","]")
+    # 只有 EP02、[02] 等集号的文件没有可解析的片名，仍要校验集号。
+    if re.search(r"(?i)(?:S\d{1,2}[ ._-]*E|(?<![a-z])EP?|第|^| - |\[(?=\d{1,3}\.\d+\]))\s*\d{1,3}(?:\.\d+\b(?![pi])|E\d+)",raw):
+        raise ValueError("疑似分段、特别篇或多集文件，请核对")
+    for num in re.findall(r"(?i)(?:(?<![a-z0-9])EP?[ ._-]*|^\[)(\d{1,3})(?:v\d+)?(?=$|[ ._\]\-])",raw):
+        if int(num)!=t["ep"]:
+            raise ValueError("实际文件集数与订阅冲突")
     p=series.parse(raw)
-    explicit=re.findall(r"(?i)(?:S|season[ ._-]*)(\d{1,2})(?=E|\b)",raw)
+    explicit=re.findall(r"(?i)(?:S|season[ ._-]*)(\d{1,2})(?=E|_|\b)",raw)
     if any(int(num)!=t["season"] for num in explicit):
         raise ValueError("实际文件季号与订阅冲突")
     for num in re.findall(r"(?i)(?:S\d{1,2}[ ._-]*E|第)(\d{1,4})(?!\d|季)",raw):
@@ -245,7 +253,7 @@ def files(c,t):
         raise ValueError("实际文件季号与订阅冲突")
     if re.fullmatch(r"\d{1,4}",raw) and int(raw)!=t["ep"]:
         raise ValueError("数字文件名集号不一致")
-    if re.search(r"(?i)\b(?:sample|trailer|preview|NCOP|NCED)\b|预告|特典",raw):
+    if re.search(r"(?i)(?<![a-z0-9])(?:sample|trailer|preview|NCOP|NCED|OVA|OAD|SP|PV)\d*(?![a-z])|预告|特典",raw):
         raise ValueError("疑似样片或特典，未改名")
     if series.PACK.search(Path(n).stem) or series.collection(Path(n).stem) or (p and (p[3]!=t["ep"] or (p[2]!=1 and p[2]!=t["season"]))):
         raise ValueError("实际文件季集与订阅冲突")
@@ -311,14 +319,16 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False):
         return
     def current():
         rows=contents(c,t["cid"])
+        if any(file and k not in names and Path(n).suffix.lower() in VIDEO|SUB for k,n,file in rows):
+            raise ValueError("暂存目录新增视频或字幕，暂停移交")
         return {k:n for k,n,file in rows if file}
     source=current()
     if not set(names)<=source.keys():
         raise ValueError("文件已变化，请核对")
+    if verify:verify(t)
     if t["phase"]=="待改名":
-        if verify and not t.get("prechecked"):
-            verify(t)
-            t["prechecked"]=True
+        if any(source[k] not in (t.get("original",{}).get(k,source[k]),v) for k,v in names.items()):
+            raise ValueError("暂存文件已被改名，未覆盖人工修改")
         if blocked():return
         changes=[(k,v) for k,v in names.items() if source[k]!=v]
         if changes:
@@ -364,8 +374,15 @@ def poll(c,context,deadline,verify=None,force=False):
                 try:
                     while time.monotonic()<deadline and not control.blocked(context):
                         r=checked(c.clouddownload_task_list(page,timeout=4))
-                        for row in r.get("tasks",[]):
-                            completed[str(row.get("info_hash","")).lower()]=int(row.get("status",0))
+                        rows=r.get("tasks")
+                        if not isinstance(rows,list):raise RuntimeError("115 下载列表格式异常")
+                        for row in rows:
+                            if not isinstance(row,dict):continue
+                            digest=str(row.get("info_hash","")).strip().lower()
+                            if digest not in needed:continue
+                            value=str(row.get("status","")).strip()
+                            status=int(value) if re.fullmatch(r"-?[0-9]{1,3}",value) else None
+                            completed[digest]=status if completed.get(digest,status)==status else None
                         if needed<=completed.keys() or page>=int(r.get("page_count",1)):
                             break
                         page+=1
@@ -383,7 +400,8 @@ def poll(c,context,deadline,verify=None,force=False):
                 tb=exc.__traceback__
                 while tb.tb_next:
                     tb=tb.tb_next
-                t["note"]=str(exc) if tb.tb_frame.f_code.co_filename==__file__ and not str(exc).isascii() else "暂未完成，请核对授权、目录和文件"
+                local=tb.tb_frame.f_code.co_filename==__file__ or (verify and tb.tb_frame.f_code is getattr(verify,"__code__",None))
+                t["note"]=str(exc) if local and not str(exc).isascii() else "暂未完成，请核对授权、目录和文件"
             except Exception:
                 t["note"]="115 操作待核对"
             if failed:

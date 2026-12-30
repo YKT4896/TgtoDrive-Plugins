@@ -140,10 +140,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.13", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.14", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.13 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.14 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -191,6 +191,15 @@ def request(url, proxy="", token="", body=None, timeout=None):
     try:
         if mime == "application/json" or mime.endswith("+json"):
             result = json.loads(data)
+            # TTD 8.11.1 的配置和历史接口并非统一的 data 包装。
+            if isinstance(result,dict) and not result.get("error") and body is None:
+                if dest.path.endswith("/api/env") and result.get("success",True) is True and isinstance(result.get("sections"),dict):
+                    return result["sections"]
+                if result.get("success") is True:
+                    if dest.path.endswith("/api/proxy_settings") and "web_proxy" in result:
+                        return {"web_proxy":result["web_proxy"]}
+                    if dest.path.endswith(("/api/transfer-history","/api/organize-history")) and "source_data" in result:
+                        return result
             if isinstance(result, dict) and result.get("success") is True and not result.get("error"):
                 inner = result.get("data")
                 if kind=="inventory" and inner is None and any(k in result for k in ("servers","items","works","present","comparison")):
@@ -297,7 +306,12 @@ def api_config(params):
     base, token = credentials(params)
 
     def call(action, body):
-        return request(base + "/api/media/resources/" + action, token=token, body=body)
+        data=request(base + "/api/media/resources/" + action, token=token, body=body)
+        if action in ("offline","transfer"):
+            if (not isinstance(data,dict) or data.get("provider",body["provider"])!=body["provider"]
+                    or str(data.get("submitted_count",1))!="1"):
+                raise RuntimeError("转存回执与单项任务不符，请核对目标网盘")
+        return data
     return call
 
 
@@ -315,21 +329,26 @@ def prepare(call, title, kind, link, target, shares):
         if kind == "分享":
             return None
         raise RuntimeError("本体未识别离线链接")
+    if len(rows)!=1 or not isinstance(rows[0],dict):
+        raise RuntimeError("预览未返回唯一资源")
     row = rows[0]
     url = row.get("share_url")
-    if row.get("link_type") in ("page", "resolve") or row.get("resolve_id") or row.get("points"):
+    if row.get("link_type") in ("page", "resolve") or row.get("resolve_id") or row.get("points") or row.get("unlock_points") not in (None,0,"0"):
         return None
     if not isinstance(url, str) or not url:
         raise RuntimeError("预览缺少 share_url")
+    src,preview=identify(link),identify(url)
+    if not src or not preview or src[:2]!=preview[:2]:
+        raise RuntimeError("预览链接与原资源不一致")
     payload = {"source": "plugin:mikan-rss:rss"}
     if kind == "分享":
         provider = row.get("provider")
-        if provider not in shares:
+        if not isinstance(provider,str) or provider not in shares:
             return None
         payload.update(provider=provider, share_url=url)
         return "transfer", payload
     allowed = row.get("supported_targets")
-    if allowed is not None and target not in allowed:
+    if allowed is not None and (not isinstance(allowed,list) or target not in allowed):
         raise RuntimeError("本体不支持所选离线目标，请检查网盘配置")
     payload.update(provider=target, link=url)
     return "offline", payload
@@ -718,6 +737,26 @@ def cached_extras(db,fid,shows,items,cfg,wanted,picks,sizes):
         yield row["title"],{key:("磁力","magnet:?xt=urn:btih:"+row["hash"])},("live-" if fresh else "extra-")+key
 
 
+def search_magnet(row,sources,season,ep):
+    if not isinstance(row,dict) or row.get("source") not in sources or row.get("link_type") not in ("magnet","offline"):
+        return
+    if row.get("resolve_id") or row.get("resolve") or row.get("points") or row.get("unlock_points") not in (None,0,"0"):
+        return
+    info=row.get("episode")
+    if info is None:info={}
+    if not isinstance(info,dict) or row.get("is_complete") or info.get("is_complete"):
+        return
+    for value,expected in ((row.get("season"),season),(info.get("season_num"),season),
+                           (row.get("episode_start"),ep),(row.get("episode_end"),ep),
+                           (info.get("episode_num"),ep),(info.get("end_episode_num"),ep)):
+        if value is not None and str(value)!=str(expected):return
+    if not isinstance(row.get("title"),str) or not isinstance(row.get("share_url"),str):return
+    parsed=series.parse(row["title"])
+    if not parsed or parsed[3]!=ep:return
+    rec=identify(row["share_url"])
+    if rec and rec[0]=="磁力":return rec
+
+
 def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
     visible={}
     for title,links,_ in items:
@@ -770,17 +809,8 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
                 data=request(base+"/api/media/resources/search",token=token,timeout=6,body=dict(
                     sources=sources,title=show["name"],media_type="tv",season=show["season"],episode=ep,tmdb_id=int(show["tmdb"])))
                 for row in data.get("items",[]):
-                    if row.get("source") not in sources or str(row.get("season",show["season"]))!=str(show["season"]):
-                        continue
-                    if any(str(row.get(k,ep))!=str(ep) for k in ("episode_start","episode_end")):
-                        continue
-                    if row.get("link_type")!="offline" or row.get("resolve_id") or row.get("points") or row.get("is_complete") or row.get("resolve"):
-                        continue
-                    p=series.parse(row.get("title",""))
-                    if not p or p[3]!=ep:
-                        continue
-                    rec=identify(row.get("share_url",""))
-                    if rec and rec[0]=="磁力":
+                    rec=search_magnet(row,sources,show["season"],ep)
+                    if rec:
                         add(row["title"],{hashlib.sha256((rec[0]+rec[1]).encode()).hexdigest():(rec[0],rec[2])})
         except follow.ERRORS:
             log(show["name"],"扩展检索无可用结果")
@@ -1329,6 +1359,9 @@ def execute(params, context, state):
         if active:
             if retry and not focused:
                 with db:
+                    held=db.execute("SELECT id FROM jobs WHERE status='hold' AND ticket=?",(retry,)).fetchone()
+                    if held and held[0] in ledger:
+                        raise ValueError("已有中转记录，请在任务中心核对下载状态")
                     db.execute(f"UPDATE jobs SET status='queue',ticket=NULL WHERE status='hold' AND ticket=? AND scope IN ({marks})", [retry, *scopes])
             done, blocked = series.submitted(db,state.get("series",{}))
             candidates = db.execute("SELECT id,title,kind,link,scope " + pending + " ORDER BY rowid", scopes).fetchall()
@@ -2131,7 +2164,7 @@ def cloud_action(action,payload,context,state,params):
             return staging.default_target(c,v)
         if action=="stage_poll":
             staging.poll(c,context,time.monotonic()+7,preflight(params,state),force=True)
-            reconcile.sync_failures(context)
+            reconcile.sync_jobs(context)
             state.pop("poll_error",None)
             save_state(state,context)
         elif action=="stage_on":
@@ -2470,16 +2503,18 @@ def preflight(params,state):
     def verify(task):
         item=state.get("series",{}).get(task.get("sid"),{})
         videos=[n for n in task["names"].values() if Path(n).suffix.lower() in staging.VIDEO]
+        if not item and not params.get("preflight"):return
         if not item or len(videos)!=1:raise ValueError("片名或文件不明确，保留暂存文件")
         season=task.get("target_season",task["season"])
         ep=task.get("target_ep",task["ep"])
         if season!=item.get("target_season",item["season"]) or ep!=task["ep"]+item.get("offset",0):
             raise ValueError("季集映射已变化，保留暂存文件")
+        if not params.get("preflight"):return
         stem=Path(videos[0]).stem
         expected=staging.safe(media_name(item))
         if not expected or not re.fullmatch(re.escape(expected)+r"(?: - | )S%02dE%02d(?: .*)?"%(season,ep),stem) or len(re.findall(r"(?i)S\d+E\d+",stem))!=1:
             raise ValueError("本地片名或季集冲突，保留暂存文件")
-    return verify if params.get("preflight") else None
+    return verify
 
 
 def task_check(context,state,params,force=False,advance=True):
@@ -2487,7 +2522,7 @@ def task_check(context,state,params,force=False,advance=True):
     now=time.time()
     pending=any(t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE and (force or t.get("retry_after",0)<=now) for t in ledger.values())
     due=any(t["phase"] in reconcile.ARCHIVE and (force or t.get("next_check",0)<=now) for t in ledger.values())
-    reconcile.sync_failures(context,ledger)
+    reconcile.sync_jobs(context,ledger)
     if not due and not (pending and advance):
         return False
     deadline=time.monotonic()+(7 if force else 6)
@@ -2499,7 +2534,7 @@ def task_check(context,state,params,force=False,advance=True):
         reconcile.check(c,context,media_get(params,3),time.monotonic()+3)
     if advance and pending and time.monotonic()<deadline:
         staging.poll(c,context,deadline,preflight(params,state),force=force)
-        reconcile.sync_failures(context)
+        reconcile.sync_jobs(context)
     if due and not first and time.monotonic()<deadline:
         reconcile.check(c,context,media_get(params,3),deadline,force)
     return True
@@ -2820,14 +2855,20 @@ def page_action(action,payload,context):
         if not re.fullmatch("[a-f0-9]{12}",ticket):
             raise ValueError("编号无效")
         with closing(sqlite3.connect(Path(context["data_dir"])/"mikan.sqlite3")) as db:
-            row=db.execute("SELECT title FROM jobs WHERE ticket=? AND status='hold'",(ticket,)).fetchone()
-        if not row:
-            raise ValueError("任务已处理")
-        query=follow.urlencode(dict(keyword=row[0],page=1,limit=20))
+            row=db.execute("SELECT title,id FROM jobs WHERE ticket=? AND status='hold'",(ticket,)).fetchone()
+            if not row:raise ValueError("任务已处理")
+            disk=row[1].rsplit(":",1)[-1]
+            if disk=="share" and db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone():
+                target=db.execute("SELECT provider FROM job_targets WHERE id=?",(row[1],)).fetchone()
+                if target:disk=target[0]
+        source={"115":"115网盘","123":"123云盘","guangya":"光鸭云盘"}.get(disk)
+        if not source:raise ValueError("未记录目标网盘，请到本体核对")
+        query=follow.urlencode(dict(keyword=row[0],source=source,page=1,limit=20))
         result=media_get(params,6)("/api/transfer-history?"+query)
-        rows=result.get("items",result.get("records",[])) if isinstance(result,dict) else result
-        statuses=[clean(str(x.get("status","未知")))[:30] for x in (rows or []) if isinstance(x,dict) and row[0]==x.get("title")]
-        return {"text":"TTD 同名记录 · "+"、".join(statuses[:5]) if statuses else "无可确认的同名记录，请核对实际网盘。"}
+        rows=reconcile.history_rows(result,source)
+        statuses=[clean(str(x.get("transfer_status") or x.get("status") or "未知"))[:30] for x in rows
+                  if row[0] and (row[0]==x.get("title") or row[0] in str(x.get("transfer_result") or ""))]
+        return {"text":"TTD 相关记录（仅供核对） · "+"、".join(statuses[:5]) if statuses else "无可确认的同名记录，请核对实际网盘。"}
     if action=="workspace":
         return workspace(payload,state,context,params)
     if action=="batch":
@@ -3152,6 +3193,10 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             old=history.get(key,[])
             if not upgrading or not old or kind=="分享":
                 skip[jid]="同集已受理"
+                continue
+            groups=follow.words(options.get("groups"))
+            if groups and follow.group_rank(title,groups)<max(follow.group_rank(t,groups) for t,_ in old):
+                skip[jid]="同集已受理更优先的字幕组"
                 continue
             # 升级比较不使用上一集字幕组，避免因连续性偏好反复升级。
             baseline=dict(options,mode="smart",same_group=False,group_only=False,locked_group="",blacklist="",pattern="",min_mb="",max_mb="",skip_raw=False,skip_extra=False)
@@ -3638,6 +3683,9 @@ def manage(action,payload,context,state,params):
         if not re.fullmatch("[0-9a-f]{12}",ticket) or payload.get("confirmed") is not True:
             raise ValueError("请先确认网盘未收到任务")
         with closing(sqlite3.connect(Path(context["data_dir"])/"mikan.sqlite3")) as db,db:
+            held=db.execute("SELECT id FROM jobs WHERE ticket=? AND status='hold'",(ticket,)).fetchone()
+            if held and reconcile.tasks(context,[held[0]]):
+                raise ValueError("已有中转记录，请在任务中心核对下载状态")
             if db.execute("UPDATE jobs SET status='queue',ticket=NULL WHERE ticket=? AND status='hold'",(ticket,)).rowcount!=1:
                 raise ValueError("该编号已处理或已失效")
         return {"queued":True}

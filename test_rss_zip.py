@@ -82,10 +82,69 @@ class Test(unittest.TestCase):
         self.assertLess(len(json.dumps(r,allow_nan=False)),900000)
         return r
 
+    def test_contract_responses(self):
+        rule=dict(order=["resolution"],rules={"resolution":dict(enabled=True,priorities=["2160p"])})
+        rec=dict(source="115网盘",file_id="10",id=2,status_category="completed",target_path="/video",episode_num=1)
+        responses={
+            "/api/env":dict(sections={"a":[dict(key="ENV_115_ORGANIZE_WASH_STRATEGY_JSON",value=json.dumps(rule))]}),
+            "/api/proxy_settings":dict(success=True,web_proxy="example",bot_token="must-hide"),
+            "/api/organize-history":dict(success=True,source_data=dict(records=[rec])),
+            "/api/transfer-history":dict(success=True,source_data=dict(records=[
+                dict(transfer_result="星海 已处理",transfer_status="成功",target_url="must-hide")]))}
+        def respond(handler):
+            self.path=handler.path
+            handler.reply(json.dumps(responses[handler.path.split("?")[0]]).encode())
+        self.enterContext(patch.object(Mock,"do_GET",respond))
+        get=m.media_get({})
+        self.assertEqual(m.follow.strategies(get),{"115":rule})
+        self.assertEqual(get("/api/proxy_settings"),dict(web_proxy="example"))
+        task=dict(names={"10":"x.mkv"},ep=1)
+        self.assertEqual(m.reconcile.pick_history(get,dict(task,ep=2),"10"),"conflict")
+        self.assertEqual(m.reconcile.pick_history(get,task,"10"),"success")
+        rec["file_id"]="11"
+        self.assertIsNone(m.reconcile.pick_history(get,dict(names=task["names"]),"10"))
+        responses["/api/organize-history"]["source_data"]["error"]="temporary"
+        self.assertRaises(ValueError,m.reconcile.pick_history,get,dict(names=task["names"]),"10")
+        ctx=dict(data_dir=self.d.name,params={})
+        with m.closing(m.sqlite3.connect(Path(self.d.name)/"mikan.sqlite3")) as db,db:
+            db.execute("CREATE TABLE jobs(id,title,status,ticket)")
+            db.execute("INSERT INTO jobs VALUES('example:share','星海','hold','0123456789ab')")
+            db.execute("CREATE TABLE job_targets(id,provider)")
+            db.execute("INSERT INTO job_targets VALUES('example:share','123')")
+        result=m.page_action("history_check",dict(ticket="0123456789ab"),ctx)
+        self.assertIn("成功",result["text"])
+        self.assertNotIn("must-hide",str(result))
+        self.assertIn("source=123",self.path)
+
+    def test_contract_receipts(self):
+        call=m.api_config({})
+        for reply in (None,dict(submitted_count=0),dict(provider="123"),dict(submitted_count=2)):
+            with patch.object(m,"request",return_value=reply):
+                self.assertRaises(RuntimeError,call,"transfer",dict(provider="115"))
+        link="magnet:?xt=urn:btih:"+"e"*40
+        for rows in ([dict(share_url=link+"0")],[{},{}],[None]):
+            self.assertRaises(RuntimeError,m.prepare,lambda *_:dict(items=rows),"星海","磁力",link,"115",[])
+
+    def test_contract_search_magnet(self):
+        row=dict(source="plugin:test:rss",title="星海 S01E01",link_type="magnet",share_url="magnet:?xt=urn:btih:"+"e"*40,
+                 episode=dict(season_num=1,episode_num=1,end_episode_num=None),episode_end=None)
+        def find(**kw):return m.search_magnet(dict(row,**kw),[row["source"]],1,1)
+        self.assertTrue(find())
+        for bad in (dict(unlock_points=1),dict(resolve_id="x"),dict(episode=dict(episode_num=2)),
+                    dict(episode=dict(end_episode_num=3)),dict(episode=dict(is_complete=True)),dict(episode=dict(season_num=2))):
+            self.assertIsNone(find(**bad))
+
+    def test_contract_wash(self):
+        for field,options,a,b in (("release_version",["newer","older"],"V3","V2"),
+                                   ("source_type",["web_dl","bluray"],"WEB-DL","BluRay"),
+                                   ("dynamic_range",["hdr10_plus","hdr10"],"HDR10+","HDR10")):
+            rule=dict(_strategy=dict(order=[field],rules={field:dict(enabled=True,priorities=options)}))
+            self.assertGreater(m.follow.evaluate(a,rule)[0],m.follow.evaluate(b,rule)[0])
+
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.13")
+        self.assertEqual(manifest["version"],"0.1.14")
         self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -912,6 +971,15 @@ class Test(unittest.TestCase):
         later=m.time.time()+26*3600
         with patch.object(m.time,"time",return_value=later):
             self.assertEqual(self.go(backfill=True,mode="wait")["accepted"],1)
+
+    def test_group_upgrade(self):
+        self.episodic("[B] 星海 S01E01 1080P","[A] 星海 S01E01 2160P")
+        self.act("rules",id=self.key,groups="B,A",quality="1080")
+        self.assertEqual(self.go(backfill=True)["accepted"],1)
+        self.assertEqual(self.go(backfill=True)["accepted"],0)
+        self.episodic("[B] 星海 S01E01 1080P","[A] 星海 S01E01 2160P","[B] 星海 S01E01 2160P")
+        self.assertEqual(self.go()["accepted"],1)
+        self.assertEqual([c[1]["link"][-1] for c in self.srv.calls],["1","3"])
 
     def test_default_4k_upgrade(self):
         self.episodic("星海 - 01 [1080P] [简中]")

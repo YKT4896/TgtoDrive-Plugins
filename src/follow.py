@@ -22,6 +22,11 @@ def group(title):
     return m[1] if m and not re.search(r"^\d+月|新番|^\d+$",m[1]) else ""
 
 
+def group_rank(title,groups):
+    text=title.casefold()
+    return next((len(groups)-n for n,w in enumerate(groups) if w in text),0)
+
+
 def size(title):
     m=re.search(r"(?i)(\d+(?:\.\d+)?)\s*([gm])i?b\b",title)
     return float(m[1])*(1024 if m[2].lower()=="g" else 1) if m else 0
@@ -64,7 +69,7 @@ def evaluate(title,r,mb=0,previous=""):
     if r.get("locked_group") and group(title).casefold()!=r["locked_group"].casefold():
         return None,False,"与锁定字幕组不符"
     groups=words(r.get("groups"))
-    g=next((len(groups)-n for n,w in enumerate(groups) if w in t),0)
+    g=group_rank(title,groups)
     if any(w in t for w in words(r.get("blacklist"))):
         return None,False,"命中黑名单"
     if r.get("group_only") and not g:
@@ -82,15 +87,26 @@ def evaluate(title,r,mb=0,previous=""):
     ranks=[]
     for field in strategy.get("order",[]):
         item=rules.get(field,{})
-        if not item.get("enabled") or field not in (*x,"resolution","file_size"):
+        if not item.get("enabled") or field not in (*x,"resolution","file_size","release_version"):
             continue
         options=[str(v).lower() for v in item.get("priorities",[])]
         val=str(x.get(field,"")).lower()
         if field=="resolution":
             val=x["quality"]+"p"
-        if val=="dolby vision":
-            val="dovi"
-        if field=="file_size":
+        if field=="source_type":
+            val={"web-dl":"web_dl","bdrip":"bluray"}.get(val,val)
+            if "remux" in t:val="uhd_remux" if "uhd" in t else "remux"
+            elif "webrip" in t:val="web_rip"
+            elif "hdtv" in t:val="hdtv"
+            elif val=="bluray" and "uhd" in t:val="uhd_bluray"
+        if field=="dynamic_range":
+            if val=="dolby vision":val="dovi"
+            elif re.search(r"hdr10(?:\+|plus)",t):val="hdr10_plus"
+            elif "hdr10" in t:val="hdr10"
+        if field=="resolution" and x["quality"]=="480":val="sd"
+        if field=="release_version":
+            ranks.append(-x["revision"] if options[:1]==["older"] else x["revision"])
+        elif field=="file_size":
             ranks.append(mb if mb and "smaller" not in options[:1] else -mb)
         else:
             ranks.append(len(options)-options.index(val) if val in options else 0)

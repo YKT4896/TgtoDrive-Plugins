@@ -52,6 +52,53 @@ class New(unittest.TestCase):
         self.disk=Disk()
         self.opts=s.setup(self.disk,"auto","1")
 
+    def test_contract_bad_episode(self):
+        self.seed()
+        del self.disk.items["101"]
+        for name in ("EP02","[02]","星海 [01.5]","星海 S01E01E02","星海 S01E01.5","星海_NCOP1","星海 S02_E01"):
+            self.disk.items["100"][1]=name+".mkv"
+            s.poll(self.disk,self.ctx,time.monotonic()+10,force=True)
+            self.assertEqual(self.disk.moves,0,name)
+        self.disk.items["100"][1]="星海_S01E01v2_2160p_HEVC.mkv"
+        s.poll(self.disk,self.ctx,time.monotonic()+10,force=True)
+        self.assertEqual(self.disk.items["100"],["1","星海 - S01E01 2160p.HEVC.v2.mkv",True])
+
+    def test_contract_partial_rename(self):
+        self.seed()
+        def partial(pairs,**kw):
+            self.disk.items["100"][1]=dict(pairs)["100"]
+            raise TimeoutError()
+        with patch.object(self.disk,"fs_rename",partial):self.poll()
+        self.assertEqual(self.disk.moves,0)
+        with patch.object(self.disk,"fs_rename",wraps=self.disk.fs_rename) as rename:
+            s.poll(self.disk,self.ctx,time.monotonic()+10,force=True)
+            self.assertEqual(rename.call_args.args[0],[("101","星海 - S01E01 1080p.chs.ass")])
+        self.assertEqual(self.disk.moves,1)
+
+    def test_contract_manual_change(self):
+        self.seed()
+        with patch.object(self.disk,"fs_rename",side_effect=TimeoutError()):self.poll()
+        self.disk.items["100"][1]="手动修改.mkv"
+        s.poll(self.disk,self.ctx,time.monotonic()+10,force=True)
+        self.assertEqual(self.disk.items["100"][1],"手动修改.mkv")
+        self.assertEqual(self.disk.moves,0)
+
+    def test_contract_mapping_changed(self):
+        self.seed()
+        with patch.object(self.disk,"fs_move",return_value=dict(state=False)):self.poll()
+        verify=p.preflight({},dict(series={"":dict(season=1,offset=2)}))
+        s.poll(self.disk,self.ctx,time.monotonic()+10,verify,force=True)
+        self.assertEqual(self.disk.moves,0)
+        self.assertIn("映射",self.poll()[2])
+
+    def test_contract_download_conflict(self):
+        self.seed()
+        row=dict(info_hash=self.disk.downloads[0]["url"][-40:],status=2)
+        with patch.object(self.disk,"clouddownload_task_list",return_value=dict(state=True,tasks=[dict(row,status=-1),row])):
+            self.poll()
+        self.assertEqual(self.disk.moves,0)
+        self.assertEqual(self.poll()[1],"已移交")
+
     def test_naming(self):
         title="[Sakurato] FX Senshi Kurumi-chan [12][HEVC-10bit 1080P AAC][CHS&CHT]"
         self.assertEqual(s.stem("FX战士久留美",1,12,title),"FX战士久留美 - S01E12 1080p.HEVC.10bit.AAC.CHS.CHT.Sakurato")

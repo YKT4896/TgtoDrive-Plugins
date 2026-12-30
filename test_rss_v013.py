@@ -51,6 +51,20 @@ class Recovery(unittest.TestCase):
     def op(self,op):
         return p.handle_page_action("task_change",dict(op=op,ids=[self.task()["id"]],confirmed=True),self.ctx)
 
+    def test_contract_timeout_recovery(self):
+        def timeout(payload,**kw):
+            self.c.downloads.append(payload)
+            raise TimeoutError()
+        with patch.object(self.c,"clouddownload_task_add_url",timeout):
+            self.assertRaises(RuntimeError,self.submit)
+        with p.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db:
+            ticket=db.execute("SELECT ticket FROM jobs WHERE status='hold'").fetchone()[0]
+            self.assertRaises(ValueError,p.manage,"retry_job",dict(ticket=ticket,confirmed=True),self.ctx,{},self.params)
+            self.file()
+            self.check()
+            self.assertEqual(db.execute("SELECT status,ticket,link FROM jobs").fetchone(),("done",None,""))
+            self.assertEqual(len(self.c.downloads),1)
+
     def test_orphan_cleanup(self):
         self.assertEqual(self.opts["stage"]["path"],"/番剧中转")
         self.assertEqual(self.submit(),1)
