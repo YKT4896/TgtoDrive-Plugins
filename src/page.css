@@ -247,3 +247,38 @@ button[aria-busy=true]::before{content:"";display:inline-block;border-radius:50%
 .selectTools button{font-size:13px;padding:6px 10px}
 .taskRow details{overflow-wrap:anywhere;font-size:13px;color:var(--sub)}
 .episodeIntro{flex-wrap:wrap;gap:6px}
+
+#guide summary,.cardMore summary,#panelBody summary{cursor:pointer;color:var(--sub);padding:8px 0}
+#overview:empty,.stickyTools[hidden],#runProgress[hidden]{display:none!important}
+#overview{margin:10px 0}
+#runProgress{width:100%;height:7px}
+#extras .tools,#overview,.stickyTools{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+#panelBody .stickyTools{position:sticky;bottom:0;z-index:3;background:var(--surface);padding:10px 0;border-block:1px solid var(--line)}
+#panelBody .stickyTools strong{margin-right:auto}
+#panelBody .taskRow textarea,#panelBody details textarea{width:100%;max-width:100%;min-height:65px}
+#panelBody .episodeIntro label{max-width:180px}
+#panelBody .episodeIntro input{min-width:0;width:100%}
+#panelBody details{overflow-wrap:anywhere}
+#sort{width:auto;max-width:100%;color:inherit;background:var(--surface);border:1px solid var(--line);padding:9px;border-radius:10px}
+.cardMore{font-size:12px}
+.cardMore button{padding:6px;font-size:12px;margin:2px}
+#list.wall.compact{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
+#list.compact .art{display:none}
+#list.compact .showCard{border-bottom:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}
+#list.compact .cover{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));align-items:center;gap:6px}
+#list.compact .cardMore[open]{grid-column:1/-1}
+@media(min-width:641px){#panelBody .stickyTools{top:62px;bottom:auto}}
+@media(max-width:640px){#panelBody .stickyTools{max-height:28vh;overflow:auto}#panelBody .stickyTools button{font-size:13px;padding:7px}}
+
+#panelBody .stickyTools p:empty{display:none}
+#panelBody .stickyTools p:not(:empty){flex-basis:100%;margin:3px 0}
+#panelError:not(:empty){position:sticky;bottom:0;background:var(--surface)}
+#panelBody .taskRow details button{font-size:13px}
+#panelBody .taskRow details textarea{resize:vertical}
+#panelBody .tools label{min-width:0}
+#panelBody .tools input[type=search]{width:100%;min-width:0}
+#list .cardMore{padding:0 12px 4px}
+#list .cardMore summary{min-height:34px}
+#panelBody .batchPreferences>summary{font-weight:600;color:var(--accent)}
+#panelBody .batchPreferences{margin-top:18px}
+#panelBody .stickyTools:not(.taskActions){top:auto;bottom:0}

@@ -446,6 +446,16 @@ def snapshot(db,feed,items,shows,dates,sizes,single_id):
                     checked=CASE WHEN anchor=excluded.anchor THEN checked ELSE 0 END""",(fid,sid,lane,anchor))
 
 
+def auto_fill(show,cfg):
+    if cfg.get("_policy") in ("view","new") or (cfg.get("_policy")=="fill" and not cfg.get("inventory",True)):return False
+    return show.get("fill_override",cfg.get("auto_fill",False))
+
+
+def future_episode(show,ep):
+    nxt=show.get("next_air")
+    return bool(nxt and ep>=nxt[1] and nxt[0]>time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)))
+
+
 def resume_tracks(db,fid,shows,cfg,repairs,refresh=False):
     # 个人源是滑动窗口。只有核实过栏目或用户直接导入的单番才可独立追新。
     for sid,lane,mid in db.execute("SELECT sid,lane,mid FROM tracks WHERE feed=?",(fid,)):
@@ -454,7 +464,7 @@ def resume_tracks(db,fid,shows,cfg,repairs,refresh=False):
         dest=shows[sid].get("alias",sid)
         db.execute("""UPDATE lanes SET active=1,due=CASE WHEN ? THEN 0 ELSE due END
                       WHERE feed=? AND sid=? AND lane=?""",(refresh,fid,sid,lane))
-        if not lane.startswith(("import-","account-")) and (cfg.get("auto_fill") or dest in repairs):
+        if not lane.startswith(("import-","account-")) and (auto_fill(shows.get(dest,{}),cfg) or dest in repairs):
             db.execute("""INSERT INTO lanes(feed,sid,lane,anchor,active,label)
                 VALUES(?,?,?,?,1,'备用 · 其他字幕组') ON CONFLICT(feed,sid,lane)
                 DO UPDATE SET active=1,due=CASE WHEN ? THEN 0 ELSE due END""",
@@ -568,7 +578,7 @@ def cached_extras(db,fid,shows,items,cfg,wanted,picks,sizes):
             continue
         ep=row["ep"]
         fresh=row["baseline"] is not None and ep>row["baseline"]
-        if ep>min(shows[sid]["latest"],shows[sid].get("total") or 999) or not (fresh or cfg["auto_fill"] or sid in wanted or picks.get(sid,{}).get(str(ep))==key):
+        if ep>min(shows[sid]["latest"],shows[sid].get("total") or 999) or not (fresh or auto_fill(shows[sid],cfg) or sid in wanted or picks.get(sid,{}).get(str(ep))==key):
             continue
         seen.add(key)
         sizes[row["title"]]=row["mb"]
@@ -585,7 +595,7 @@ def historical(cfg,items,shows,done,wanted,sizes,deadline,log):
     sources=None
     for sid in sorted(visible,key=lambda k:shows.get(k,{}).get("checked_history",0)):
         show=shows.get(sid)
-        if not show or show.get("alias") or (cfg.get("_season") and sid!=cfg["_season"]) or not (cfg["auto_fill"] or sid in wanted):
+        if not show or show.get("alias") or (cfg.get("_season") and sid!=cfg["_season"]) or not (auto_fill(show,cfg) or sid in wanted):
             continue
         progress=series.progress(show,done.get(sid,set()))
         gaps=set(progress["gaps"])-visible[sid]
@@ -814,7 +824,7 @@ def execute(params, context, state):
                                     shows[dest]["rss_groups"]=groups
                 if active:
                     extras=list(cached_extras(lib,fid,shows,relevant,cfg,repairs,picks,sizes))
-                    if (cfg["auto_fill"] or repairs) and time.monotonic()<extra_deadline:
+                    if (any(auto_fill(x,cfg) for x in shows.values()) or repairs) and time.monotonic()<extra_deadline:
                         extras.extend(historical(dict(cfg,_personal=personal(feed),_single=bool(single_id)),relevant+extras,shows,done,repairs,sizes,extra_deadline,log))
                 history_keys={ident for _,_,ident in extras if not ident.startswith("live-")}
 
@@ -825,6 +835,16 @@ def execute(params, context, state):
                             latest=clean(items[0][0]) if items else "", recent=[clean(t) for t,_,_ in items[:10]],
                             seen=[k for _,_,k in items], new=len(new), magnets=[], episodes={}, unknown={}, packs={})
                 if new:
+                    today=time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800))
+                    if state.get("update_day")!=today:
+                        state.update(update_day=today,today={})
+                    for title in new:
+                        parsed=series.parse(title)
+                        if parsed and not series.collection(title):
+                            k,_,_,num=parsed
+                            k=shows.get(k,{}).get("alias",k)
+                            episodes=state["today"].setdefault(k,[])
+                            if num not in episodes:episodes.append(num)
                     state["history"].insert(0, dict(time=stamp(), text=f"{info['name']} · 更新 {len(new)} 条", sent=[[t] for t in new[:10]], errors=[]))
             except RuntimeError as exc:
                 state["checks"].setdefault(uid(feed), {}).update(error=str(exc), checked=stamp())
@@ -900,7 +920,7 @@ def execute(params, context, state):
                             log(title,"已停追或已拥有")
                             continue
                         forced=str(ep) in show.get("retry_episodes",{})
-                        repair = sid in wanted or cfg["auto_fill"] or forced
+                        repair = sid in wanted or auto_fill(show,cfg) or forced
                         if episode in failed_eps and not repair:
                             log(title,"等待补集或手动重试")
                             continue
@@ -916,6 +936,8 @@ def execute(params, context, state):
                         if not info["latest"]:
                             info["latest"] = clean(title)
                         for disk in (disks[:1] if kind=="分享" else disks):
+                            if episode and kind!="分享" and show.get("disk_override") and show["disk_override"]!=disk:
+                                continue
                             scope, first = routes[disk]
                             if ident.startswith("live-"):
                                 first=False
@@ -949,7 +971,7 @@ def execute(params, context, state):
                                 label = "未选目标或不支持"
                             if enabled and status == "queue" and episode and cfg["smart"]:
                                 disk_done, disk_blocked = by_disk.get(disk,(done,blocked)) if kind!="分享" else ({},set())
-                                if (ep in disk_done.get(sid,set()) and not cfg["upgrade"] and not picked) or episode in disk_blocked:
+                                if (ep in disk_done.get(sid,set()) and not show.get("upgrade",cfg["upgrade"]) and not picked) or episode in disk_blocked:
                                     log(title,"同集已提交或待核对")
                                     continue
                                 options=preference(rule,show)
@@ -1584,7 +1606,8 @@ def full_run(params, context):
             save_state(state, context)
 
 
-def dashboard(params, state, context, page=0, query="", mode="all"):
+def dashboard(params, state, context, page=0, query="", mode=None):
+    if mode is None:mode=state.get("view",{}).get("mode","all")
     sources = dict(state["sources"])
     for url in manual(params):
         sources[uid(url)] = dict(url=url, enabled=True, manual=True)
@@ -1607,10 +1630,35 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
     totalShows=len(items)
     for card in cards:
         card["shows"]=sum(card["id"] in x["feeds"] for x in items)
-    counts=dict(all=totalShows,live=sum(not x["stopped"] and not x.get("ended") for x in items),
+    today=state.get("today",{}) if state.get("update_day")==time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)) else {}
+    for x in items:x["updates"]=today.get(x["id"],[])
+    todayCount=sum(len(x["updates"]) for x in items)
+    stockReport=dict(verified=sum(bool(x["verified"]) for x in items),complete=sum(bool(x["verified"] and x["complete"]) for x in items),
+                     gaps=sum(len(x["gaps"]) for x in items if x["verified"]),unknown=sum(not x["verified"] for x in items))
+    counts=dict(all=sum(not x.get("archived") for x in items),live=sum(not x["stopped"] and not x.get("ended") for x in items),
                 gaps=sum(bool(x["available"]) and not x["stopped"] for x in items),
                 paused=sum(bool(x["stopped"] or x.get("ended")) for x in items),
                 issues=sum(bool(x.get("issues") or x.get("pending_check") or x.get("stale")) for x in items))
+    counts.update(today=sum(bool(x["updates"]) for x in items),ended=sum(bool(x.get("ended")) for x in items),missing=sum(not x.get("poster") for x in items),
+                  archived=sum(bool(x.get("archived")) for x in items))
+    view=state.get("view",{})
+    order=view.get("sort","default")
+    if mode=="archived":
+        items=[x for x in items if x.get("archived")]
+    elif mode=="all" and not query:
+        items=[x for x in items if not x.get("archived")]
+    elif mode=="today":
+        items=[x for x in items if x["updates"]]
+    elif mode=="ended":
+        items=[x for x in items if x.get("ended")]
+    elif mode=="missing":
+        items=[x for x in items if not x.get("poster")]
+    if order=="name":items.sort(key=lambda x:x["name"].casefold())
+    if order=="gaps":items.sort(key=lambda x:-len(x["gaps"]))
+    if order=="air":items.sort(key=lambda x:(x.get("next_air") or ["9999"])[0])
+    if order=="issues":items.sort(key=lambda x:not (x["issues"] or x["pending_check"] or x["stale"]))
+    if order=="added":items.reverse()
+    if order=="recent":items.sort(key=lambda x:-x.get("last_resource",0))
     if mode=="issues":
         items=[x for x in items if x.get("issues") or x.get("pending_check") or x.get("stale")]
     if query:
@@ -1624,8 +1672,10 @@ def dashboard(params, state, context, page=0, query="", mode="all"):
     page=min(max(0,page),max(0,(len(items)-1)//24))
     stage=state.get("stage",{})
     a=state.get("binding",{})
-    binding=dict(id=a.get("fid",""),count=len(a.get("entries",{})),error=a.get("error",""),scanned=len(a.get("windows",{})),total=a.get("total",0))
-    return dict(binding=binding,control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+    account_ids={v.get("sid") for v in a.get("entries",{}).values()}-{None}
+    recent=set(state["checks"].get(a.get("fid"),{}).get("episodes",{}))
+    binding=dict(at=a.get("at"),mapped=len(account_ids),recent=len(account_ids&recent),id=a.get("fid",""),count=len(a.get("entries",{})),error=a.get("error",""),scanned=len(a.get("windows",{})),total=a.get("total",0))
+    return dict(template=state.get('template'),todayCount=todayCount,stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),binding=binding,control=control.status(context),interval=interval(params),counts=counts,stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=staging.overview(context),pollError=state.get("poll_error",""),cards=cards,autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -1686,10 +1736,11 @@ def safe_action(action,payload,context,state,params):
         if action.startswith("account_"):
             return account_action(action,payload,context,state,params)
         if action=="task_list":
-            return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True,payload.get("category"),payload.get("sid"),payload.get("episodes"))
+            return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True,payload.get("category"),payload.get("sid"),payload.get("episodes"),str(payload.get("query",""))[:100],payload.get("group") is True,drive=payload.get("drive",""))
         if action=="task_change":
-            reconcile.manage(context,state,payload.get("ids"),payload.get("op"),payload.get("confirmed"))
+            skipped=reconcile.manage(context,state,payload.get("ids"),payload.get("op"),payload.get("confirmed"),payload.get("partial") is True)
             save_state(state,context)
+            return dict(dashboard(params,state,context),skippedJobs=skipped or {})
         elif action=="task_check" and "ids" in payload:
             ids=payload["ids"]
             if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
@@ -1699,7 +1750,7 @@ def safe_action(action,payload,context,state,params):
             checked=[]
             if targets:
                 reconcile.check(cloud(params),context,media_get(params,3),time.monotonic()+8,True,targets,checked)
-            return dict(dashboard(params,state,context),checked=len(checked))
+            return dict(dashboard(params,state,context),checked=len(checked),checkedIds=checked,skippedIds=sorted(set(ids)-targets))
         elif action=="task_check":
             task_check(context,state,params,True,payload.get("advance") is True)
             state.pop("poll_error",None)
@@ -1737,7 +1788,7 @@ def handle_page_action(action, payload, context):
                       season=str(payload.get("season") or "")[:64],send=payload.get("send") is True,
                       episodes=[n for n in payload.get("episodes",[])[:999] if type(n)==int and 0<n<=999])
         return control.status(context,None if op=="status" else op,plan)
-    if action in ("status","calendar","libraries","task_list","probe","preview","log","wall_page"):
+    if action in ("status","calendar","libraries","task_list","probe","preview","log","wall_page") or (action=="workspace" and payload.get("op") in ("show","preview","export")):
         return page_action(action,payload,context)
     with control.exclusive(context):
         if action in ("scan","discover","submit_scan","stage_poll") or (action=="task_check" and payload.get("advance")):
@@ -1768,7 +1819,9 @@ def page_action(action,payload,context):
         save_state(state,context)
         return dashboard(params,state,context)
     if action=="calendar":
-        return dict(items=sorted([[x["next_air"][0],x.get("official") or x["name"],x["next_air"][1]] for x in state.get("series",{}).values() if x.get("next_air") and not x.get("alias") and not x.get("stop")])[:200])
+        items=sorted([x["next_air"][0],x.get("official") or x["name"],x["next_air"][1],k]
+                     for k,x in state.get("series",{}).items() if x.get("next_air") and not x.get("alias") and not x.get("stop"))
+        return dict(items=items[:200])
     if action=="import_show":
         return import_show(payload,state,params,context)
     if action=="proxy_test":
@@ -1824,24 +1877,44 @@ def page_action(action,payload,context):
         rows=result.get("items",result.get("records",[])) if isinstance(result,dict) else result
         statuses=[clean(str(x.get("status","未知")))[:30] for x in (rows or []) if isinstance(x,dict) and row[0]==x.get("title")]
         return {"text":"TTD 同名记录 · "+"、".join(statuses[:5]) if statuses else "无可确认的同名记录，请核对实际网盘。"}
+    if action=="workspace":
+        return workspace(payload,state,context,params)
     if action=="batch":
         ids=payload.get("ids",[])
         op=payload.get("op")
-        if not isinstance(ids,list) or not ids or len(ids)>500 or op not in ("pause","resume","preferences"):
+        if not isinstance(ids,list) or not ids or len(ids)>500 or op not in ("pause","resume","preferences","archive","unarchive"):
             raise ValueError("请选择要操作的番剧")
+        fields=payload.get("fields",["groups","quality","subtitle"])
+        if op=="preferences" and (not isinstance(fields,list) or not fields or any(k not in ("groups","quality","subtitle","upgrade","disk_override","fill_override") for k in fields)):
+            raise ValueError("请选择要修改的偏好")
+        keys={"preferences":[("preferred" if k=="groups" else k) for k in fields],"pause":["stop","unfollowed"],"resume":["stop","unfollowed"]}.get(op,["archived"])
+        changes={}
         for sid in ids:
             show=state.get("series",{}).get(sid)
             if not show or show.get("alias"):
                 raise ValueError("番剧已变化，请刷新")
+            before={k:show[k] for k in keys if k in show}
             if op=="preferences":
-                if payload.get("quality") not in ("","auto","2160","1440","1080","720") or payload.get("subtitle") not in ("","sc","tc","both","any"):
-                    raise ValueError("请重新选择偏好")
-                show.update(preferred=str(payload.get("groups",""))[:300],quality=payload["quality"],subtitle=payload["subtitle"])
+                for k in fields:
+                    v=payload.get(k,"")
+                    if k in ("disk_override","fill_override","upgrade") and v=="":
+                        show.pop(k,None)
+                        continue
+                    if k=="disk_override" and (v not in DRIVES or v not in (params.get("_targets") or [params.get("target")])):
+                        raise ValueError("请先在保存位置中选择网盘")
+                    if k=="fill_override" and type(v)!=bool:raise ValueError("无效的补集偏好")
+                    if (k=="quality" and v not in ("","auto","2160","1440","1080","720")) or (k=="subtitle" and v not in ("","sc","tc","both","any")) or (k=="groups" and (not isinstance(v,str) or len(v)>300)) or (k=="upgrade" and type(v)!=bool):
+                        raise ValueError("请重新选择偏好")
+                    show["preferred" if k=="groups" else k]=v
+            elif op in ("archive","unarchive"):
+                show["archived"]=op=="archive"
             else:
                 show["stop"]=op=="pause"
                 show.pop("unfollowed",None)
+            changes[sid]=[before,{k:show[k] for k in keys if k in show}]
+        state["undo"]=[keys,changes]
         save_state(state,context)
-        return dashboard(params,state,context)
+        return dashboard(params,state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],payload.get("mode"))
     if action=="episodes":
         sid=payload.get("id")
         x=state.get("series",{}).get(sid)
@@ -1851,6 +1924,8 @@ def page_action(action,payload,context):
         op=payload.get("op")
         if op not in ("owned","unown","ignore","restore"):
             raise ValueError("未知剧集操作")
+        keys=["owned","ignored"]
+        before={k:x[k] for k in keys if k in x}
         owned=set(x.get("owned",[]))
         ignored=set(x.get("ignored",[]))
         if op=="owned":
@@ -1865,6 +1940,7 @@ def page_action(action,payload,context):
         else:
             ignored.difference_update(nums)
         x.update(owned=sorted(owned),ignored=sorted(ignored))
+        state["undo"]=[keys,{sid:[before,{k:x[k] for k in keys}]}]
         save_state(state,context)
         return dashboard(params,state,context)
     if action in ("versions","pick"):
@@ -1950,7 +2026,7 @@ def page_action(action,payload,context):
                 return probe(params, url)
         raise ValueError("订阅已变更，请刷新状态后再试")
     if action == "status":
-        return dashboard(params,state,context)
+        return dashboard(params,state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],payload.get("mode",state.get("view",{}).get("mode","all")))
     if action=="source_batch":
         ids=payload.get("ids")
         if not isinstance(ids,list) or not 1<=len(ids)<=20 or type(payload.get("enabled"))!=bool:
@@ -2048,6 +2124,12 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             sid=shows.get(sid,{}).get("alias",sid)
             show=shows.get(sid,{"latest":ep})
             progress=series.progress(show,sent.get(sid,set()))
+            if kind!="分享" and show.get("disk_override") and show["disk_override"]!=disk:
+                skip[jid]="未选本番保存网盘"
+                continue
+            if category=="fill" and future_episode(show,ep):
+                skip[jid]="尚未播出"
+                continue
             if not 1<=ep+show.get("offset",0)<=999:
                 skip[jid]="偏移后集号超出范围"
                 continue
@@ -2073,7 +2155,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
                 log(title,"Emby 库存尚未核实，暂缓自动补集")
                 db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
-            if category=="fill" and not (cfg["auto_fill"] or cfg["backfill"] or sid in wanted or picked):
+            if category=="fill" and not (auto_fill(show,cfg) or cfg["backfill"] or sid in wanted or picked):
                 db.execute("UPDATE jobs SET status='old',link='' WHERE id=?",(jid,))
                 continue
             if smart or category in ("fill","manual","pick"):
@@ -2088,7 +2170,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             continue
         if upgrade and not picked:
             old=history.get(key,[])
-            if not cfg["upgrade"] or not old or kind=="分享":
+            if not show.get("upgrade",cfg["upgrade"]) or not old or kind=="分享":
                 skip[jid]="同集已受理"
                 continue
             # 升级比较不使用上一集字幕组，避免因连续性偏好反复升级。
@@ -2116,9 +2198,88 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
     return sorted((r for _,r in best.values()),key=lambda r:(r[4] in ("fill","manual"),r[5]))
 
 
+def workspace(payload,state,context,params):
+    op=payload.get("op")
+    if op=="template":
+        values=payload.get("values")
+        if (not isinstance(values,dict) or not values or set(values)-{"quality","subtitle","groups","upgrade"}
+                or values.get("quality","") not in ("","auto","2160","1440","1080","720")
+                or values.get("subtitle","") not in ("","sc","tc","both","any")
+                or values.get("upgrade","") not in ("","on","off")
+                or not isinstance(values.get("groups",""),str) or len(values.get("groups",""))>300):
+            raise ValueError("请选择有效的模板字段")
+        state["template"]=values
+        save_state(state,context)
+        return dict(template=values)
+    if op=="show":
+        show=next((x for x in wall(state,params,context) if x["id"]==payload.get("id")),None)
+        return dict(show=show) if show else dict(problem="番剧已发生变化，请刷新")
+    if op in ("export","import"):
+        keys=["quality","subtitle","preferred","upgrade"]
+        current={k:{f:v[f] for f in keys if f in v} for k,v in state.get("series",{}).items() if not v.get("alias")}
+        if op=="export":
+            result=dict(format="rss-prefs-1",shows=current)
+            if len(json.dumps(result).encode())>200000:raise ValueError("偏好超出可恢复大小，请减少条目")
+            return result
+        try:
+            data=json.loads(payload.get("data",""))
+        except (ValueError,TypeError,RecursionError):
+            raise ValueError("备份文本格式不正确") from None
+        if not isinstance(data,dict) or data.get("format")!="rss-prefs-1" or not isinstance(data.get("shows"),dict):
+            raise ValueError("请选择本插件导出的偏好")
+        changes={}
+        for sid,v in data["shows"].items():
+            if sid not in current:continue
+            if (not isinstance(v,dict) or set(v)-set(keys) or v.get("quality","") not in ("","auto","2160","1440","1080","720")
+                or v.get("subtitle","") not in ("","sc","tc","both","any") or type(v.get("upgrade",False))!=bool
+                or not isinstance(v.get("preferred",""),str) or len(v.get("preferred",""))>300):
+                raise ValueError("备份中包含无效字段")
+            changes[sid]=[current[sid],v]
+        if not changes:raise ValueError("未找到匹配的番剧")
+        for sid,(_,values) in changes.items():
+            x=state["series"][sid]
+            for k in keys:x.pop(k,None)
+            x.update(values)
+        state["undo"]=[keys,changes]
+    elif op=="view":
+        order=payload.get("sort","default")
+        mode=payload.get("mode","all")
+        if order not in ("default","recent","name","air","gaps","issues","added") or mode not in ("all","live","gaps","issues","paused","archived","ended","missing","today"):
+            raise ValueError("无效的显示方式")
+        state["view"]=dict(sort=order,mode=mode,compact=payload.get("compact") is True)
+    elif op=="policy":
+        mode=payload.get("mode")
+        if mode not in ("host","new","view","fill"):raise ValueError("请选择追更方式")
+        if mode=="fill" and not params.get("inventory",True):raise ValueError("请先在本体设置中启用库存核对")
+        raw=context["params"]
+        state["policy"]=dict(base=[raw.get("active",True),raw.get("auto_fill",False)],mode=mode) if mode!="host" else {}
+    elif op=="undo" and state.get("undo"):
+        keys,changes=state.pop("undo")
+        for sid,(before,after) in changes.items():
+            show=state.get("series",{}).get(sid)
+            if not show or {k:show[k] for k in keys if k in show}!=after:
+                raise ValueError("偏好已发生变化，无法安全撤销")
+            for k in keys:show.pop(k,None)
+            show.update(before)
+    elif op=="preview":
+        source=Path(str(payload.get("name",""))[:240]).name
+        title=str(payload.get("title",""))[:100].strip()
+        season,ep=payload.get("season"),payload.get("episode")
+        if not title or not source or type(season)!=int or type(ep)!=int:raise ValueError("请填写片名、季集和文件名")
+        return dict(name=staging.stem(title,season,ep,Path(source).stem)+Path(source).suffix)
+    else:raise ValueError("未知操作")
+    save_state(state,context)
+    return dashboard(effective(context["params"],context),state,context,int(payload.get("page",0)),str(payload.get("query",""))[:100],state.get("view",{}).get("mode","all"))
+
+
 def effective(params,context):
     p = dict(params)
     p.setdefault("active",True)
+    choice=load_state(context).get("policy",{})
+    if choice and choice["base"]==[context.get("params",params).get("active",True),context.get("params",params).get("auto_fill",False)]:
+        mode=choice["mode"]
+        p.update(_policy=mode,auto_fill=mode=="fill" and p.get("inventory",True),backfill=False)
+        if not p.get("_only"):p["active"]=mode!="view"
     path = Path(context["data_dir"])/"connection.json"
     if path.exists():
         config = json.loads(path.read_text(encoding="utf8"))
@@ -2335,16 +2496,20 @@ def wall(state,params,context):
         progress["processing"]=sorted(trace.get("processing",set())-library)
         progress["unconfirmed"]=sorted(set(progress["sent"])-set(progress["confirmed"])-set(progress["downloaded"])-set(progress["processing"]))
         progress["pending_check"]=[ep for sid,ep in held if sid==k]
-        waiting=progress_saved|set(progress["sent"])|set(progress["pending_check"])
+        waiting=set(progress["processing"])|set(progress["downloaded"])|progress_saved|set(progress["sent"])|set(progress["pending_check"])
         progress["gaps"]=sorted(set(progress["gaps"])-waiting)
         progress["by_disk"]={disk:sorted(idx[k]) for disk,idx in disks.items() if idx.get(k)}
         selected=params.get("_targets") or [params.get("target")]
         if params.get("_auto"):
             selected=[state.get("auto_disk")]
         destinations={disk for fid in show_feeds.get(k,()) for disk in (state.get("rules",{}).get(fid,{}).get("targets") or selected) if disk in DRIVES}
+        if show.get("disk_override"):
+            destinations &= {show["disk_override"]}
         progress["disk_gaps"]={disk:sorted(set(series.progress(dict(show,inventory=[]),set())["gaps"])-set(disks.get(disk,{}).get(k,()))) for disk in destinations}
         if len(destinations)>1:
             progress["gaps"]=sorted(set().union(*(set(g)-set(disks.get(disk,{}).get(k,())) for disk,g in progress["disk_gaps"].items()))-set(progress["pending_check"])-set(show.get("inventory",[])))
+        busy=set(progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"])
+        progress["gaps"]=[n for n in progress["gaps"] if n not in busy and not future_episode(show,n)]
         rows=index.get(k,{})
         found={v["ep"] for v in rows.values()} if rows else visible.get(k,set())
         eligible={v["ep"] for v in rows.values() if v["eligible"]} if rows else found

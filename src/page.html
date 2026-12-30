@@ -3,10 +3,10 @@
 <button id="settings">设置</button><button id="plus" class="primary">＋ 添加订阅</button></header>
 <section id="guide" aria-label="连接状态">
 <div id="signals" aria-live="polite"><span id="rssSignal">RSS 待读取</span><span id="apiSignal">本体 待读取</span><span id="saveSignal">转存 待读取</span><span id="fillSignal">补番 待读取</span></div>
-<button id="connectMikan">同步蜜柑</button><button id="stockCheck">核对 Emby</button><button id="test">测试连接</button><button id="wizard">保存位置</button>
+<button id="setup">新手设置</button><button id="undo" hidden>撤销上次修改</button><details id="extras"><summary>更多操作</summary><div class="tools"><button id="connectMikan">同步蜜柑</button><button id="stockCheck">核对 Emby</button><button id="test">测试连接</button><button id="wizard">保存位置</button></div></details>
 </section>
 <div id="stockNote" class="muted"></div><details id="moreOptions"><summary>保存路径与自动检查</summary><div id="locations" aria-live="polite"></div><button id="scheduleToggle">暂停自动检查</button></details>
-<p id="issue" role="status" hidden></p>
+<div id="overview" class="tools"></div><progress id="runProgress" hidden aria-label="已检查订阅"></progress><p id="issue" role="status" hidden></p>
 <section id="checks" hidden aria-live="polite"></section>
 <details id="manual"><summary>新手指南</summary>
 <ol><li>蜜柑只需复制「我的订阅」里的个人 RSS，无需在插件登录。也可以点「同步蜜柑」连接账号，自动查找历史季度。近期没有更新的番剧还可在「我的订阅」点「导入已有订阅」批量补齐。也支持其他 RSS 或 Atom 地址。</li>
@@ -16,6 +16,7 @@
 </details>
 <nav aria-label="追更管理"><button id="wall" aria-pressed="true">追更墙</button><button id="subs" aria-pressed="false">我的订阅</button><button id="tasks">任务中心</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>立即检查并转存</button><button id="all" title="只检查资源" disabled>立即检查</button><button id="refresh" title="重新读取已保存的状态" aria-label="刷新状态">↻</button></div></nav>
 <section id="filters"><div id="chips"></div><button hidden id="sourceBatch">批量管理订阅</button><button hidden id="bulkFeed">导入已有订阅</button><button hidden id="batch">批量管理</button><button hidden id="posters">补全海报</button>
+<select id="sort" aria-label="番剧排序"><option value="default">默认排序</option><option value="recent">最近更新</option><option value="added">最近添加</option><option value="name">名称排序</option><option value="air">即将播出</option><option value="gaps">缺集最多</option><option value="issues">异常优先</option></select><button id="density">紧凑列表</button>
 <input type="search" id="find" aria-label="查找追更" placeholder="搜索番剧或字幕组" maxlength="100" autocomplete="off"></section><p role="alert" id="error"></p><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
 <button id="retryLoad" hidden>重新加载</button>
 <div id="list" class="wall" aria-busy="true"><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div><div class="ghost" aria-hidden="true"><div></div><i></i><i></i><i></i></div></div><button id="help" hidden>查看设置步骤</button>

@@ -76,6 +76,10 @@ def database(context):
 
 
 def put(db,t,phase):
+    events=t.setdefault("events",[])
+    if not events or events[-1][1]!=phase:
+        events.append([int(time.time()),phase])
+        t["events"]=events[-24:]
     t["phase"]=phase
     with db:
         db.execute("INSERT OR REPLACE INTO handoff VALUES(?,?,?,?)",(t["id"],time.time(),phase,json.dumps(t)))

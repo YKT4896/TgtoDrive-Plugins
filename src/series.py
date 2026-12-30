@@ -1,6 +1,7 @@
 """RSS 剧集解析、候选排序及追更记录。"""
 import hashlib
 import datetime
+import time
 import re
 import unicodedata
 from urllib.parse import urlencode
@@ -106,9 +107,11 @@ def remember(state, info, title):
     key, name, season, ep = parsed
     book = state.setdefault("series",{})
     raw = book.setdefault(key,dict(name=name,season=season,latest=0))
-    raw["latest"] = max(raw["latest"],ep)
     key = raw.get("alias",key)
     show = book[key]
+    if ep>show["latest"] or "last_resource" not in show:
+        show["last_resource"]=time.time()
+    raw["latest"] = max(raw["latest"],ep)
     show["latest"] = max(show["latest"],ep)
     info.setdefault("episodes",{}).setdefault(key,[]).append(ep)
     return key,ep

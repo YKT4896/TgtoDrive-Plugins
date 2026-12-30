@@ -129,6 +129,85 @@ class Verification(unittest.TestCase):
         with patch.object(p,"request",return_value=dict(tmdb_id=42,season=1,episode=2)):
             check(task)
 
+    def act(self,action="workspace",**payload):
+        return p.handle_page_action(action,payload,self.ctx)
+
+    def test_patch_and_undo(self):
+        self.show.update(preferred="A",quality="720",subtitle="tc")
+        p.save_state(self.state,self.ctx)
+        self.act("batch",ids=["s"],op="preferences",fields=["quality"],quality="1080",subtitle="",groups="")
+        saved=p.load_state(self.ctx)["series"]["s"]
+        self.assertEqual((saved["quality"],saved["subtitle"],saved["preferred"]),("1080","tc","A"))
+        self.act(op="undo")
+        self.assertEqual(p.load_state(self.ctx)["series"]["s"],self.show)
+        self.act("batch",ids=["s"],op="pause")
+        changed=p.load_state(self.ctx)
+        changed["series"]["s"]["stop"]=False
+        p.save_state(changed,self.ctx)
+        with self.assertRaises(ValueError):self.act(op="undo")
+
+    def test_policy_and_preview(self):
+        self.act(op="policy",mode="view")
+        self.assertFalse(p.effective(self.ctx["params"],self.ctx)["active"])
+        self.assertTrue(p.effective(dict(self.ctx["params"],_only="a",active=True),self.ctx)["active"])
+        self.act(op="policy",mode="fill")
+        self.assertTrue(p.effective(self.ctx["params"],self.ctx)["auto_fill"])
+        self.ctx["params"]["active"]=False
+        self.assertFalse(p.effective(self.ctx["params"],self.ctx)["active"])
+        r=self.act(op="preview",title="星海",season=1,episode=2,name="Test 1080p HEVC.mkv")
+        self.assertIn("S01E02",r["name"])
+        self.assertIn("1080p",r["name"])
+        self.assertTrue(r["name"].endswith(".mkv"))
+
+    def test_preference_backup(self):
+        self.show.update(quality="1080",preferred="A",owned=[1,2],upgrade=True)
+        p.save_state(self.state,self.ctx)
+        backup=self.act(op="export")
+        self.assertEqual(backup["shows"]["s"],dict(quality="1080",preferred="A",upgrade=True))
+        self.act("batch",ids=["s"],op="preferences",fields=["quality"],quality="720")
+        self.act(op="import",data=json.dumps(backup))
+        self.assertEqual(p.load_state(self.ctx)["series"]["s"],self.show)
+        backup["shows"]["s"]["owned"]=[5]
+        with self.assertRaises(ValueError):self.act(op="import",data=json.dumps(backup))
+
+    def test_archive_and_view(self):
+        self.show.update(next_air=["2099-01-01",3])
+        p.save_state(self.state,self.ctx)
+        self.assertEqual(self.act("calendar")["items"][0][-1],"s")
+        self.assertTrue(p.future_episode(self.show,3))
+        self.assertEqual(self.act("batch",op="archive",ids=["s"])["wall"],[])
+        self.act(op="view",sort="name",compact=True,mode="archived")
+        r=self.act("status")
+        self.assertTrue(r["view"]["compact"])
+        self.assertFalse(r["wall"][0]["stopped"])
+        self.assertEqual(self.act(op="show",id="s")["show"]["id"],"s")
+
+    def test_batch_limits(self):
+        p.save_state(self.state,self.ctx)
+        with self.assertRaises(ValueError):self.act("batch",ids=["s"],op="preferences",fields=["disk_override"],disk_override="115")
+        self.act("batch",ids=["s"],op="preferences",fields=["fill_override","upgrade"],fill_override=True,upgrade=False)
+        show=p.load_state(self.ctx)["series"]["s"]
+        self.assertTrue(p.auto_fill(show,{}))
+        self.assertFalse(p.auto_fill(show,{"_policy":"new"}))
+        self.assertFalse(show["upgrade"])
+
+    def test_saved_template(self):
+        p.save_state(self.state,self.ctx)
+        self.act(op="template",values={"quality":"1080","upgrade":"off"})
+        self.assertEqual(self.act("status")["template"]["upgrade"],"off")
+        with self.assertRaises(ValueError):self.act(op="template",values={"token":"sample"})
+
+    def test_latest_and_today(self):
+        info={}
+        with patch.object(series.time,"time",return_value=10):
+            sid,_=series.remember(self.state,info,"星海 S01E01")
+        with patch.object(series.time,"time",return_value=20):
+            series.remember(self.state,info,"星海 S01E02")
+        self.assertEqual(self.state["series"][sid]["last_resource"],20)
+        self.state.update(today={sid:[2]},update_day=time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)))
+        p.save_state(self.state,self.ctx)
+        self.assertEqual(self.act("status",mode="today")["todayCount"],1)
+
     def test_fields(self):
         m=p.manifest()
         def names(nodes):

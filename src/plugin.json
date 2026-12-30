@@ -52,6 +52,7 @@
       "folders",
       "import_show",
       "task_list",
+      "workspace",
       "task_change",
       "task_check",
       "stage_verify",

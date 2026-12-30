@@ -17,6 +17,9 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='submit_scan'){window.sent=(window.sent||0)+1;return {accepted:1,fills:0,queued:0}}
  if(a==='unknown')return {count:1,items:[{id:'one',source:'来源',title:'测试合集'}],shows:[]};
  if(a==='posters'){window.filled=(window.filled||0)+1;return s}
+ if(a==='batch')window.lastBatch=p;
+ if(a==='workspace'&&p.op==='view'){s.view=p;return s}
+ if(a==='workspace'&&p.op==='preview')return {name:'示例 S01E08 1080p.mkv'};
  if(a==='wall_page')return {...s,mode:p.mode,query:p.query,wall:s.wall.filter(x=>x.name.includes(p.query))};
  if(a==='probe'){
  if(window.failed)return {status:'失败',ms:32,detail:p.api?'HTTP 401，请核对令牌':'订阅超时'};
@@ -27,6 +30,8 @@ window.TTD={root:document.querySelector('#app'),onThemeChange(){},theme:'light',
  if(a==='import_show'){(window.imported??=[]).push(p.mid);return {existing:false}}
  if(a==='versions')return {total:1,items:[{key:'one',group:'A',title:'星海',ep:2,quality:'1080',subtitle:'sc',recommended:true}]};
  if(a==='episodes')window.marked=p.episodes;
+ if(a==='task_list'&&window.large)return {count:515,issues:0,rows:Array.from({length:Math.min(30,515-p.offset)},(_,i)=>({id:'big'+(i+p.offset),sid:'big',title:'test',phase:'已移交',checkable:true}))};
+ if(a==='task_check'&&window.large&&p.ids){window.batches.push(p.ids.length);await new Promise(resolve=>window.finishBatch=resolve);return {...s,checkedIds:p.ids}}
  if(a==='task_list'&&window.many)return {count:32,issues:1,rows:Array.from({length:p.offset?2:30},(_,i)=>({id:'job'+(p.offset+i),sid:'show',title:'星海 '+(p.offset+i),phase:i?'已移交':'下载失败',issue:!i}))};
  if(a==='task_list')return {count:1,issues:1,rows:[{id:'demo',sid:'show',title:'星海 S01E02',phase:'下载失败',issue:true}]};
  if(a==='task_change'){window.changed=p.op;return s}
@@ -57,7 +62,8 @@ assert.strictEqual(await page.textContent('h1'),'RSS追更订阅');
 assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
 assert((await page.textContent('#summary')).includes('6 小时'));
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
-await click('保存位置');await click('打开设置');
+await page.locator('#extras summary').click();await click('新手设置');await click('一键自检');await page.getByLabel('脱敏诊断信息').waitFor();
+await click('关闭面板');await click('保存位置');await click('打开设置');
 await page.evaluate(()=>window.demo.connected=true);await click('刷新状态');await click('保存位置');
 assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
 await click('保存设置');await page.locator('#moreOptions summary').click();await page.locator('#locations').getByText(/Video/).waitFor();
@@ -90,11 +96,18 @@ await page.locator('.art.unknown').click();await page.getByText('测试合集').
 await page.fill('#find','星海');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===1);
 await page.fill('#find','');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===8);
 await page.waitForFunction(()=>window.filled>=7);
+await click('紧凑列表');await page.locator('#list.compact').waitFor();await click('海报视图');
+await click('批量管理');await page.getByLabel('全选本页').check();
+await page.getByText('修改画质、字幕和升级偏好',{exact:true}).click();
+await click('高画质优先');await click('应用偏好到所选番剧');await click('应用偏好到所选番剧');
+assert.deepStrictEqual(await page.evaluate(()=>window.lastBatch.fields),['quality']);
 await click('批量管理');await page.getByLabel('全选本页').check();await click('暂停所选');
 await page.locator('.cover').first().click();if(process.env.RSS_SHOT)await page.screenshot({path:process.env.RSS_SHOT+'detail'+width+'.png'});
 assert(await page.evaluate(()=>document.querySelector('#panel').scrollWidth<=document.querySelector('#panel').clientWidth+1));
+await page.getByLabel('集数范围').fill('1-2,3');await click('按范围选择');
+assert.strictEqual(await page.locator('.episodeGrid [aria-pressed=true]').count(),3);
 await click('追更偏好');await page.getByLabel('沿用订阅与全局偏好').uncheck();await click('＋ 字幕组 A');
-await click('关闭面板');
+await click('关闭面板');assert((await page.textContent('#panelError')).includes('尚未保存'));await click('关闭面板');
 await click('补全海报');await page.waitForFunction(()=>window.filled>=14);
 await page.evaluate(()=>window.failed=true);await click('测试连接');
 await page.locator('#issue').getByText(/401/).waitFor();
@@ -132,14 +145,24 @@ await click('开始导入');await page.locator('#panelBody').getByText('新增 2
 assert.deepStrictEqual(await page.evaluate(()=>window.imported),['3887','4110']);
 await page.locator('#panelClose').click();assert.strictEqual(await page.locator('#account').count(),0);
 await click('保存位置');await click('115 自动改名 · 设置');
+await page.getByText('试试看文件会改成什么名字').click();await click('预览改名');await page.getByText('示例 S01E08 1080p.mkv').waitFor();
 await click('保存并开启自动改名');assert((await page.textContent('#panelError')).includes('监控'));
 await page.locator('#panelBody input[type=checkbox]').check();await click('保存并开启自动改名');
+if(width===360){
+ await page.evaluate(()=>{window.batches=[];window.large=true});
+ await click('任务中心');await click('全选筛选结果');await page.getByText('已选 515 / 515',{exact:true}).waitFor();
+ await click('核对所选');await page.waitForFunction(()=>window.finishBatch);
+ await click('停止后续批次');await page.evaluate(()=>window.finishBatch());
+ await page.getByText(/未执行 507 项/).waitFor();
+ assert.deepStrictEqual(await page.evaluate(()=>window.batches),[8]);
+ await click('关闭面板');await page.evaluate(()=>window.large=false)
+}
 await page.evaluate(()=>window.many=true);
 await click('任务中心');await click('全选本页');
 assert.strictEqual(await page.locator('.taskRow input:checked').count(),30);
 await click('反选本页');assert.strictEqual(await page.locator('.taskRow input:checked').count(),0);
 await click('全选筛选结果');await click('下一页');await page.getByText('已选 32 / 32',{exact:true}).waitFor();
-await click('清空选择');await click('只选失败');
+await click('清空选择');await click('只选失败');await page.getByText('已选 2 / 32',{exact:true}).waitFor();
 assert.strictEqual(await page.locator('.taskRow input:checked').count(),1);
 await page.locator('#panelClose').click();await page.evaluate(()=>window.many=false);
 await click('任务中心');await page.getByText('下载失败',{exact:true}).waitFor();

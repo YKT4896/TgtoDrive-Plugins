@@ -157,10 +157,11 @@ def index(context,shows):
     return result
 
 
-def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None):
+def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive=""):
     shows=state.get("series",{})
     rows=[]
     known=tasks(context)
+    providers={}
     replaced={position(t,shows) for t in known.values() if t["phase"] not in TERMINAL}
     for t in known.values():
         sid,ep=position(t,shows)
@@ -175,10 +176,12 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
             phase="已换源"
         ignored=ep in shows.get(sid,{}).get("ignored",[])
         rows.append(dict(id=t["id"],title=t["stem"],original=list(t.get("original",{}).values())[:5],phase=phase,note=t.get("note",""),
-                         ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
+                         files=list(t.get("names",{}).values())[:5],events=t.get("events",[]),checkable=t["phase"] in ARCHIVE,ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
                          issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
     if jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone():
+                providers=dict(db.execute("SELECT id,provider FROM job_targets"))
             for jid,title,status in db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold','failed','queue') ORDER BY rowid DESC"):
                 if jid in known:
                     continue
@@ -191,9 +194,26 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
                     phase="库存已确认"
                 rows.append(dict(id=jid,title=title,phase=phase,sid=sid,ep=ep,ignored=ep in inv.get("ignored",[]),
                         issue=status in ("hold","failed"),note="TTD 直转，无法跟踪具体文件" if phase=="已受理" else ""))
+    for r in rows:
+        r["drive"]="115" if r["id"] in known else providers.get(r["id"],r["id"].split(":")[-1])
+        if r["drive"] not in ("115","123","guangya"):r["drive"]=""
+    if drive:rows=[r for r in rows if r["drive"]==drive]
     if season:
         rows=[r for r in rows if r["sid"]==season and (not episodes or r["ep"] in episodes)]
-    rows.sort(key=lambda r:(not r["issue"],r["ignored"]))
+    if query:
+        rows=[r for r in rows if query.casefold() in " ".join([r["title"],*r.get("original",[]),str(r["ep"] or ""),r["phase"],shows.get(r["sid"],{}).get("name","")]).casefold()]
+    hidden=set(state.get("hidden_jobs",[]))
+    for r in rows:
+        r["done"]=not r["issue"] and r["phase"] in ("已入库","库存已确认","已换源","已归档")
+        r["hidden"]=r["done"] and r["id"] in hidden
+        r["name"]=shows.get(r["sid"],{}).get("name","")
+        events=r.get("events",[])
+        r["stalled"]=bool(events and not r["done"] and time.time()-events[-1][0]>86400)
+    rows=[r for r in rows if r["hidden"]==(category=="hidden")]
+    rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["ignored"]))
+    if category in ("hidden","failed","stalled","checkable","organize_failed"):
+        rows=[r for r in rows if {"hidden":r["hidden"],"failed":r["phase"] in FAILED,"stalled":r["stalled"],"checkable":r.get("checkable"),"organize_failed":r["phase"]=="整理失败"}[category]]
+        category=None
     bad=sum(1 for r in rows if r["issue"])
     if category:
         def section(r):
@@ -205,10 +225,22 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         rows=[r for r in rows if section(r)==category]
     if issues:
         rows=[r for r in rows if r["issue"]]
+    if all_ids:return {r["id"] for r in rows}
     return dict(rows=rows[offset:offset+30],count=len(rows),issues=bad,offset=offset)
 
 
-def manage(context,state,ids,op,confirmed):
+def manage(context,state,ids,op,confirmed,partial=False):
+    if op in ("hide","unhide"):
+        if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
+            raise ValueError("请选择已完成的记录")
+        hidden=set(state.get("hidden_jobs",[]))
+        if op=="hide":
+            allowed=page(context,state,category="done",all_ids=True)
+            if set(ids)-allowed:raise ValueError("完成状态已变化，请刷新")
+            hidden.update(ids)
+        else:hidden.difference_update(ids)
+        state["hidden_jobs"]=sorted(hidden)
+        return
     if not isinstance(ids,list) or not ids or len(ids)>500 or op not in ("ignore","restore","retry","missing","alternate"):
         raise ValueError("请选择 1 至 500 项任务")
     if op in ("retry","missing","alternate") and confirmed is not True:
@@ -218,30 +250,44 @@ def manage(context,state,ids,op,confirmed):
     with closing(sqlite3.connect(jobs_path(context))) as jobs,closing(staging.database(context)) as db,jobs:
         todo=[]
         targets=set()
+        rejected={}
+        if not all(isinstance(j,str) for j in ids):raise ValueError("无效的任务编号")
+        active={position(v,shows) for v in known.values() if v["phase"] not in TERMINAL}
+        if op in ("retry","alternate"):
+            for jid,title in jobs.execute("SELECT id,title FROM jobs WHERE status IN ('done','hold','queue')"):
+                if jid in known:continue
+                p=series.parse(title)
+                if p:active.add((shows.get(p[0],{}).get("alias",p[0]),p[3]))
         for jid in dict.fromkeys(ids):
-            row=jobs.execute("SELECT title,status FROM jobs WHERE id=?",(jid,)).fetchone()
-            if not row:
-                raise ValueError("任务已变化，请刷新")
-            p=series.parse(row[0])
-            if not p:
-                raise ValueError("此资源没有明确的季集信息")
-            sid=shows.get(p[0],{}).get("alias",p[0])
-            if sid not in shows:
-                raise ValueError("番剧信息已变更")
-            t=known.get(jid)
-            if op in ("retry","alternate") and any(position(v,shows)==(sid,p[3]) and v["phase"] not in TERMINAL for v in known.values()):
-                raise ValueError("同集已有其他任务，请先核对")
-            if op in ("retry","alternate") and row[1]!="failed":
-                raise ValueError("请先确认文件缺失或下载失败")
-            if op=="missing" and (row[1] not in ("done","hold") or (t and t["phase"] not in ARCHIVE)):
-                raise ValueError("仍在处理的任务不能标记缺失")
-            if op in ("retry","alternate","missing"):
-                if (sid,p[3]) in targets:
-                    raise ValueError("同集选择了多条记录，请每集仅选一个资源")
-                targets.add((sid,p[3]))
-                if follow.verified(shows[sid]) and p[3] in shows[sid].get("inventory",[]):
-                    raise ValueError("Emby 已收录此集，未执行重复补集")
-            todo.append((jid,sid,p[3],t))
+            try:
+                row=jobs.execute("SELECT title,status FROM jobs WHERE id=?",(jid,)).fetchone()
+                if not row:
+                    raise ValueError("任务已变化，请刷新")
+                p=series.parse(row[0])
+                if not p:
+                    raise ValueError("此资源没有明确的季集信息")
+                sid=shows.get(p[0],{}).get("alias",p[0])
+                if sid not in shows:
+                    raise ValueError("番剧信息已变更")
+                t=known.get(jid)
+                if op in ("retry","alternate") and (sid,p[3]) in active:
+                    raise ValueError("同集已有其他任务，请先核对")
+                if op in ("retry","alternate") and row[1]!="failed":
+                    raise ValueError("请先确认文件缺失或下载失败")
+                if op=="missing" and (row[1] not in ("done","hold") or (t and t["phase"] not in ARCHIVE)):
+                    raise ValueError("仍在处理的任务不能标记缺失")
+                if op in ("retry","alternate","missing"):
+                    if (sid,p[3]) in targets:
+                        raise ValueError("同集选择了多条记录，请每集仅选一个资源")
+                    targets.add((sid,p[3]))
+                    if follow.verified(shows[sid]) and p[3] in shows[sid].get("inventory",[]):
+                        raise ValueError("Emby 已收录此集，未执行重复补集")
+                todo.append((jid,sid,p[3],t))
+            except ValueError as exc:
+                if not partial:raise
+                rejected[jid]=str(exc)
+        if op in ("ignore","restore") and todo:
+            state["undo"]=[["ignored"],{sid:[{"ignored":shows[sid]["ignored"]} if "ignored" in shows[sid] else {},{}] for _,sid,_,_ in todo}]
         for jid,sid,ep,t in todo:
             show=shows[sid]
             skipped=set(show.get("ignored",[]))
@@ -251,6 +297,7 @@ def manage(context,state,ids,op,confirmed):
                 skipped.discard(ep)
             show["ignored"]=sorted(skipped)
             if op in ("ignore","restore"):
+                state["undo"][1][sid][1]={"ignored":show["ignored"]}
                 continue
             if op=="missing":
                 if t:
@@ -266,4 +313,4 @@ def manage(context,state,ids,op,confirmed):
                 show.setdefault("retry_episodes",{})[str(ep)]="" if op=="alternate" else jid
             show.pop("inventory_time",None)
             show.pop("inventory",None)
-
+        return rejected

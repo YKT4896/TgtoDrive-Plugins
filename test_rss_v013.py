@@ -51,6 +51,33 @@ class Recovery(unittest.TestCase):
     def op(self,op):
         return p.handle_page_action("task_change",dict(op=op,ids=[self.task()["id"]],confirmed=True),self.ctx)
 
+    def test_search_and_partial_retry(self):
+        self.submit()
+        self.dl=-1
+        self.check()
+        task=self.task()
+        self.assertEqual(task["events"][-1][1],"下载失败")
+        self.assertEqual(r.page(self.ctx,p.load_state(self.ctx),query="星海",category="failed")["count"],1)
+        self.assertEqual(r.page(self.ctx,p.load_state(self.ctx),query="其他")["count"],0)
+        res=p.handle_page_action("task_change",dict(op="retry",ids=["gone",task["id"]],confirmed=True,partial=True),self.ctx)
+        self.assertIn("gone",res["skippedJobs"])
+        self.assertEqual(self.submit(),1)
+
+    def test_hide_keeps_ledger(self):
+        self.submit()
+        with r.staging.database(self.ctx) as db:
+            task=next(iter(r.tasks(self.ctx).values()))
+            task["note"]=""
+            r.staging.put(db,task,"已换源")
+        db.close()
+        state=p.load_state(self.ctx)
+        r.manage(self.ctx,state,[task["id"]],"hide",True)
+        self.assertEqual(r.page(self.ctx,state)["count"],0)
+        self.assertEqual(r.page(self.ctx,state,category="hidden")["count"],1)
+        self.assertIn(task["id"],r.tasks(self.ctx))
+        r.manage(self.ctx,state,[task["id"]],"unhide",True)
+        self.assertEqual(r.page(self.ctx,state)["count"],1)
+
     def test_season_conflict(self):
         self.submit()
         self.file("星海.S01E01.1080p.mkv")
