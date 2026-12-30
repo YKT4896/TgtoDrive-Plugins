@@ -213,6 +213,23 @@ def deleted(c,cid):
             and str(rows[0].get("area_id",rows[0].get("aid"))) in ("7","120"))
 
 
+def confirm_created(c,cid,parent,name,label):
+    # 新建成功后，115 的路径查询可能暂时仍返回根目录。只复查读取，不重发创建。
+    try:
+        return location(c,cid)
+    except MissingPath:
+        time.sleep(0.25)
+    try:
+        return location(c,cid)
+    except MissingPath:
+        # listing 对非根目录还会验证返回的父目录编号。
+        prefix=location(c,parent)["path"] if parent!="0" else ""
+        matches=[row for row in listing(c,parent) if row[1].casefold()==name.casefold()]
+        if matches==[(cid,name,False)]:
+            return dict(id=cid,parent=parent,path=prefix+"/"+name)
+        raise StageError("115 "+label+"目录已创建，目录列表尚未确认新编号，请稍后核对") from None
+
+
 def recover_location(c,loc,label,removed,lookup):
     parent=str(loc["parent"])
     prefix,sep,name=loc["path"].rpartition("/")
@@ -242,9 +259,14 @@ def recover_location(c,loc,label,removed,lookup):
     if not removed:
         raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
     try:
-        new=location(c,create(c,parent,name))
+        created=create(c,parent,name)
     except Exception:
         raise StageError("115 "+label+"目录补建结果待核对，请检查同名目录及写入权限") from None
+    try:
+        new=confirm_created(c,created,parent,name,label)
+    except StageError:raise
+    except Exception:
+        raise StageError("115 "+label+"目录已创建，暂时无法确认路径，请稍后核对") from None
     if new["path"]!=loc["path"] or new["parent"]!=parent:
         raise StageError("115 "+label+"目录补建后路径不符，请核对")
     new["replaces"]=[loc["id"],*loc.get("replaces",[])][:16]

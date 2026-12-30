@@ -110,7 +110,10 @@ if(process.env.RSS_PROGRESS_UI){
   Object.assign(window.demo,{connected:true,inventoryEnabled:false,siteCount:1,cards:[{id:'test',name:'星海',enabled:true,recent:[]}]});
   const call=TTD.call;window.batches=0;
   TTD.call=async(a,p)=>{
-   if(a==='stage_verify')return {verified:true,repaired:['暂存'],stage:window.demo.stage,resume:true};
+   if(a==='stage_verify'){
+    if(window.verifyFail)return {problem:'暂存目录待核实'};
+    return {verified:true,repaired:['暂存'],stage:window.demo.stage,resume:!window.queueWarn,queueWarning:window.queueWarn}
+   }
    if(a==='submit_scan'&&p.quickBatch){
     if(++window.batches===1)return {accepted:3,episodes:[1,2,3],queued:7,scanned:20};
     await new Promise(resolve=>window.thaw=resolve);
@@ -141,6 +144,14 @@ if(process.env.RSS_PROGRESS_UI){
  await click('核对两个目录');
  await page.locator('#panel').getByText(/已恢复暂存目录/).waitFor();
  assert(!(await page.textContent('#issue')).includes('115 校验失败'));
+ await page.evaluate(()=>window.verifyFail=true);
+ await click('核对两个目录');
+ await page.locator('#panelError').getByText('暂存目录待核实').waitFor();
+ assert(!(await page.textContent('#panel')).includes('已恢复暂存目录'));
+ await page.evaluate(()=>{window.verifyFail=false;window.queueWarn='排队任务未能重新调度'});
+ await click('核对两个目录');
+ await page.locator('#panel').getByText(/均可访问.*排队任务未能重新调度/).waitFor();
+ assert.strictEqual(await page.textContent('#panelError'),'');
  await page.locator('#panelClose').click();
  await page.locator('#runProgress').waitFor({state:'hidden'});
  await click('检查并转存');await page.waitForFunction(()=>window.thaw);

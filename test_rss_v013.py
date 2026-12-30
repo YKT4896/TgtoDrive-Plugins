@@ -216,6 +216,54 @@ class Recovery(unittest.TestCase):
         self.assertEqual(p.handle_page_action("stage_verify",{},self.ctx)["repaired"],[])
         self.assertFalse(self.c.downloads)
 
+    def test_stage_delayed_path_after_creation(self):
+        self.remove_directory("stage")
+        read=self.c.fs_files
+        delayed=[]
+        def files(args,**kw):
+            if args["cid"]=="3" and len(delayed)<2:
+                delayed.append(True)
+                return dict(state=True,path=[dict(cid="0",name="根目录")])
+            return read(args,**kw)
+        with patch.object(self.c,"fs_files",side_effect=files),patch.object(self.c,"fs_mkdir",wraps=self.c.fs_mkdir) as mkdir:
+            out=p.handle_page_action("stage_verify",{},self.ctx)
+            self.assertEqual(out["repaired"],["暂存"])
+            self.assertEqual(len(delayed),2)
+            self.assertEqual(p.load_state(self.ctx)["stage"]["stage"]["id"],"3")
+            self.assertTrue(p.handle_page_action("stage_verify",{},self.ctx)["verified"])
+            mkdir.assert_called_once()
+            self.assertFalse(self.c.downloads)
+
+    def test_stage_unconfirmed_creation_not_accepted(self):
+        self.remove_directory("stage")
+        read=self.c.fs_files
+        def delayed(args,**kw):
+            if args["cid"]=="3":return dict(state=True,path=[])
+            result=read(args,**kw)
+            if args["cid"]=="0" and "3" in self.c.items:
+                result["data"].append(dict(cid="93",n="番剧中转"))
+                result["count"]+=1
+            return result
+        with patch.object(self.c,"fs_files",side_effect=delayed),patch.object(self.c,"fs_mkdir",wraps=self.c.fs_mkdir) as mkdir:
+            out=p.handle_page_action("stage_verify",{},self.ctx)
+            self.assertIn("尚未确认",out["problem"])
+            self.assertNotEqual(p.load_state(self.ctx)["stage"]["stage"]["id"],"3")
+            mkdir.assert_called_once()
+            self.assertFalse(self.c.downloads)
+
+    def test_stage_queue_error_is_separate(self):
+        state=p.load_state(self.ctx)
+        state["stage_error"]="旧目录错误"
+        p.save_state(state,self.ctx)
+        with patch.object(p,"resume_stage_queue",side_effect=p.sqlite3.OperationalError("private")):
+            out=p.handle_page_action("stage_verify",{},self.ctx)
+        self.assertTrue(out["verified"])
+        self.assertFalse(out["resume"])
+        self.assertIn("排队任务",out["queueWarning"])
+        self.assertNotIn("private",str(out))
+        self.assertNotIn("stage_error",p.load_state(self.ctx))
+        self.assertFalse(self.c.downloads)
+
     def test_stage_target_deleted_during_download(self):
         self.assertEqual(self.submit(),1)
         self.file()

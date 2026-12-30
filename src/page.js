@@ -721,12 +721,24 @@ function stagePanel(){
   const saved=await invoke('stage_on',{stage:stage.id,target:target.id,confirmed:true},e.currentTarget);
   if(saved){panel.close();render(saved);activity('已启用 115 暂存 · '+saved.stage.stage.path+' → '+saved.stage.target.path)}
  },'primary');
+ const verification=el(body,'div','','muted');
+ verification.setAttribute('role','status');
  if(config.enabled)btn(body,'核对两个目录',async e=>{
+  verification.textContent='正在核对已保存的暂存和移交目录…';
   const r=await invoke('stage_verify',{},e.currentTarget);
+  if(!body.contains(verification))return;
+  verification.textContent='';
   if(r?.verified){
-   if(r.stage){state.stage=r.stage;stage=r.stage.stage;target=r.stage.target;describe()}
+   if(r.stage){
+    if(stage===config.stage)stage=r.stage.stage;
+    if(target===config.target)target=r.stage.target;
+    describe();
+    Object.assign(config,r.stage);state.stage=config
+   }
    const message=r.repaired?.length?'已恢复'+r.repaired.join('、')+'目录。':'115 目录已核对。';
-   state.stageError='';signals();activity(message);note(message+'已确认 115 账号、暂存和移交目录均可访问。'+(r.resume?'后台下次调度会重新检查排队任务。':''))}
+   state.stageError='';signals();activity(message);
+   verification.textContent=message+'已保存的暂存和移交目录均可访问。'+(r.queueWarning||(r.resume?'后台下次调度会重新检查排队任务。':''))
+  }
  });
  if(config.enabled)btn(body,'关闭自动改名',e=>update('stage_off',{},e));
  if(!target)use.click()

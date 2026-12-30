@@ -140,10 +140,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.17", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.18", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.17 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.18 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -2368,9 +2368,20 @@ def cloud_action(action,payload,context,state,params):
             if not settings.get("stage"):
                 raise ValueError("请先启用暂存")
             repaired=staging.validate(c,settings,lambda:save_state(state,context))
-            resume=resume_stage_queue(context,state,params)
-            if state.pop("stage_error",None) or resume:save_state(state,context)
-            return dict(verified=True,resume=resume,repaired=repaired,stage={k:settings[k] for k in ("stage","target","enabled")})
+            # 目录检查和本地队列调度分别报告，后者失败不能推翻网盘核对结果。
+            resume=False
+            warning=""
+            try:
+                resume=resume_stage_queue(context,state,params)
+            except (sqlite3.Error,OSError,ValueError,RuntimeError,KeyError,TypeError):
+                warning="排队任务未能重新调度，请稍后点「检查并转存」。"
+            if state.pop("stage_error",None) or resume:
+                try:save_state(state,context)
+                except OSError:
+                    resume=False
+                    warning="未能保存最新检查状态，请检查插件数据目录。"
+            return dict(verified=True,resume=resume,queueWarning=warning,repaired=repaired,
+                        stage={k:settings[k] for k in ("stage","target","enabled")})
         if action=="stage_default":
             v=media_get(params)("/api/media/providers")["transfer"]["targets"]["115"]
             return staging.default_target(c,v)
