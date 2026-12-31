@@ -210,7 +210,7 @@ if(process.env.RSS_PROGRESS_UI){
  assert.strictEqual(await page.textContent('#panelError'),'');
  await page.locator('#panelClose').click();
  await page.locator('#runProgress').waitFor({state:'hidden'});
- await click('检查并转存');await page.waitForFunction(()=>window.thaw);
+ await page.locator('#checkMenu summary').click();await click('检查并转存');await page.waitForFunction(()=>window.thaw);
  await page.locator('#runTime').getByText(/已等待 [1-9]/).waitFor();
  assert((await page.textContent('#activity')).includes('刚受理第 1、2、3 集 · 本订阅排队 7 项'));
  assert.strictEqual(await page.locator('#runProgress').evaluate(x=>x.value),0.3);
@@ -234,12 +234,12 @@ if(process.env.RSS_PROGRESS_UI){
  await page.waitForFunction(()=>window.retryPayload?.id==='test'&&!document.querySelector('#sendNow').disabled);
  assert.strictEqual(await page.evaluate(()=>window.batches),2);
  await page.evaluate(()=>window.longWait=true);
- await click('检查并转存');
+ await page.locator('#checkMenu summary').click();await click('检查并转存');
  await page.locator('#activity').getByText(/网盘操作间隔保护.*后可继续.*进度已保留/).waitFor();
  await page.waitForFunction(()=>!document.querySelector('#sendNow').disabled);
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.evaluate(()=>{window.longWait=false;window.throttle=1});
- await click('检查并转存');
+ await page.locator('#checkMenu summary').click();await click('检查并转存');
  await page.locator('#activity').getByText(/1 秒后继续/).waitFor();
  await page.locator('#issue').getByText(/请求受限.*后可重试/).waitFor();
  await page.waitForFunction(()=>!document.querySelector('#sendNow').disabled);
@@ -306,7 +306,7 @@ if(process.env.RSS_RECOVERY_UI){
  await click('我的订阅');await click('异常');
  await page.locator('#list').getByText(/预计重试/).waitFor();
  await page.locator('#sites').click();await page.getByText(/后台暂缓至/).waitFor();await click('关闭面板');
- await click('追更墙');await click('同步订阅');
+ await click('追更墙');await page.locator('#checkMenu summary').click();await click('同步订阅');
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
  await page.locator('#matches summary').click();await page.locator('#matches').getByText('星海 - 02').waitFor();
@@ -323,7 +323,7 @@ if(process.env.RSS_RECOVERY_UI){
    return call(a,p)
   }
  });
- await page.locator('#sendNow').click();
+ await page.locator('#checkMenu summary').click();await page.locator('#sendNow').click();
  await page.waitForFunction(()=>document.querySelector('#issue').textContent.includes('移交目录已移动'));
  assert.strictEqual(await page.getByRole('button',{name:'检查 115 目录'}).count(),1);
  assert(!(await page.textContent('#activity')).includes('移交目录已移动'));
@@ -367,7 +367,7 @@ if(process.env.RSS_RECOVERY_UI){
 if(process.env.RSS_STOCK_UI){
  await page.evaluate(()=>{const s=window.demo;Object.assign(s,{inventoryEnabled:true,stockSynced:Date.now()/1000,stockDue:Date.now()/1000+21600,stockServer:'测试库',connected:true,cards:[{id:'example',name:'星海',enabled:true}]});const call=window.TTD.call;window.order=[];window.TTD.call=async(a,p)=>{window.order.push(a);if(a==='submit_scan')window.payload=p;return call(a,p)};document.querySelector('#refresh').onclick()});
  await page.getByText(/预计核对/).first().waitFor();
- await click('同步订阅');
+ await page.locator('#checkMenu summary').click();await click('同步订阅');
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
  assert(await page.evaluate(()=>order.includes('verify_stock')&&order.indexOf('verify_stock')<order.indexOf('scan')));
  await page.evaluate(()=>{
@@ -377,11 +377,11 @@ if(process.env.RSS_STOCK_UI){
   const call=window.TTD.call;
   window.TTD.call=async(a,p)=>{if(a==='scan')window.forced=p.forceSearch;return call(a,p)}
  });
- await page.locator('#all').click();
+ await page.locator('#checkMenu summary').click();await page.locator('#all').click();
  await page.locator('#activity').getByText(/已追平 1 部.*无需检索/).waitFor();
  await page.locator('.art .dot[data-color=blue]').waitFor();
  const stockCalls=await page.evaluate(()=>window.verified);
- await page.locator('#sendNow').click();
+ await page.locator('#checkMenu summary').click();await page.locator('#sendNow').click();
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('本轮无需检索')&&!document.querySelector('#sendNow').disabled);
  assert(await page.evaluate(n=>window.verified===n&&!order.includes('submit_scan'),stockCalls));
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='scan').length),1);
@@ -438,7 +438,7 @@ if(process.env.RSS_STOCK_UI){
  await page.close();
  continue
 }
-assert(await page.locator('#settings').isHidden());assert(await page.locator('header #sites').isVisible());
+assert(await page.locator('#settings').isHidden());assert(await page.locator('#primaryNav #sites').isVisible());
 assert.strictEqual(await page.textContent('h1'),'番剧追更');
 assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
 assert((await page.textContent('#summary')).includes('已启用 0 个资源站'));assert(await page.getByText('先添加资源站',{exact:true}).isVisible());
@@ -454,7 +454,7 @@ await page.locator('#advanced > summary').click();await click('添加备用 RSS'
 await page.locator('#single').getByText('已读取订阅').waitFor();
 await click('预览内容');await click('确认添加');assert.strictEqual(await page.locator('.cover').count(),0);await click('我的订阅');
 await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');
-await click('同步订阅');await page.waitForFunction(()=>window.verified>0);
+await page.locator('#checkMenu summary').click();await click('同步订阅');await page.waitForFunction(()=>window.verified>0);
 assert(!await page.evaluate(()=>window.sent));
 await click('追更墙');await page.locator('.cover').click();
 await page.getByLabel('第 2 集 可补集').click();await click('查看版本');await page.getByText('偏好推荐').waitFor();
@@ -509,7 +509,7 @@ await click('暂停');await click('恢复');await click('运行记录');await cl
 await click('基础设置');assert(await page.evaluate(()=>window.opened));
 assert(!await page.evaluate(()=>window.sent));
 await page.evaluate(()=>window.demo.active=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('追更墙');
-await click('同步订阅');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
+await page.locator('#checkMenu summary').click();await click('同步订阅');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
 assert(!await page.evaluate(()=>window.sent));
 const [send,scan]=await Promise.all(['#sendNow','#all'].map(sel=>page.locator(sel).boundingBox()));
 assert(send.x+send.width<=scan.x && Math.abs(send.y-scan.y)<12);
@@ -521,12 +521,12 @@ await click('追更墙');
 await page.locator('.cover').getByText(/已入库 1 集 · 缺 11 集/).waitFor();
 await page.locator('.cover').getByText(/转存任务 · 2 集/).waitFor();
 await page.evaluate(()=>window.freeze=true);
-await click('检查并转存');await page.waitForFunction(()=>window.thaw);
+await page.locator('#checkMenu summary').click();await click('检查并转存');await page.waitForFunction(()=>window.thaw);
 await click('暂停');await page.evaluate(()=>{window.freeze=false;window.thaw()});
 await click('继续');await page.waitForFunction(()=>window.sent===2);
 await page.waitForFunction(()=>document.querySelector('#controls').hidden);
 await page.evaluate(()=>{window.freeze=true;window.thaw=null});
-await click('检查并转存');await page.waitForFunction(()=>window.thaw);
+await page.locator('#checkMenu summary').click();await click('检查并转存');await page.waitForFunction(()=>window.thaw);
 await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;window.thaw()});
 await page.waitForFunction(()=>!document.querySelector('#all').disabled);
 assert.strictEqual(await page.evaluate(()=>window.sent),3);

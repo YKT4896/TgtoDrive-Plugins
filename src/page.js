@@ -49,6 +49,13 @@ for(const [id,path] of Object.entries({
 function signal(id,text,tone='idle'){
  const node=$(id);node.textContent=text;node.dataset.tone=tone;
 }
+$('health').append($('signals'),$('stockNote'));
+$('discover').onclick=()=>discoverShows();
+$('preferences').onclick=()=>setup();
+$('quickCheck').onclick=()=>$(state.active&&state.connected?'sendNow':'all').click();
+$('forceCheck').onclick=()=>checkNow(state.cards.filter(x=>x.enabled&&!x.waitingSite),$('forceCheck'),undefined,false,[],false,true);
+$('checkMenu').addEventListener('click',e=>{if(e.target.tagName==='BUTTON')$('checkMenu').open=false});
+document.addEventListener('pointerdown',e=>{for(const id of ['health','checkMenu'])if(!$(id).contains(e.target))$(id).open=false});
 function signals(){
  if(!state)return;
  const feeds=state.cards.filter(c=>c.enabled&&!c.waitingSite);
@@ -75,7 +82,7 @@ function signals(){
  $('sourceBatch').hidden=logs!==false||state.cards.filter(c=>!c.manual).length<2;
 
  $('setup').textContent=state.cards.length?'追更设置':'新手设置';
- $('rssSignal').hidden=!bad.length;
+ $('rssSignal').hidden=false;
  if(state.stageError)problems.unshift(state.stageError);
  else if(state.stageFeeds)problems.unshift('115 有未提交任务');
  if(state.pollError)problems.push(state.pollError);
@@ -94,6 +101,10 @@ function signals(){
  if(!state.connected&&feeds.length)problems.push('仅查看更新无需令牌。要转存，请在「设置」填写 OpenAPI 令牌。');
  else if(pass&&!targets.length)problems.push('请在保存位置中选择网盘。');
  else if(state.active&&pass&&!api.targets?.length)problems.push('本体可访问，但未返回网盘配置。请打开保存位置核对目录。');
+ const health=$('healthText');
+ const warn=problems.length||state.counts?.stockAlarms||state.drivePauses?.length;
+ health.dataset.tone=warn?'bad':pass?'ok':'idle';
+ health.textContent=(warn?'需核对':state.control?.auto===false?'后台已关闭':pass?'运行正常':state.connected?'本体已配置':'待配置')+(state.nextCheck&&state.control?.auto!==false?' · '+when(state.nextCheck):'');
  clearTimeout(guardTimer);
  const pauses=(state.drivePauses||[]).filter(x=>x.manual||x.until>Date.now()/1000);
  const limited=pauses.some(x=>x.provider==='115');
@@ -2364,7 +2375,9 @@ function render(s){
   if(s.counts.stockAlarms)el(overview,'span',s.counts.stockAlarms+' 部库存骤降，自动保存已暂停，请到番剧详情核对','warn');
   const phases=s.tasks?.counts||{};
   const sum=names=>names.reduce((n,k)=>n+(phases[k]||0),0);
-  if(s.counts.needed!=null)el(overview,'span',(s.counts.uncertain?'已核实待补 '+s.counts.needed+' 集 · '+s.counts.uncertain+' 部库存待核对':'实际待补 '+s.counts.needed+' 集')+' · 115 下载/排队 '+sum(['下载中','网盘排队中','已提交待查询'])+' · 待改名/移交 '+sum(['已下载','待改名','待移交'])+' · 整理中 '+sum(['已移交','等待整理'])+' · 等待库存 '+sum(['已整理，待核实']),'muted');
+  if(s.counts.needed!=null)btn(overview,'实际待补 '+s.counts.needed+' 集',()=>$('refill').click());
+  const working=sum(['下载中','网盘排队中','已提交待查询','已下载','待改名','待移交','已移交','等待整理','已整理，待核实']);
+  if(working)btn(overview,'处理中 '+working+' 项',()=>$('tasks').click());
   if(s.todayCount)btn(overview,'今日发现更新 '+s.todayCount+' 集',()=>wallPage(0,'today'));
   if(s.counts.gaps)btn(overview,s.counts.gaps+' 部可补集',()=>wallPage(0,'gaps'));
   if(s.counts.issues)btn(overview,s.counts.issues+' 部需要处理',()=>wallPage(0,'issues'));
@@ -2387,7 +2400,8 @@ function render(s){
  $('sendNow').disabled=$('all').disabled;
  $('sendNow').hidden=$('all').hidden=!enabled.length||logs===false;
  $('summary').textContent='已追 '+(s.trackingCount??s.totalShows??0)+' 部 · 已启用 '+(s.siteCount||0)+' 个资源站';
- $('sites').textContent='管理资源站 · '+(s.siteCount||0);
+ $('quickCheck').disabled=$('forceCheck').disabled=$('all').disabled;
+ $('quickCheck').textContent=enabled.length?'立即检查':'暂无订阅';
  const hint=$('siteHint');hint.replaceChildren();
  hint.hidden=!!s.siteCount||(!s.totalShows&&!s.cards.length);
  if(!hint.hidden){

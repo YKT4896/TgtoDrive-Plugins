@@ -395,3 +395,26 @@ main .cover small.stockLine{white-space:normal;overflow:visible;line-height:1.45
 #activity:has(button){flex-wrap:wrap}
 
 [data-color=yellow]{--dot:#e6c229}
+
+#primaryNav{position:sticky;top:0;z-index:8;background:var(--ttd-bg,#fff);margin:0;padding:3px 0}
+main.dark #primaryNav,main.dark #health[open] #signals,main.dark #checkMenu div{background:#121c2b;color:#e4edf6}
+#primaryNav .tabs{width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0}
+#primaryNav button{font-size:clamp(12px,2vw,15px);padding:12px 0}
+nav .minor,#runTools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav .minor button{font-size:13px;padding:5px 0}
+#runTools{margin-left:auto;gap:3px}
+#quickCheck{border-radius:9px 0 0 9px;padding:8px 14px}
+#checkMenu{position:relative}
+#checkMenu summary{list-style:none;background:#08796b;color:white;border-radius:0 9px 9px 0;padding:8px 12px}
+#checkMenu div{position:absolute;right:0;top:100%;background:var(--ttd-bg,#fff);box-shadow:0 8px 30px #0003;z-index:9;padding:8px;border-radius:10px;width:190px}
+#checkMenu button{display:block;width:100%;padding:9px;color:inherit}
+#health{margin-left:auto;font-size:13px;max-width:100%}
+#health[open]{flex:1 0 100%;order:5}
+#healthText::before{content:'● ';color:#8393a5}
+#healthText[data-tone=ok]::before{color:#1fb788}
+#healthText[data-tone=bad]::before{color:#e99343}
+#health #signals{display:flex;flex-wrap:wrap;gap:8px;padding:8px;border-radius:10px}
+#health #stockNote{color:inherit}
+#guide{padding:4px 0;background:none}
+#background{font-size:13px}
+@media(max-width:600px){main header #health{grid-column:1/-1;grid-row:2;margin:0}nav .minor{width:100%;justify-content:space-between;gap:3px}nav .minor button{font-size:12px}}
