@@ -261,7 +261,7 @@ def overview(known,shows):
     return dict(counts=counts,rows=rows)
 
 
-def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30,known=None):
+def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30,known=None,origin="",wait=0):
     shows=state.get("series",{})
     rows=[]
     if category=="retained":known={}
@@ -285,7 +285,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     if jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
             # 无库存重排、隐藏或混合任务时，直转列表可在 SQL 中分页。
-            fast=not (known or category or drive or season or query or group or issues or compact or all_ids or
+            fast=not (origin or wait or known or category or drive or season or query or group or issues or compact or all_ids or
                       state.get("hidden_jobs") or any(x.get("ignored") or follow.verified(x) for x in shows.values()))
             if fast and db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
                 direct_count=db.execute("SELECT count(*) FROM jobs WHERE status IN ('done','hold','failed','queue')").fetchone()[0]
@@ -312,6 +312,13 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
                     phase="库存已确认"
                 rows.append(dict(id=jid,title=title,phase=phase,sid=sid,ep=ep,ignored=ep in inv.get("ignored",[]),
                         issue=status in ("hold","failed"),note="TTD 直转，无法跟踪具体文件" if phase=="已受理" else ""))
+    if origin:
+        matches=set()
+        if jobs_path(context).exists():
+            with closing(sqlite3.connect(jobs_path(context))) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='origins'").fetchone():
+                    matches={key for key, in db.execute("SELECT id FROM origins WHERE label=?",(origin,))}
+        rows=[r for r in rows if r["id"] in matches]
     if category=="retained":category=None
     for r in rows:
         r["drive"]="115" if r["id"] in known else providers.get(r["id"],r["id"].split(":")[-1])
@@ -331,7 +338,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         age=r["waitingSeconds"]=0 if r["done"] or r.get("paused") else elapsed(r)
         r["stalled"]=age>=threshold
         if age>=21600:r["issue"]=True
-    rows=[r for r in rows if r["hidden"]==(category=="hidden")]
+    rows=[r for r in rows if r["hidden"]==(category=="hidden") and r["waitingSeconds"]>=wait]
     rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
     phases={"queue":{"待提交"},"rename":{"已下载","待改名","改名待核对"},"handoff":{"待移交","移交待核对"},
             "sync":{"已整理，待核实"},"library":{"已入库","库存已确认"}}

@@ -501,47 +501,57 @@ function relative(t){
  const minutes=Math.floor((Date.now()/1000-t)/60);
  return minutes<0?when(t):minutes<1?'刚刚':minutes<60?minutes+' 分钟前':minutes<1440?Math.floor(minutes/60)+' 小时前':when(t)
 }
-async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Map(),query='',group=false,summary='',disk='',snapshot=null){
+async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Map(),query='',group=false,summary='',disk='',snapshot=null,origin='',wait=''){
  const returning=!sid&&secondary!=='tasks';
  if(sid)showPanel('本季任务');
  else if(secondary!=='tasks')switchPage('tasks');
  const body=sid?$('panelBody'):$('secondary');
  const present=()=>sid?panel.open:secondary==='tasks';
  if(!sid){
-  taskView=[offset,issues,'',[],new Map(),query,group,'',disk];
+  taskView=[offset,issues,'',[],new Map(),query,group,'',disk,null,origin,wait];
   body.replaceChildren()
  }
  const busy=el(body,'p','正在读取任务…','muted');
  if(sid)panel.classList.add('wide');
- const fetchPage=(i,compact=false)=>invoke('task_list',{offset:i,compact,limit:10,sid,episodes,query,group,drive:disk,issues:issues===true,category:typeof issues==='string'?issues:''});
+ const fetchPage=(i,compact=false)=>invoke('task_list',{offset:i,compact,limit:10,sid,episodes,query,group,drive:disk,origin,wait,issues:issues===true,category:typeof issues==='string'?issues:''});
  const stopClock=elapsed(busy,'正在读取任务',()=>present()&&body.contains(busy));
  const list=snapshot||await fetchPage(offset);
  stopClock();
  if(!body.contains(busy))return;
- if(!list){busy.textContent='暂未读取到任务。';btn(body,'重新读取任务',()=>tasksPanel(offset,issues,sid,episodes,chosen,query,group,summary,disk));return}
+ if(!list){busy.textContent='暂未读取到任务。';btn(body,'重新读取任务',()=>tasksPanel(offset,issues,sid,episodes,chosen,query,group,summary,disk,null,origin,wait));return}
  busy.remove();
  if(Number.isInteger(list.offset))offset=list.offset;
- const again=(n=offset,selected=chosen,result='',page=null)=>tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk,page);
+ const again=(n=offset,selected=chosen,result='',page=null)=>tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk,page,origin,wait);
  if(offset&&!list.rows.length)return again(0,chosen,summary);
- const filters=el(body,'details','','taskFilters');filters.open=!!(query||disk);el(filters,'summary','搜索与筛选'+(query?' · '+query:'')+(disk?' · '+drive(disk):''));
+ const filters=el(body,'details','','taskFilters');filters.open=!!(query||disk||origin||wait);el(filters,'summary','搜索与筛选'+(query?' · '+query:'')+(disk?' · '+drive(disk):''));
  const controls=el(filters,'div','','tools');
  const search=input('搜索任务',query,'search',controls);search.placeholder='番名、集数或文件名';search.maxLength=100;
  const source=choice(controls,'网盘',[['','全部网盘'],['115','115 网盘'],['123','123 云盘'],['guangya','光鸭']],disk);
- const resetSearch=()=>tasksPanel(0,issues,sid,episodes,new Map(),search.value.trim(),group,'',source.value);
- source.onchange=resetSearch;
+ const label=choice(controls,'任务来源',[['','全部来源'],...['手动补番','手动转存','自动追新','自动补番','画质升级','失败重试'].map(k=>[k,k])],origin);
+ const duration=choice(controls,'等待时长',[['','不限时长'],['600','至少 10 分钟'],['3600','至少 1 小时'],['21600','至少 6 小时']],wait);
+ const resetSearch=()=>tasksPanel(0,issues,sid,episodes,new Map(),search.value.trim(),group,'',source.value,null,label.value,duration.value);
+ source.onchange=label.onchange=duration.onchange=resetSearch;
  search.onkeydown=e=>{if(e.key==='Enter')resetSearch()};
  btn(controls,'搜索',resetSearch);
  if(query)btn(controls,'清空搜索',()=>{search.value='';resetSearch()});
- btn(controls,group?'取消分组':'按番剧分组',()=>tasksPanel(0,issues,sid,episodes,chosen,query,!group,'',disk));
+ btn(controls,group?'取消分组':'按番剧分组',()=>tasksPanel(0,issues,sid,episodes,chosen,query,!group,'',disk,null,origin,wait));
  const tabs=el(body,'div','','tools taskTabs');
  const groups=[[false,'全部任务'],[true,'需核对 '+list.issues],['queue','待提交'],['working','下载中'],['rename','已下载待改名'],['handoff','待移交'],['organize','整理中'],['sync','等待库存同步'],['library','已入库'],['verify','已提交待核实'],['done','已完成'],['failed','下载失败或缺失'],['organize_failed','整理失败'],['active','进行中'],['paused','已暂停处理'],['stalled','阶段等待过久'],['retained','已保留防重'],['orphan','失去关联'],['hidden','已隐藏']];
- const filterTasks=k=>tasksPanel(0,k,sid,episodes,new Map(),query,group,'',disk);
+ const filterTasks=k=>tasksPanel(0,k,sid,episodes,new Map(),query,group,'',disk,null,origin,wait);
  if(matchMedia('(max-width:640px)').matches){
   const menu=el(tabs,'select');menu.setAttribute('aria-label','任务分类');
   for(const [k,v] of groups)el(menu,'option',v).selected=issues===k;
   menu.onchange=()=>filterTasks(groups[menu.selectedIndex][0])
- }else for(const [k,v] of groups)
-  btn(tabs,v,()=>filterTasks(k)).setAttribute('aria-pressed',String(issues===k));
+ }else{
+  const primary=[false,'active',true,'done','paused'];
+  for(const k of primary)btn(tabs,groups.find(g=>g[0]===k)[1],()=>filterTasks(k)).setAttribute('aria-pressed',String(issues===k));
+  const extra=groups.filter(([k])=>!primary.includes(k));
+  const menu=el(tabs,'select');menu.setAttribute('aria-label','任务分类');
+  el(menu,'option','更多分类').disabled=true;
+  for(const [k,v] of extra)el(menu,'option',v);
+  menu.selectedIndex=1+extra.findIndex(([k])=>issues===k);
+  menu.onchange=()=>filterTasks(extra[menu.selectedIndex-1][0])
+ }
  const actions=el(body,'div','','tools');
  btn(actions,'刷新列表',()=>{recentReads.clear();again()});
  btn(actions,'继续处理全部任务',async e=>{
@@ -645,7 +655,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
    if(ack&&!ack.checked){msg.textContent='请先确认停止跟踪所选任务';return}
    box.remove();stop.hidden=false;let done=0,error='';
    let snapshot=null;
-   const view={offset,issues:issues===true,category:typeof issues==='string'?issues:'',sid,episodes,query,group,drive:disk};
+   const view={offset,issues:issues===true,category:typeof issues==='string'?issues:'',sid,episodes,query,group,drive:disk,origin,wait};
    for(const plan of plans){
     if(cancel||!present()||!body.contains(tools))break;
     if(!plan.count)continue;
@@ -2214,10 +2224,15 @@ function subscriptionCard(host,c){
    const del=btn(f,'移除',()=>{del.hidden=true;const cancel=btn(f,'取消',()=>{del.hidden=false;cancel.remove();ok.remove()});const ok=btn(f,'确认移除',async e=>render(await invoke('remove',{id:c.id},e.currentTarget)))});
   }
 }
+let foregroundTimer;
 function renderTimes(s){
+ clearTimeout(foregroundTimer);
  const times=[];
  if(s.control?.auto===false)times.push('后台已暂停');
- else if(s.control?.foregroundAt&&Date.now()/1000-s.control.foregroundAt<60)times.push('前台优先至 '+when(s.control.foregroundAt+60));
+ else if(s.control?.foregroundAt&&Date.now()/1000-s.control.foregroundAt<60){
+  times.push('前台优先至 '+when(s.control.foregroundAt+60));
+  foregroundTimer=setTimeout(()=>{if(state===s)renderTimes(s)},Math.max(50,(s.control.foregroundAt+60)*1000-Date.now()+50))
+ }
  else if(s.remaining)times.push('本轮剩余 '+s.remaining+' 个订阅');
  if(s.manualPending)times.push('手动补番剩余 '+s.manualPending+' 集');
  if(s.reviewPolicy)times.push('旧版补番与升级已暂缓，请核对追更设置');

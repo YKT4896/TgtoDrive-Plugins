@@ -727,6 +727,32 @@ class Test(unittest.TestCase):
                 self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True,season=self.sid,episodes=[2],stockOnly=True)["accepted"],0)
                 self.assertEqual(seen,["库存"])
 
+    def test_round_dispatch(self):
+        self.episodic(*["星海 - %02d 1080P"%i for i in range(1,5)])
+        cfg=dict(self.ctx["params"],inventory=False,metadata=False,interval="6")
+        now=m.time.time()
+        with patch.object(m.time,"time",return_value=now) as clock:
+            self.assertEqual(m.run(cfg,self.ctx)["accepted"],0)
+            cfg["auto_fill"]=True
+            clock.return_value+=60
+            self.assertEqual(m.run(cfg,self.ctx)["accepted"],0)
+            clock.return_value=now+21600
+            for i in range(6):
+                m.run(cfg,self.ctx)
+                clock.return_value+=60
+            self.assertEqual(len(self.srv.calls),2)
+            tasks=self.act("task_list")["rows"]
+            self.assertEqual(sum(row.get("origin")=="自动补番" for row in tasks),2)
+            self.assertEqual(self.act("task_list",origin="自动补番")["count"],2)
+            self.assertEqual(self.act("task_list",origin="手动补番")["count"],0)
+            self.assertEqual(self.act("task_list",wait="600")["count"],0)
+            cfg["auto_fill"]=False
+            clock.return_value=now+43200
+            self.episodic(*["星海 - %02d 1080P"%i for i in (1,2,3,4,2,5)])
+            m.run(cfg,self.ctx)
+            self.assertEqual(len(self.srv.calls),3)
+            self.assertTrue(self.srv.calls[-1][1]["link"].endswith("6"))
+
     def test_manual_center_dispatch(self):
         with self.independent(*["星海 - %02d 1080P"%i for i in range(1,6)]):
             cfg=self.ctx["params"]
@@ -1108,7 +1134,7 @@ class Test(unittest.TestCase):
         self.assertEqual(self.go(backfill=True)["accepted"],1)
         self.assertEqual(self.go(backfill=True)["accepted"],0)
         self.episodic("[B] 星海 S01E01 1080P","[A] 星海 S01E01 2160P","[B] 星海 S01E01 2160P")
-        self.assertEqual(self.go()["accepted"],1)
+        self.assertEqual(self.go(upgrade=True)["accepted"],1)
         self.assertEqual([c[1]["link"][-1] for c in self.srv.calls],["1","3"])
 
     def test_default_4k_upgrade(self):

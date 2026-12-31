@@ -176,4 +176,76 @@ class Changes(unittest.TestCase):
         self.assertEqual(result["page"]["count"],4899)
 
 
+    def test_three_days(self):
+        cfg=dict(feeds="\n".join(f"https://example.org/{i}" for i in range(100)),active=False,inventory=False,interval="6")
+        state=p.load_state(self.ctx)
+        ctx=dict(self.ctx,_heartbeat=True,params=cfg)
+        calls=[]
+        def scan(params,context):
+            calls.append((state["autoRound"]["start"],params["_batch_feed"]))
+            return dict(accepted=0)
+        start=1800000000
+        with patch.object(time,"time",return_value=start) as clock,patch.object(p,"load_state",return_value=state), \
+             patch.object(p,"save_state"),patch.object(p,"full_run",side_effect=scan),patch.object(p.guard,"pauses",return_value=[]),patch.object(p.control,"blocked",return_value=False):
+            for minute in range(4320):
+                clock.return_value=start+minute*60
+                if minute%33==7:state.update(stock_requested=True,next_attempt=clock.return_value,continue_queue=True)
+                p.run_cycle(cfg,ctx)
+        self.assertEqual(len(calls),1200)
+        self.assertEqual(set(calls),{(start+i*21600,p.uid(f)) for i in range(12) for f in cfg["feeds"].splitlines()})
+
+
+    def test_retry_round(self):
+        cfg=dict(feeds="https://example.org/a",active=True,inventory=False,interval="6",token="fake")
+        fid=p.uid(cfg["feeds"])
+        state=p.load_state(self.ctx)
+        state.update(autoRound=dict(start=1000,remaining=[],dispatch=[]),stage=dict(enabled=True),
+                     stage_retry=dict(feeds=[fid],round=1000,at=99999))
+        p.save_state(state,self.ctx)
+        with patch.object(time,"time",return_value=22600),patch.object(p,"resume_pending",side_effect=AssertionError),patch.object(p,"full_run",return_value={}) as scan:
+            p.run(cfg,self.ctx)
+            scan.assert_called_once()
+            self.assertNotIn("stage_retry",p.load_state(self.ctx))
+        state=dict(autoRound=dict(start=1,remaining=["b","a"],dispatch=["a"]))
+        self.assertEqual(p.cycle_window(state,["a","b"],1,3601)["remaining"],["b","a"])
+
+    def test_pending_inventory(self):
+        cfg=dict(feeds="https://example.org/a\nhttps://example.org/b",token="fake")
+        feeds=list(map(p.uid,cfg["feeds"].splitlines()))
+        state=p.load_state(self.ctx)
+        state.update(series=dict(a=dict(name="星海")),inventory_cache=dict(pending=True),manualQueue=[dict(sid="a",ep=2,feeds=feeds)])
+        p.save_state(state,self.ctx)
+        with patch.object(p,"full_run",side_effect=[dict(incomplete=True),dict(scanned=0),dict(accepted=1)]) as dispatch:
+            for _ in range(3):
+                p.advance_refill(cfg,self.ctx,p.load_state(self.ctx))
+            self.assertEqual([c.args[0]["_only"] for c in dispatch.call_args_list],[feeds[0],*feeds])
+            self.assertFalse(p.load_state(self.ctx)["manualQueue"])
+
+
+    def test_stop_restart(self):
+        cfg=dict(feeds="https://example.org/a",interval="6",active=False,inventory=False)
+        state=p.load_state(self.ctx)
+        state.update(manualQueue=[dict(sid="a",ep=1,feeds=[])],autoRound=dict(start=100,remaining=["a"],dispatch=["a"]))
+        p.save_state(state,self.ctx)
+        with patch.object(time,"time",return_value=1800000000) as clock,patch.object(p,"full_run",return_value={}) as scan:
+            p.control.status(self.ctx,"stop")
+            p.run(cfg,self.ctx)
+            self.assertNotIn("manualQueue",p.load_state(self.ctx))
+            clock.return_value+=21599
+            p.run(cfg,dict(self.ctx))
+            scan.assert_not_called()
+            clock.return_value+=1
+            p.run(cfg,dict(self.ctx))
+            scan.assert_called_once()
+
+    def test_outage_no_replay(self):
+        cfg=dict(feeds="https://example.org/a",interval="6",active=False,inventory=False)
+        with patch.object(time,"time",return_value=1800000000) as clock,patch.object(p,"full_run",side_effect=[RuntimeError("offline"),{}]) as scan:
+            with self.assertRaises(RuntimeError):p.run(cfg,self.ctx)
+            for delta in (60,600,7200,21599,21600):
+                clock.return_value=1800000000+delta
+                p.run(cfg,dict(self.ctx))
+            self.assertEqual(scan.call_count,2)
+
+
 if __name__=="__main__":unittest.main()

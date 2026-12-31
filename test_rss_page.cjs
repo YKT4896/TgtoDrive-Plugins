@@ -112,10 +112,10 @@ if(process.env.RSS_UPDATE_UI){
    if(a==='workspace'&&p.op==='refills')return {pending:window.plan?2:0,items:[{id:'a',name:'星海',season:1,missing:3,waiting:1,available:[3],gaps:[3,4],suggested:true},{id:'b',name:'云海',season:2,missing:1,waiting:0,available:[2],gaps:[2]}]};
    if(a==='workspace'&&p.op==='plan_refill'){window.plan=p.items;return {pending:2}}
    if(a==='workspace'&&p.op==='cancel_refill'){window.plan=null;return {cancelled:true}}
-   if(a==='task_list')return {count:1,issues:0,rows:[{id:'demo',title:'星海',phase:'待改名',stalled:true}]};
+   if(a==='task_list'){window.reads=(window.reads||0)+1;return {count:1,issues:0,rows:[{id:'demo',title:'星海',phase:'待改名',stalled:true}]}}
    if(a==='task_change'){
     if(!p.confirmed)return {token:'preview',count:1,stopped:1,protected:0};
-    window.action=p;return {deleted:1,tasks:{counts:{}}}
+    window.action=p;return {deleted:1,page:{offset:0,count:1,issues:0,rows:[{id:'second',title:'云海',phase:'待改名'}]},tasks:{counts:{}}}
    }
    if(a==='sites')return p.op==='coverage'?{total:3,offset:p.offset?3:2,hits:1,errors:p.offset?1:0,version:'v'}:{items:[{host:'example.org',enabled:true,hits:2,errors:0,sampleCount:9,checked:'now'}]};
    return base(a,p)
@@ -138,6 +138,7 @@ if(process.env.RSS_UPDATE_UI){
  await click('删除此项并允许重新下载');
  await page.getByLabel(/停止跟踪 1 条/).check();await page.getByLabel(/已核实网盘及下载队列/).check();await click('确认删除记录');
  await page.waitForFunction(()=>action.mode==='release'&&action.allowRetry);
+ assert.equal(await page.evaluate(()=>window.reads),1);assert.equal(await page.evaluate(()=>action.ids[0]),'second');
  await page.locator('#sites').click();
  await page.getByText(/试搜命中 2/).waitFor();await click('测订阅覆盖率');
  await page.getByText(/命中 2 部 · 未命中 0 部 · 失败 1 部/).waitFor();
@@ -181,7 +182,8 @@ if(process.env.RSS_PROGRESS_UI){
   };
   document.querySelector('#refresh').onclick()
  });
- await page.waitForFunction(()=>window.quick&&document.querySelector('#apiSignal').textContent==='本体 已连通');
+ await page.waitForFunction(()=>document.querySelector('#apiSignal').textContent==='本体 已配置');
+ assert(!await page.evaluate(()=>window.quick));
  await page.evaluate(async()=>{
   window.demo.control={mode:'running',at:Date.now()/1000,plan:{ids:['test'],send:true},progress:{phase:'submit_scan',index:0,here:3,accepted:3,queued:7}};
   await document.querySelector('#refresh').onclick()
@@ -292,8 +294,7 @@ if(process.env.RSS_RECOVERY_UI){
  await click('任务中心 · 1');
  await page.locator('.taskRow').getByText(/预计重试/).waitFor();
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_list').length),2);
- if(width===360)await page.getByLabel('任务分类').selectOption({label:'失去关联'});
- else await click('失去关联');
+ await page.getByLabel('任务分类').selectOption({label:'失去关联'});
  await page.waitForFunction(()=>window.category==='orphan');
  await click('全选本页');await click('删除所选');
  await page.locator('.deletePlan').getByText(/库存确认缺集/).waitFor();
