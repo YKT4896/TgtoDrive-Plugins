@@ -1187,6 +1187,7 @@ def execute(params, context, state):
     path = Path(context["data_dir"]) / "mikan.sqlite3"
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS round_jobs(id TEXT PRIMARY KEY,start REAL,kind TEXT,sid TEXT);
             CREATE TABLE IF NOT EXISTS season_sources(scope TEXT, sid TEXT, PRIMARY KEY(scope,sid));
             CREATE TABLE IF NOT EXISTS dedup(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,disk TEXT);
             CREATE TABLE IF NOT EXISTS rejected(id TEXT PRIMARY KEY, attempts INTEGER);
@@ -1249,6 +1250,9 @@ def execute(params, context, state):
                 break
             if cfg.get("_batch_ids") and n>1 and time.monotonic()+3>=deadline:break
             if cfg.get("_batch_ids"):context["_processed"].append(uid(feed))
+            if cfg.get("_dispatch_only"):
+                scopes=list(routes[disk][0] for disk in disks)
+                continue
             if cfg.get("_resume_stage"):
                 if "115" in routes and state.get("stage",{}).get("enabled"):
                     scopes=[routes["115"][0]]
@@ -1640,6 +1644,9 @@ def execute(params, context, state):
                 candidates=[row for row in candidates if belongs(row[1])]
             by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db,cfg,picks,wanted)
+            auto=state.get("autoRound") if context.get("_heartbeat") else None
+            limits=state.get("limits",{})
+            active_count=sum(t["phase"] in staging.DOWNLOAD for t in ledger.values())
             attempted=set()
             fills=0
             client=None
@@ -1647,6 +1654,18 @@ def execute(params, context, state):
             quick=single and cfg.get("_quick_batch") and not state.get("stage",{}).get("enabled")
             batch_until=min(time.monotonic()+1.5,deadline-5)
             for jid, title, kind, link, category, upgraded, why in jobs:
+                if auto:
+                    part=series.parse(title)
+                    owner=shows.get(part[0],{}).get("alias",part[0]) if part else ""
+                    series_info=shows.get(owner,{})
+                    history=category!="new" or (part and part[3]<=series_info.get("stock_start",0))
+                    origin="upgrade" if upgraded else "fill" if history else "new"
+                    if origin=="fill" and (not part or not auto_fill(series_info,cfg,part[3])):
+                        log(title,"旧集等待手动补番")
+                        continue
+                    if active_count+accepted>=limits.get("active",5) or not permit_auto(db,auto,origin,owner,limits):
+                        log(title,"本轮额度已满，等待下次检查")
+                        continue
                 if quick and accepted and time.monotonic()>=batch_until:break
                 if cfg.get("_batch_feed") and (accepted>=3 or time.monotonic()>deadline-3):
                     state["continue_queue"]=True
@@ -1736,7 +1755,7 @@ def execute(params, context, state):
                             if focused:
                                 for key in affected:
                                     limits[key]=dict(_season=focused,_episodes=sorted(chosen),_stock_only=bool(cfg.get("_stock_only")))
-                            state["stage_retry"]=dict(at=time.time()+delay(count),count=count,manual=manual,limits=limits,
+                            state["stage_retry"]=dict(round=state.get("autoRound",{}).get("start") if context.get("_heartbeat") else None,at=time.time()+delay(count),count=count,manual=manual,limits=limits,
                                 feeds=list(dict.fromkeys(previous.get("feeds",[])+affected)))
                             break
                 if control.blocked(context):break
@@ -1751,6 +1770,9 @@ def execute(params, context, state):
                         break
                 ticket = os.urandom(6).hex()
                 with db:
+                    if auto:
+                        db.execute("DELETE FROM round_jobs WHERE start<>?",(auto["start"],))
+                        db.execute("INSERT OR REPLACE INTO round_jobs VALUES(?,?,?,?)",(jid,auto["start"],origin,owner))
                     if kind=="分享":
                         db.execute("INSERT OR REPLACE INTO job_targets VALUES(?,?)",(jid,provider))
                     db.execute("UPDATE jobs SET status='hold',ticket=? WHERE id=?", (ticket, jid))
@@ -1829,7 +1851,7 @@ def execute(params, context, state):
             limits=previous.get("limits",{})
             if focused and single:
                 limits[single]=dict(_season=focused,_episodes=sorted(chosen),_stock_only=bool(cfg.get("_stock_only")))
-            state["stage_retry"]=dict(at=deferred.until,limits=limits,
+            state["stage_retry"]=dict(round=state.get("autoRound",{}).get("start") if context.get("_heartbeat") else None,at=deferred.until,limits=limits,
                                       feeds=list(dict.fromkeys(previous.get("feeds",[])+affected)))
     if checked_upgrades and not deferred and not errors and not waiting and not control.blocked(context):
         for sid in checked_upgrades:shows[sid]["upgrade_checked"]=time.time()
@@ -2655,7 +2677,7 @@ def resume_stage_queue(context,state,params):
     include,exclude=scope_filters(cfg)
     feeds=[uid(feed) for feed in combined(params,state) if scope_id(feed,include,exclude,"115",cfg["shares"]) in scopes]
     if not feeds:return False
-    state["stage_retry"]=dict(at=0,feeds=feeds,limits=state.get("stage_retry",{}).get("limits",{}))
+    state["stage_retry"]=dict(round=state.get("autoRound",{}).get("start") if context.get("_heartbeat") else None,at=0,feeds=feeds,limits=state.get("stage_retry",{}).get("limits",{}))
     return True
 
 
@@ -2766,6 +2788,7 @@ def _run(params,context):
             state.pop("feed_queue",None)
             state.pop("next_attempt",None)
             state.pop("stage_retry",None)
+            state["autoRound"]=dict(start=time.time(),remaining=[],dispatch=[])
             state.update(last_interval=interval(params),last_tick=int((time.time()+28800)//(interval(params)*3600)))
             save_state(state,context)
             return dict(accepted=0,ui=[dict(type="text",text="本轮已停止")])
@@ -2900,6 +2923,25 @@ def waiting_stock(context,state,now):
     return sorted(set(matches),key=lambda sid:(shows[sid].get("inventory_time",0),sid))[:5]
 
 
+def cycle_window(state,feeds,hours,now):
+    """心跳只接续本轮订阅，不把库存唤醒、站点重试当成新一轮。"""
+    window=state.get("autoRound")
+    if window and now<window["start"]:
+        window.update(start=now,remaining=[],dispatch=[])
+    if not window or now>=window["start"]+hours*3600:
+        window=state["autoRound"]=dict(start=now,remaining=list(dict.fromkeys(feeds)),dispatch=[])
+    window["remaining"]=[k for k in window["remaining"] if k in feeds]
+    return window
+
+
+def permit_auto(db,window,kind,sid,limits):
+    if kind=="new":return True
+    total,season=db.execute("SELECT count(*),count(CASE WHEN sid=? THEN 1 END) FROM round_jobs WHERE start=? AND kind=?",
+                            (sid,window["start"],kind)).fetchone()
+    if kind=="upgrade":return total<limits.get("upgrade",1)
+    return total<limits.get("fill",5) and season<limits.get("season",2)
+
+
 def run_cycle(params,context):
     if params.get("_only") or params.get("diagnose"):
         return full_run(params,context)
@@ -2915,6 +2957,8 @@ def run_cycle(params,context):
     feeds=[uid(f) for f in combined(p,state)]
     # 轮转维护和订阅，每次唤醒仅执行一类网络任务。
     queue=[fid for fid in state.get("feed_queue",[]) if fid in feeds]
+    native=context.get("_heartbeat")
+    window=state.get("autoRound",{})
     pending_stage=state.get("stage_retry")
     paused={x["provider"] for x in guard.pauses(context)}
     paused115="115" in paused
@@ -2922,6 +2966,15 @@ def run_cycle(params,context):
     targets=(targets|set(p.get("shares",[])))&DRIVES
     all_paused=p.get("active",True) and bool(targets) and targets<=paused
     blocked_feeds=set()
+    if native and not feeds:pending_stage=None
+    if native and feeds:
+        before=window.get("start")
+        window=cycle_window(state,feeds,hours,now)
+        if before!=window["start"]:
+            state["feed_queue"]=window["remaining"][:]
+            save_state(state,context)
+        if pending_stage and (pending_stage.get("round")!=window["start"] or state.get("legacyAutomation")):
+            pending_stage=dict(pending_stage,manual=True)
     if pending_stage and p.get("active",True) and state.get("stage",{}).get("enabled"):
         blocked_feeds={k for k in pending_stage["feeds"] if k in feeds and not any(
             state.get("series",{}).get(state["sources"].get(k,{}).get("sid"),{}).get(f) for f in ("stop","unfollowed"))}
@@ -2959,7 +3012,10 @@ def run_cycle(params,context):
     today="星期"+"一二三四五六日"[time.gmtime(now+28800).tm_wday]
     due.sort(key=lambda fid:state.get("series",{}).get(state["sources"].get(fid,{}).get("sid"),{}).get("weekday")!=today)
     queue=list(dict.fromkeys(queue+due))
-    scan=not all_paused and (queue or (fresh and not feeds) or state.get("continue_queue"))
+    if native:
+        queue=[k for k in window.get("remaining",[]) if k in feeds and k not in blocked_feeds and
+               not any(state.get("series",{}).get(state["sources"].get(k,{}).get("sid"),{}).get(f) for f in ("stop","unfollowed"))]
+    scan=not all_paused and (queue or (not native and ((fresh and not feeds) or state.get("continue_queue"))))
     maintenance=state.get("last_work")!="handoff" or not scan
     inventory=p.get("inventory",True) and connected(p) and state.get("series")
     priority=[]
@@ -2982,10 +3038,10 @@ def run_cycle(params,context):
         for k,x in state["series"].items():
             if not x.get("stop") and any(auto_fill(x,p,n) or (n in official_aired(x) and n>x.get("stock_start",0)) for n in follow.missing(x)-before.get(k,set())):
                 wake.update(refs.get(k,()))
-        if wake:state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+[f for f in feeds if f in wake]))
+        if wake and not native:state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+[f for f in feeds if f in wake]))
         save_state(state,context)
         return idle(state["stock"])
-    if maintenance and not paused115 and not (blocked_feeds and pending_stage.get("manual")) and now>=state.get("poll_due",0) and (Path(context["data_dir"])/"handoff.sqlite3").exists():
+    if maintenance and not paused115 and now>=state.get("poll_due",0) and (Path(context["data_dir"])/"handoff.sqlite3").exists():
         try:
             worked=task_check(context,state,p)
             if state.pop("poll_error",None):worked=True
@@ -3021,7 +3077,7 @@ def run_cycle(params,context):
     try:
         if control.blocked(context):return idle("已暂停")
         batch=[current]
-        if state["sources"].get(current,{}).get("mid"):
+        if not native and state["sources"].get(current,{}).get("mid"):
             for key in queue[:3]:
                 if not state["sources"].get(key,{}).get("mid"):break
                 batch.append(key)
@@ -3029,7 +3085,7 @@ def run_cycle(params,context):
         budget=32 if context.get("_heartbeat") else 12
         token=_batch_deadline.set(time.monotonic()+budget)
         try:
-            result=full_run(dict(params,_budget=budget,_batch_feed=current,_batch_ids=batch),context)
+            result=full_run(dict(params,_budget=budget,_batch_feed=current,_batch_ids=batch,_dispatch_only=native and current in window.get("dispatch",[])),context)
         finally:
             _batch_deadline.reset(token)
         latest=load_state(context)
@@ -3046,9 +3102,17 @@ def run_cycle(params,context):
                 retry_check(latest,key)
             elif not (result.get("drivePaused") or result.get("stageBlocked") or latest.get("continue_queue") or latest.get("inventory_cache",{}).get("pending")):
                 complete_checks(latest,[key],time.time())
+        if native:
+            cycle=latest["autoRound"]
+            if latest.pop("continue_queue",False) and not result.get("stageBlocked"):
+                if current not in cycle["dispatch"]:cycle["dispatch"].append(current)
+                queue.append(current)
+            elif latest.get("inventory_cache",{}).get("pending"):
+                queue.append(current)
+            cycle["remaining"]=queue
         latest["feed_queue"]=queue
         save_state(latest,context)
-        if current and (latest.pop("continue_queue",False) or (p.get("inventory",True) and latest.get("inventory_cache",{}).get("pending"))):
+        if not native and current and (latest.pop("continue_queue",False) or (p.get("inventory",True) and latest.get("inventory_cache",{}).get("pending"))):
             for key in context["_processed"] or [current]:
                 if key not in queue:queue.append(key)
             latest["feed_queue"]=queue
@@ -3061,6 +3125,7 @@ def run_cycle(params,context):
             if failed["sources"].get(key,{}).get("mid"):
                 retry_source(failed["sources"][key],time.time(),hours)
             retry_check(failed,key)
+        if native:failed["autoRound"]["remaining"]=queue
         failed["feed_queue"]=queue
         save_state(failed,context)
         raise
@@ -3111,6 +3176,7 @@ def schedule(state,params):
         if info.get("retry_due"):due.append(info["retry_due"])
         elif source.get("retry_at"):due.append(source["retry_at"])
         elif last:due.append(check_due(last,show,interval(params)))
+    if state.get("autoRound"):due=[state["autoRound"]["start"]+interval(params)*3600]
     return dict(lastCheck=max(times,default=None),nextCheck=min(due,default=None),
                 stageRetryManual=bool(retry.get("manual")),stageRetryAt=retry.get("at") if params.get("active",True) and connected(params) and not retry.get("manual") else None,
                 stageFeeds=len(retry.get("feeds",[])),comparisonNote=state.get("comparison",{}).get("note",""))
@@ -3252,7 +3318,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
     result=dict(drivePauses=guard.pauses(context),siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
-                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),reviewPolicy=bool(params.get("_review")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),limits=state.get("limits",{}),reviewPolicy=bool(params.get("_review")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",False) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -4234,6 +4300,11 @@ def workspace(payload,state,context,params):
         if mode not in ("host","new","view","fill"):raise ValueError("请选择追更方式")
         if mode=="fill" and not params.get("inventory",True):raise ValueError("请先在本体设置中启用库存核对")
         raw=context["params"]
+        if "limits" in payload:
+            limits=payload["limits"]
+            if not isinstance(limits,dict) or set(limits)!={"active","season","fill","upgrade"} or any(
+                    type(n)!=int or not 1<=n<=50 for n in limits.values()):raise ValueError("每项限额请填 1 至 50")
+            state["limits"]=limits
         state.pop("legacyAutomation",None)
         state["policy"]=dict(base=[raw.get("active",True),raw.get("auto_fill",False)],mode=mode) if mode!="host" else {}
     elif op=="undo" and state.get("undo"):

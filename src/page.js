@@ -2050,9 +2050,15 @@ function setup(){
  mode.onchange=()=>info.textContent=({host:'自定义模式，使用本体的转存、补番和画质升级开关及单番偏好。',new:'仅保存新集，补旧集请手动选择。自动画质升级关闭。',fill:'可能转存大量旧集。库存过期或无法核实会暂缓自动补集。',view:'定时检查不提交新下载，已提交的任务继续处理。'})[mode.value];
  mode.onchange();
  note('当前 '+$('saveSignal').textContent+' · '+$('fillSignal').textContent+'。更改本体自动转存或补番设置后，请重新核对追更方式。');
+ const quota=el(body,'details');el(quota,'summary','每轮自动任务限额');
+ const fields={};
+ for(const [key,title,value] of [['fill','补番总数',5],['season','单部补番',2],['active','115 中转同时下载',5],['upgrade','画质升级',1]]){
+  fields[key]=input(title,state.limits?.[key]??value,'number',quota);fields[key].min=1;fields[key].max=50
+ }
+ note('每项 1–50。手动选集不计入自动补番额度。TTD 直转无法读取实时在途数。',quota);
  const save=btn(body,'保存追更方式',e=>{
   if(mode.value==='fill'&&!save.dataset.ask){save.dataset.ask='1';save.textContent='确认补全所有已播集';return}
-  update('workspace',{op:'policy',mode:mode.value},e)
+  update('workspace',{op:'policy',mode:mode.value,limits:Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,+v.value]))},e)
  },'primary');
  mode.addEventListener('change',()=>{delete save.dataset.ask;save.textContent='保存追更方式'});
  const advanced=el(body,'details');el(advanced,'summary','高级设置与偏好备份');

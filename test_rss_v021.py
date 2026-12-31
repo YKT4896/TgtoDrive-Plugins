@@ -35,4 +35,33 @@ class Changes(unittest.TestCase):
         self.assertFalse(p.defaults()["fill_gaps"] or p.defaults()["upgrade"])
 
 
+    def test_interval(self):
+        state={}
+        first=p.cycle_window(state,["a","b"],6,1000)
+        first["remaining"].clear()
+        for now in [1001,10000,22599]:
+            self.assertEqual(p.cycle_window(state,["a","b","c"],6,now)["remaining"],[])
+        self.assertEqual(p.cycle_window(state,["a","c"],6,22600)["remaining"],["a","c"])
+        self.assertEqual(p.cycle_window(state,["a"],6,999999)["start"],999999)
+
+    def test_limits(self):
+        with r.closing(p.sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE round_jobs(id PRIMARY KEY,start,kind,sid)")
+            for n,k in enumerate("aabbc"):
+                self.assertTrue(p.permit_auto(db,dict(start=1),"fill",k,{}))
+                db.execute("INSERT INTO round_jobs VALUES(?,1,'fill',?)",(n,k))
+                if n==1:self.assertFalse(p.permit_auto(db,dict(start=1),"fill","a",{}))
+            self.assertFalse(p.permit_auto(db,dict(start=1),"fill","d",{}))
+            self.assertTrue(p.permit_auto(db,dict(start=2),"fill","d",{}))
+
+
+    def test_real_cycle(self):
+        cfg=self.ctx["params"]=dict(feeds="https://example.org/a",active=False,interval="6",inventory=False)
+        with patch.object(time,"time",return_value=1800000000) as clock,patch.object(p,"full_run",return_value=dict(accepted=0)) as run:
+            for age in (0,60,600,21599,21600,21601,90000):
+                clock.return_value=1800000000+age
+                p.run(cfg,dict(self.ctx))
+            self.assertEqual(run.call_count,3)
+
+
 if __name__=="__main__":unittest.main()

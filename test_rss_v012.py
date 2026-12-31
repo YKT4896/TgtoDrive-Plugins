@@ -171,12 +171,13 @@ class New(unittest.TestCase):
         self.assertEqual(self.disk.moves,0)
 
     def test_heartbeat(self):
+        cfg=dict(feeds="https://example.org/a",inventory=False)
         with patch.object(p,"full_run",return_value=dict(accepted=3)) as run:
             with patch.object(p.time,"time",return_value=100):
-                self.assertEqual(p.run({},self.ctx)["accepted"],3)
-                self.assertEqual(p.run({},self.ctx)["accepted"],0)
+                self.assertEqual(p.run(cfg,self.ctx)["accepted"],3)
+                self.assertEqual(p.run(cfg,self.ctx)["accepted"],0)
             with patch.object(p.time,"time",return_value=21700):
-                self.assertEqual(p.run({},self.ctx)["accepted"],3)
+                self.assertEqual(p.run(cfg,self.ctx)["accepted"],3)
             self.assertEqual(run.call_count,2)
 
     def test_submit_and_reopen(self):
