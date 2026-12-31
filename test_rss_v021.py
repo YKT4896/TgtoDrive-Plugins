@@ -23,4 +23,16 @@ class Changes(unittest.TestCase):
             self.assertIn("problem",call())
 
 
+    def test_migration(self):
+        path=p.Path(self.ctx["data_dir"])/"subscriptions.json"
+        path.write_text(p.json.dumps(dict(history=[],sources={},checks={},policy=dict(mode="fill",base=[True,True]))))
+        cfg=self.ctx["params"]=dict(active=True,auto_fill=True,fill_gaps=True,upgrade=True)
+        x=p.effective(cfg,self.ctx)
+        self.assertTrue(x["_review"])
+        self.assertFalse(p.auto_fill(dict(fill_override=True),x,1))
+        self.assertFalse(p.allow_upgrade(dict(upgrade=True),x,1,{1}))
+        self.assertTrue(p.effective(cfg,self.ctx,dict())["auto_fill"])
+        self.assertFalse(p.defaults()["fill_gaps"] or p.defaults()["upgrade"])
+
+
 if __name__=="__main__":unittest.main()

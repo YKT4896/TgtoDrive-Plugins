@@ -599,7 +599,7 @@ def snapshot(db,feed,items,shows,dates,sizes,single_id):
 
 
 def internal_gaps(show,cfg):
-    if not cfg.get("inventory",True) or not cfg.get("fill_gaps",True) or not follow.verified(show):return set()
+    if not cfg.get("inventory",True) or not cfg.get("fill_gaps",False) or not follow.verified(show):return set()
     have=show.get("inventory",[])
     if len(have)<2:return set()
     lo,hi=min(have),max(have)
@@ -688,7 +688,7 @@ def upgrade_due(show,cfg,ep):
 
 
 def allow_upgrade(show,cfg,ep,sent):
-    return (show.get("upgrade",cfg.get("upgrade",True)) and ep in sent and upgrade_due(show,cfg,ep)
+    return (not cfg.get("_noUpgrade") and show.get("upgrade",cfg.get("upgrade",False)) and ep in sent and upgrade_due(show,cfg,ep)
             and ep not in show.get("owned",[]) and not any(show.get(k) for k in ("stop","unfollowed","stock_block"))
             and not future_episode(show,ep))
 
@@ -1121,7 +1121,7 @@ def execute(params, context, state):
     def belongs(title):
         part=series.parse(title)
         return part and shows.get(part[0],{}).get("alias",part[0])==focused and (not chosen or part[3] in chosen)
-    wanted = set(state.get("repair", []))
+    wanted = set(state.get("repair", [])) if not context.get("_heartbeat") else set()
     if focused and chosen:
         wanted.add(focused)
     repairs=wanted|{k for k,x in shows.items() if x.get("retry_episodes")}
@@ -1913,6 +1913,8 @@ def load_state(context):
         return {"sources": {}, "checks": {}, "history": []}
     try:
         state=json.loads(path.read_text(encoding="utf8"))
+        if "automationVersion" not in state:
+            state["legacyAutomation"]=True
         for show in state.get("series",{}).values():
             if show.get("poster") and not (mikan.cover(show["poster"]) or animehub.cover(show["poster"])):
                 show.pop("poster",None)
@@ -1940,6 +1942,7 @@ def load_state(context):
 
 
 def save_state(state, context):
+    state["automationVersion"]=21
     state["history"] = state["history"][:40]
     for x in state.get("series",{}).values():
         if x.get("independent") and follow.verified(x):
@@ -3249,8 +3252,8 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
     result=dict(drivePauses=guard.pauses(context),siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
-                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
-                tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",True) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
+                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),reviewPolicy=bool(params.get("_review")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+                tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",False) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
                 autoDisk=params.get("_auto",False), pinned=state.get("auto_disk",""), metadata=params.get("metadata",True),
@@ -4231,6 +4234,7 @@ def workspace(payload,state,context,params):
         if mode not in ("host","new","view","fill"):raise ValueError("请选择追更方式")
         if mode=="fill" and not params.get("inventory",True):raise ValueError("请先在本体设置中启用库存核对")
         raw=context["params"]
+        state.pop("legacyAutomation",None)
         state["policy"]=dict(base=[raw.get("active",True),raw.get("auto_fill",False)],mode=mode) if mode!="host" else {}
     elif op=="undo" and state.get("undo"):
         keys,changes=state.pop("undo")
@@ -4261,6 +4265,11 @@ def effective(params,context,state=None):
         mode=choice["mode"]
         p.update(_policy=mode,auto_fill=mode=="fill" and p.get("inventory",True),backfill=False)
         if not p.get("_only"):p["active"]=mode!="view"
+    if state.get("legacyAutomation"):
+        p.update(_policy="new" if p.get("active") else "view",_review=True)
+    if p.get("_policy") in ("new","view","fill"):
+        p.update(upgrade=False,_noUpgrade=True,fill_gaps=False,backfill=False)
+        if p["_policy"]!="fill":p["auto_fill"]=False
     path = Path(context["data_dir"])/"connection.json"
     if path.exists():
         config = json.loads(path.read_text(encoding="utf8"))

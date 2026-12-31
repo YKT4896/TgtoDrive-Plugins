@@ -647,7 +647,7 @@ class Verification(unittest.TestCase):
         self.assertEqual(p.stock_plan(self.show,{},set(),set()),{2,6})
         self.assertEqual(p.stock_plan(self.show,{},set(),{2,6}),set())
         self.assertEqual(p.stock_plan(self.show,dict(auto_fill=True),set(),{6}),{2,4,5})
-        self.assertEqual(p.stock_plan(self.show,dict(fill_gaps=False),{1},set()),{1,6})
+        self.assertEqual(p.stock_plan(self.show,dict(fill_gaps=False,upgrade=True),{1},set()),{1,6})
         self.show.update(stock_ok=False)
         self.assertIsNone(p.stock_plan(self.show,{},set(),set()))
 
@@ -673,7 +673,7 @@ class Verification(unittest.TestCase):
         d=p.defaults()
         self.assertTrue(d["active"] and d["rss_enabled"] and d["inventory"])
         self.assertFalse(d["auto_fill"] or d["feeds"])
-        self.assertTrue(d["fill_gaps"] and d["upgrade"])
+        self.assertFalse(d["fill_gaps"] or d["upgrade"])
         self.assertEqual((d["interval"],d["video_codec"]),("6","H265"))
         self.assertFalse(p.combined(dict(self.ctx["params"],rss_enabled=False),self.state))
         self.assertTrue(p.combined(self.ctx["params"],self.state))
@@ -683,9 +683,9 @@ class Verification(unittest.TestCase):
             if "/gaps?" in path:return dict(present=[3,5,7],missing=[1,2,4,6,8])
             return self.get(path)
         follow.inventory(get,[self.show],time.monotonic()+5)
-        self.assertEqual(p.internal_gaps(self.show,p.defaults()),{4,6})
+        self.assertEqual(p.internal_gaps(self.show,dict(p.defaults(),fill_gaps=True)),{4,6})
         self.show["ignored"]=[4]
-        self.assertEqual(p.internal_gaps(self.show,p.defaults()),{6})
+        self.assertEqual(p.internal_gaps(self.show,dict(p.defaults(),fill_gaps=True)),{6})
         self.show["stock_block"]=True
         self.assertFalse(p.auto_fill(self.show,p.defaults()))
         self.show.update(stock_block=False,inventory_time=0)

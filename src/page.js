@@ -2044,9 +2044,10 @@ function setup(){
  const guide=el(body,'details');el(guide,'summary','在哪里配置 Emby 库存？');inventoryHelp(guide);
  start.append(guide);
  el(body,'h3','3 · 选择定时追更方式');
+ if(state.reviewPolicy)note('旧版补番与画质升级已暂缓。原设置保留，确认后可选择跟随 TTD 插件设置。');
  const mode=choice(body,'追更方式',[['host','跟随 TTD 插件设置'],['new','仅追新，不补缺'],['fill','追新并补全所有已播集'],['view','仅查看更新']],state.policy||'host');
  const info=note('');
- mode.onchange=()=>info.textContent=({host:'使用本体的自动转存、自动补齐缺集和补全所有已播集设置。',new:'首次只建档，以后按规则转存新集。',fill:'可能转存大量旧集。库存过期或无法核实会暂缓自动补集。',view:'定时检查不提交新下载，已提交的任务继续处理。'})[mode.value];
+ mode.onchange=()=>info.textContent=({host:'自定义模式，使用本体的转存、补番和画质升级开关及单番偏好。',new:'仅保存新集，补旧集请手动选择。自动画质升级关闭。',fill:'可能转存大量旧集。库存过期或无法核实会暂缓自动补集。',view:'定时检查不提交新下载，已提交的任务继续处理。'})[mode.value];
  mode.onchange();
  note('当前 '+$('saveSignal').textContent+' · '+$('fillSignal').textContent+'。更改本体自动转存或补番设置后，请重新核对追更方式。');
  const save=btn(body,'保存追更方式',e=>{

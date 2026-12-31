@@ -1095,7 +1095,8 @@ class Test(unittest.TestCase):
         self.episodic("星海 - 01 [1080P] [简中]")
         self.assertEqual(self.go(backfill=True)["accepted"],1)
         self.episodic("星海 - 01 [1080P] [简中]","星海 - 01 [4K] [简中]")
-        self.assertEqual(self.go()["accepted"],1)
+        self.assertEqual(self.go()["accepted"],0)
+        self.assertEqual(self.go(upgrade=True)["accepted"],1)
         self.assertTrue(self.srv.calls[-1][1]["link"].endswith("2"))
         self.episodic("星海 - 01 [1080P] [简中]","星海 - 01 [4K] [简中]","星海 - 01 [1080P] [简中] HEVC")
         self.assertEqual(self.go()["accepted"],0)
@@ -1110,7 +1111,7 @@ class Test(unittest.TestCase):
         with patch.object(m,"media_get",return_value=get):
             self.act("scan",id=self.key)
             self.assertEqual(self.go(fill_gaps=False)["accepted"],0)
-            self.assertEqual(self.go()["accepted"],2)
+            self.assertEqual(self.go(fill_gaps=True)["accepted"],2)
             self.assertEqual({v["link"][-1] for _,v in self.srv.calls},{"2","4"})
             self.assertEqual(self.go()["accepted"],0)
             self.assertEqual(self.go(auto_fill=True)["accepted"],3)

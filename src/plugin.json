@@ -163,7 +163,7 @@
     {
       "name": "fill_gaps",
       "label": "自动补齐缺集",
-      "default": true,
+      "default": false,
       "type": "switch",
       "help": "仅补 TTD 已核实的同季已有集数之间的缺口。没有库存、仅有数量或库存过期时不补。"
     },
@@ -177,7 +177,7 @@
     {
       "name": "upgrade",
       "label": "自动升级更优版本",
-      "default": true,
+      "default": false,
       "type": "switch",
       "help": "例如同网盘同集从 1080P 升至 4K。只比较插件可确认的版本，最终替换由 TTD 整理策略决定，插件不删除原文件。"
     },
