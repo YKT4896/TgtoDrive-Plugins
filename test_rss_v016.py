@@ -165,6 +165,82 @@ class Verification(unittest.TestCase):
         self.assertEqual(p.wall(self.state,{},self.ctx)[0]["gaps"],[2])
         self.assertEqual(p.wall(self.state,{"inventory":False},self.ctx)[0]["gaps"],[1,2,3,4])
 
+    def test_stock_compare_batch(self):
+        self.show.update(independent=True,total=12)
+        calls=[]
+        def get(path):
+            if "/gaps?" in path:return dict(present=[1,2,3,4],missing=[],season=1)
+            if "/detail?" in path:return dict(inventory_token=["x"],comparison=comp)
+            return self.get(path)
+        get.compare=lambda server,keys:calls.append((server,keys)) or {"success":True}
+        def check():p.check_inventory(get,self.state,time.monotonic()+5)
+        check()
+        self.assertEqual(calls,[("a",["tv:42"])])
+        comp=dict(state="success",checked_at=time.time(),seasons={"1":dict(official_numbers=list(range(1,13)),aired_numbers=[1,2,3,4])})
+        self.state["comparison"]["due"]=1
+        check()
+        self.assertEqual(p.tracking_state(self.show),"已追平")
+        self.assertEqual(p.stock_plan(self.show,{},set(),set()),set())
+        self.assertFalse(follow.missing(self.show))
+        self.assertEqual(len(calls),1)
+        comp["seasons"]["1"]["aired_numbers"].append(5)
+        p.check_inventory(get,self.state,time.monotonic()+5,force=True)
+        self.assertEqual(follow.missing(self.show),{5})
+        self.assertEqual(p.stock_plan(self.show,{},set(),set()),{5})
+        comp["seasons"]["1"]["aired_numbers"].append(5)
+        p.check_inventory(get,self.state,time.monotonic()+5,force=True)
+        self.assertFalse(p.official_aired(self.show))
+        self.assertEqual(self.show["inventory"],[1,2,3,4])
+
+    def test_stock_manual_anchor(self):
+        self.rows[0]["last_sync_at"]-=3600
+        p.save_state(self.state,self.ctx)
+        with patch.object(p,"media_get",return_value=self.get),patch.object(p,"dashboard",return_value={}):
+            p.page_action("verify_stock",{},self.ctx)
+        saved=p.load_state(self.ctx)
+        self.assertAlmostEqual(saved["stock_due"],time.time()+21600,delta=2)
+        self.assertEqual(saved["series"]["s"]["synced"],self.rows[0]["last_sync_at"])
+        with patch.object(time,"time",return_value=self.rows[0]["last_sync_at"]+21601):
+            self.assertFalse(follow.verified(saved["series"]["s"]))
+
+    def test_stock_official_failure_keeps_local(self):
+        def get(path):
+            if "/works?" in path:return dict(items=[dict(tmdb_id=42,key="tv:42",status="official_missing")],inventory_token=["x"])
+            if "/detail?" in path:raise RuntimeError("HTTP 503")
+            if "/gaps?" in path:return dict(present=[1,3],missing=[2])
+            return self.get(path)
+        follow.inventory(get,[self.show],time.monotonic()+5)
+        self.assertTrue(follow.verified(self.show))
+        self.assertEqual(follow.missing(self.show),{2})
+        self.assertFalse(p.official_aired(self.show))
+
+    def test_control_force_and_skip(self):
+        fid=p.uid(self.feed)
+        p.save_state(self.state,self.ctx)
+        def op(action,**kw):return p._handle("control",dict(op=action,ids=[fid],**kw),self.ctx)
+        run=op("start",season="s",forceSearch=True)["run"]
+        with patch.object(p,"page_action",return_value=dict(cards=[])):
+            p._handle("scan",dict(id=fid,run=run),self.ctx)
+        first=op("finish",run=run)["lastCheck"]
+        run=op("start")["run"]
+        with patch.object(p,"page_action",return_value=dict(cards=[dict(id=fid,skip="已追平")])):
+            p._handle("verify_stock",dict(reuse=True,run=run),self.ctx)
+        self.assertGreaterEqual(op("finish",run=run)["lastCheck"],first)
+
+    def test_control_finish_clock(self):
+        fid=p.uid(self.feed)
+        p.save_state(self.state,self.ctx)
+        def op(action,**kw):return p._handle("control",dict(op=action,ids=[fid],send=True,**kw),self.ctx)
+        for end,queued in [("stop",0),("finish",2),("finish",0)]:
+            run=op("start")["run"]
+            with patch.object(p,"page_action",return_value=dict(accepted=1,queued=queued)):
+                p._handle("submit_scan",dict(id=fid,run=run),self.ctx)
+            self.assertFalse(p.load_state(self.ctx)["checks"].get(fid,{}).get("completed"))
+            now=time.time()
+            result=op(end,run=run)
+        self.assertGreaterEqual(result["lastCheck"],now)
+        self.assertEqual(result["nextCheck"],result["lastCheck"]+21600)
+
     def test_stock_official(self):
         row=dict(tmdb_id=42,key="tv:42",status="official_missing")
         comparison=dict(state="success",checked_at=time.time(),seasons=[dict(season=1,missing=[3,4])])

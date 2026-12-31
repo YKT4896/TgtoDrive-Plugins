@@ -275,7 +275,7 @@ def gap_numbers(row,offset,summary=False):
     return result
 
 
-def official(detail,season,offset,token):
+def official(detail,season,offset,token,show=None):
     comparison=detail.get("comparison") or {}
     if comparison.get("state")!="success" or comparison.get("inventory_token",token)!=token:
         return set(),0
@@ -288,6 +288,23 @@ def official(detail,season,offset,token):
         row=next((r for r in seasons if str(r.get("season",r.get("season_number")))==str(season)),None)
     else:return set(),0
     if isinstance(row,dict):
+        all_numbers=row.get("official_numbers")
+        aired=row.get("aired_numbers")
+        if isinstance(aired,dict):aired=aired.get(str(season))
+        if aired is None:
+            grouped=comparison.get("aired_numbers")
+            if isinstance(grouped,dict):aired=grouped.get(str(season))
+        if row.get("season",row.get("season_number",season)) not in (season,str(season)):return set(),0
+        if any(row.get(k) or comparison.get(k) for k in ("unknown_assets","unknown_dates","incomplete","duplicates","season_mismatch")):return set(),0
+        if show is not None and isinstance(aired,list) and aired:
+            if not all(type(n)==int and 0<n<=10000 for n in aired) or len(set(aired))!=len(aired):return set(),0
+            if isinstance(all_numbers,list) and not set(aired)<=set(all_numbers):return set(),0
+            day=comparison.get("aired_as_of")
+            if day and day!=time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)):return set(),0
+            confirmed=numbers(aired,offset)
+            if confirmed and len(confirmed)==len(aired):
+                show["official_aired"]=sorted(confirmed)
+                return confirmed,ts
         values=row.get("missing",row.get("missing_episodes"))
         if not isinstance(values,list):return set(),0
         if row.get("missing_count") is not None and len(values)!=int(row["missing_count"]):return set(),0
@@ -379,11 +396,14 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
         if x.get("tmdb"):targets.setdefault(str(x["tmdb"]),[]).append(x)
         else:unmatched.append((x,names(x)))
     wanted=set().union(*(keys for _,keys in unmatched))
+    requested=cache.pop("requests",{})
     cache["pending"]=False
+    cache.pop("failed",None)
     stage="库存服务器"
     def clear(x):
         remember_stock(x)
         x.pop("stock_summary",None)
+        x.pop("official_aired",None)
         x["stock_ok"]=False
         x.pop("inventory",None)
         x.pop("stock_reason",None)
@@ -443,9 +463,10 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                 if tid in hits or row.get("status")=="conflict":hits[tid]=dict(conflict=True,names=list(set((hits.get(tid) or {}).get("names",[])+item["names"])))
                 else:
                     hits[tid]={k:row.get(k) for k in ("key","status","protected","is_protected","manually_completed")}
-                    hits[tid].update(item,counts=season_counts(row))
+                    hits[tid].update(item,counts=season_counts(row),requested=row["key"] in requested)
                     comparison=row.get("comparison")
-                    hits[tid]["compared"]=isinstance(comparison,dict) and comparison.get("state")=="success"
+                    hits[tid]["compared"]=isinstance(comparison,dict) and comparison.get("state") in ("success","running")
+                    hits[tid]["running"]=isinstance(comparison,dict) and comparison.get("state")=="running"
             pages=(result.get("pagination") or {}).get("pages") or result.get("pages")
             cache["page"]=0 if (pages and page>=int(pages)) or (not pages and len(rows)<100) else page+1
         for x,keys in unmatched:
@@ -516,14 +537,24 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                     blocked=bool(row.get("manually_completed") or row.get("protected") or row.get("is_protected"))
                     if detail is not None:
                         blocked=blocked or bool(detail.get("manually_completed") or detail.get("protected") or detail.get("is_protected"))
-                    if not blocked and (status=="official_missing" or row.get("compared")):
+                    x.pop("official_aired",None)
+                    if not blocked and (status=="official_missing" or row.get("compared") or row.get("requested")):
                         if time.monotonic()>=deadline:return pending("仅核对部分库存，等待官方已播对照")
                         stage="已播对照详情"
-                        if detail is None:detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
+                        if detail is None:
+                            try:detail=get(root+"/detail?"+urlencode(dict(args,page=1,page_size=1)))
+                            except ERRORS+(OSError,):detail={}
+                            if not isinstance(detail,dict):detail={}
                         if not compatible(detail):return invalidate(changed)
                         if str(detail.get("key",row["key"]))!=str(row["key"]):return invalidate(changed)
                         blocked=bool(detail.get("manually_completed") or detail.get("protected") or detail.get("is_protected"))
-                        extra,checked=official(detail,season,offset,token)
+                        try:extra,checked=official(detail,season,offset,token,x)
+                        except (TypeError,ValueError,AttributeError):
+                            x.pop("official_aired",None)
+                        comparison=detail.get("comparison")
+                        status=comparison.get("state") if isinstance(comparison,dict) else None
+                        row["running"]=status=="running"
+                        row["settled"]=bool(checked or status=="failed")
                     if not present and not extra:
                         clear(x)
                         summary()
@@ -546,6 +577,7 @@ def inventory(get,shows,deadline,selected="",cache=None,force=False):
                     summary()
                     x["stock_reason"]=diagnosis(stage,exc)
                     failures.append(x["stock_reason"])
+        if failures:cache["failed"]=True
         if failures:return f"已核对 {matched} 季，{len(failures)} 季失败 · "+failures[0]+"，失败季暂停补集"
         if unknown:return f"已读取 {matched} 季，其中 {unknown} 季缺号字段待核实，暂缓补集"
         return f"Emby 已核对 {matched} 季" if matched else "未匹配到库存，请核对番剧和季号"

@@ -145,7 +145,7 @@ class Test(unittest.TestCase):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
         self.assertEqual(manifest["version"],"0.1.18")
-        self.assertEqual(manifest["heartbeat"]["cron"],"*/3 * * * *")
+        self.assertEqual(manifest["heartbeat"]["cron"],"*/5 * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
                 self.assertEqual(str(inspect.signature(m.search_resources)), "(query, params, context)")
@@ -860,7 +860,7 @@ class Test(unittest.TestCase):
             for _ in range(4):
                 with self.assertRaises(RuntimeError):read(cfg)
             self.assertEqual(site.call_count,3)
-        for delay in (900,1800,3600,7200,14400,21600,21600):
+        for delay in (300,600,1200,1800,3600,3600,3600):
             m.retry_source(source,100,6)
             self.assertEqual(source["retry_at"],100+delay)
         with patch.object(m,"public_mikan",return_value=self.srv.feed):

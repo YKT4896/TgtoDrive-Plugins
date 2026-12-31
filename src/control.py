@@ -20,7 +20,7 @@ def status(context,op=None,plan=None):
                     raise ValueError("请先继续或停止已暂停的任务")
                 if state["mode"]=="running" and time.time()-state.get("at",0)<60:
                     raise ValueError("已有进行中的检查")
-                state.update(mode="running",plan=plan,at=time.time(),run=str(time.time_ns()),
+                state.update(mode="running",completed=[],plan=plan,at=time.time(),run=str(time.time_ns()),
                              progress=dict(phase="start",index=0,accepted=0,queued=0,here=0),interrupted=False)
             elif op in ("pause","lost"):
                 state.update(mode="paused",interrupted=op=="lost")
@@ -45,6 +45,9 @@ def status(context,op=None,plan=None):
                         if i!=progress.get("index"):progress.update(here=0,queued=0)
                         progress["index"]=i
                 else:
+                    completed=state.setdefault("completed",[])
+                    for fid in plan.get("omitted",[])+[plan.get("success")]:
+                        if fid in ids and fid not in completed:completed.append(fid)
                     if plan.get("omitted") and state.get("plan"):
                         state["plan"]["ids"]=[k for k in ids if k not in plan["omitted"]]
                     progress["accepted"]=progress.get("accepted",0)+plan["accepted"]
@@ -54,7 +57,7 @@ def status(context,op=None,plan=None):
                 if state["mode"]=="running":state["at"]=time.time()
             else:raise ValueError("未知控制操作")
             if state["mode"] in ("idle","stopped"):
-                for key in ("interrupted","progress","run"):state.pop(key,None)
+                for key in ("interrupted","progress","run","completed"):state.pop(key,None)
             db.execute("INSERT OR REPLACE INTO settings VALUES(1,?)",(json.dumps(state),))
         return state
 

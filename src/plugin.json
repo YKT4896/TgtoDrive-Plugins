@@ -6,7 +6,7 @@
   "timeout": 280,
   "description": "按季度和播出日订阅番剧，添加资源站官网即可试搜。按偏好选源、核对 TTD 库存并转存，兼容旧 RSS。",
   "heartbeat": {
-    "cron": "*/3 * * * *"
+    "cron": "*/5 * * * *"
   },
   "sidebar": {
     "label": "番剧追更",

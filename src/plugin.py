@@ -642,6 +642,14 @@ def update_schedule(show,cfg,deadline):
         show.pop("next_air",None)
 
 
+def official_aired(show):
+    if not follow.verified(show) or not 0<=time.time()-show.get("comparison_at",0)<STOCK_INTERVAL:return set()
+    aired=set(show.get("official_aired",[]))
+    nxt=show.get("next_air")
+    if nxt and nxt[0]<=time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)) and nxt[1] not in aired:return set()
+    return aired
+
+
 def tracking_state(show):
     nxt=show.get("next_air")
     future=nxt and future_episode(show,nxt[1])
@@ -650,6 +658,10 @@ def tracking_state(show):
     if follow.stock_gaps(show):return "待补集"
     have=set(show.get("inventory",[]))|set(show.get("owned",[]))
     total=show.get("total",0)
+    official=official_aired(show)
+    if official and official<=have and max(show.get("latest",0),show.get("aired",0))<=max(official):
+        if not future and total and set(range(1,total+1))<=have:return "已收齐"
+        return "已追平"
     if future:
         end=nxt[1]-1
         if max(show.get("latest",0),show.get("aired",0))>end:return "追更中"
@@ -672,6 +684,7 @@ def allow_upgrade(show,cfg,ep,sent):
 
 
 def future_episode(show,ep):
+    if ep in official_aired(show):return False
     nxt=show.get("next_air")
     return bool(nxt and ep>=nxt[1] and nxt[0]>time.strftime("%Y-%m-%d",time.gmtime(time.time()+28800)))
 
@@ -891,17 +904,75 @@ def defaults():
 STOCK_INTERVAL=6*3600
 
 
+def compare_inventory(get,state,cache,now,deadline):
+    # 批量对照只提交已匹配的作品。后续心跳通过绑定同一库存版本的详情读取结果。
+    if not callable(getattr(get,"compare",None)) or not cache.get("signature") or cache.get("pending"):return
+    server,_,token=cache["signature"][:3]
+    stamp=uid(json.dumps([server,token],sort_keys=True))
+    plan=state.get("comparison",{})
+    if plan.get("version")!=stamp:plan=dict(version=stamp,requests={})
+    state["comparison"]=plan
+    requests=plan["requests"]
+    keys=set()
+    for x in state.get("series",{}).values():
+        if not x.get("independent") or any(x.get(k) for k in ("alias","archived","unfollowed","stop","stock_block")):continue
+        row=cache["hits"].get(str(x.get("tmdb")))
+        if not row or row.get("conflict") or not isinstance(row.get("key"),str) or not row["key"] or x.get("stock_generation")!=cache["at"]:continue
+        if not follow.verified(x) or 0<=now-x.get("comparison_at",0)<STOCK_INTERVAL:continue
+        key=row["key"]
+        if row.get("running") or (key in requests and now-requests[key]<STOCK_INTERVAL):continue
+        keys.add(key)
+    if not keys:
+        if any(r.get("running") for r in cache["hits"].values()) and plan.get("polls",0)<3:
+            plan.setdefault("due",now+300)
+            plan["note"]="官方已播对照处理中"
+        return
+    if time.monotonic()+1>deadline:
+        plan["due"]=now+300
+        return
+    try:
+        result=get.compare(server,sorted(keys))
+        if not isinstance(result,dict) or result.get("error") or result.get("success") is False:
+            raise ValueError("对照请求未确认")
+    except (RuntimeError,ValueError,OSError):
+        plan.update(note="官方对照暂不可用，保留常规追新",due=now+1800)
+        for key in keys:requests[key]=now-STOCK_INTERVAL+1800
+        return
+    requests.update({k:now for k in keys})
+    for row in cache["hits"].values():
+        if row.get("key") in keys:row["requested"]=True
+    plan.update(note="已请求官方已播对照",due=now+300,polls=0)
+
+
 def check_inventory(get,state,deadline,force=False,priority=()):
     cache=state.setdefault("inventory_cache",{})
     book=state.get("series",{})
     ordered=sorted(book,key=lambda k:k not in priority)
+    plan=state.get("comparison",{})
+    now=time.time()
+    poll=bool(plan.get("due") and plan["due"]<=now)
+    if not cache.get("pending"):
+        cache["requests"]=plan.get("requests",{})
+        if poll and not plan.get("refreshing"):
+            plan["refreshing"]=True
+            for x in book.values():
+                row=cache.get("hits",{}).get(str(x.get("tmdb")),{})
+                if row.get("requested") or row.get("running"):x.pop("stock_generation",None)
     result=follow.inventory(get,[book[k] for k in ordered],deadline,state.get("library",""),cache,force)
     now=time.time()
+    if poll and not cache.get("pending"):
+        plan.pop("refreshing",None)
+        plan.pop("due",None)
+        plan.pop("note",None)
+        plan["polls"]=plan.get("polls",0)+1
+        if plan["polls"]<3 and any(r.get("running") or (r.get("requested") and not r.get("settled")) for r in cache.get("hits",{}).values()):
+            plan.update(due=now+300,note="官方已播对照处理中")
+    compare_inventory(get,state,cache,now,deadline)
     if cache.get("pending") or cache.get("sync_wait"):
         state["stock_due"]=now+360
     elif cache.get("synced"):
         # 以本体最近一次成功同步为锚点，批次续查不推迟下一轮。
-        state["stock_due"]=cache["synced"]+STOCK_INTERVAL
+        state["stock_due"]=max(cache["synced"],state.get("manual_stock_at",0))+STOCK_INTERVAL
     else:
         state["stock_due"]=now+STOCK_INTERVAL
     for x in book.values():
@@ -918,12 +989,18 @@ def stock_plan(show,cfg,sent,waiting):
     status=tracking_state(show)
     if status=="未开播":return set()
     if not follow.verified(show) or show.get("stock_reason")=="缺号字段待核实":return None
-    if show.get("next_air") and not future_episode(show,show["next_air"][1]):return None
+    if show.get("next_air") and not future_episode(show,show["next_air"][1]) and not official_aired(show):return None
     have=set(show.get("inventory",[]))
     excluded=set(show.get("ignored",[]))|set(show.get("owned",[]))|waiting
     gaps=follow.missing(show)-have-excluded-sent
     targets={ep for ep in gaps if auto_fill(show,cfg,ep)}
     targets.update(ep for ep in sent & have if allow_upgrade(show,cfg,ep,sent))
+    official=official_aired(show)
+    if official and max(show.get("latest",0),show.get("aired",0))<=max(official):
+        cutoff=max([show.get("stock_start",0),*have])
+        if cfg.get("_policy")!="view" and not show.get("stock_block"):
+            targets.update(n for n in official-have-excluded-sent if n>cutoff)
+        return {n for n in targets-excluded if allowed_episode(show,n)}
     if status in ("已追平","已收齐"):return {ep for ep in targets-excluded if allowed_episode(show,ep)}
     end=show.get("total") or show.get("last_ep")
     if end and max(show.get("latest",0),show.get("aired",0))>end and not show.get("last_ep"):return None
@@ -1025,6 +1102,9 @@ def execute(params, context, state):
     rows, errors, scopes = [], [], []
     choices, records, scope_rules, key_titles = {}, [], {}, {}
     scope_feeds={}
+    def queued_stage_feeds(db):
+        rows=db.execute("SELECT DISTINCT scope FROM jobs WHERE status='queue' AND kind='磁力' AND id LIKE '%:115'")
+        return [scope_feeds[sc] for sc, in rows if sc in scope_feeds]
     shows = state.setdefault("series", {})
     known_before=set(shows)
     chosen=set(cfg.get("_episodes",[]))
@@ -1058,7 +1138,7 @@ def execute(params, context, state):
         state["stock"]=check_inventory(media_get(cfg,3),state,min(deadline-3,time.monotonic()+5),priority=priority)
         if state["inventory_cache"].get("pending"):
             state["history"].insert(0,dict(time=stamp(),text=state["stock"],sent=[],errors=[]))
-            return dict(accepted=0,fills=0,queued=0,baseline=0,reason=state["stock"],ui=[dict(type="text",text=state["stock"])])
+            return dict(accepted=0,fills=0,queued=0,baseline=0,incomplete=True,reason=state["stock"],ui=[dict(type="text",text=state["stock"])])
     elif not cfg["inventory"]:
         state["stock"]="已关闭"
     if cfg.get("_stock_only"):
@@ -1098,7 +1178,7 @@ def execute(params, context, state):
             CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, scope TEXT, title TEXT, kind TEXT, link TEXT, status TEXT, ticket TEXT);
         """)
-        recover=active and cfg["inventory"] and db.execute("SELECT 1 FROM dedup LIMIT 1").fetchone()
+        recover=active and not cfg.get("_resume_stage") and cfg["inventory"] and db.execute("SELECT 1 FROM dedup LIMIT 1").fetchone()
         refs=linked_feeds(state,cfg,lib) if recover else {}
         scanning={uid(f) for f in feeds}
         def eligible_gap(k,n):
@@ -1139,6 +1219,11 @@ def execute(params, context, state):
                 break
             if cfg.get("_batch_ids") and n>1 and time.monotonic()+3>=deadline:break
             if cfg.get("_batch_ids"):context["_processed"].append(uid(feed))
+            if cfg.get("_resume_stage"):
+                if "115" in routes and state.get("stage",{}).get("enabled"):
+                    scopes=[routes["115"][0]]
+                else:scopes=[]
+                continue
             try:
                 independent=state["sources"].get(uid(feed),{})
                 dates,sizes,covers={},{},{}
@@ -1148,7 +1233,7 @@ def execute(params, context, state):
                 else:
                     key_sid=independent["sid"]
                     x=shows[key_sid]
-                    if cfg["inventory"] and (follow.verified(x) or not x.get("latest")) and not x.get("stop"):
+                    if cfg["inventory"] and not official_aired(x) and (follow.verified(x) or not x.get("latest")) and not x.get("stop"):
                         update_schedule(x,cfg,deadline)
                     queued_here=any(db.execute("SELECT 1 FROM jobs WHERE scope=? AND status='queue' LIMIT 1",(sc,)).fetchone() for sc,_ in routes.values())
                     if (cfg["inventory"] and not backfill and not focused and not retry and not cfg.get("_force_search") and not queued_here
@@ -1176,6 +1261,7 @@ def execute(params, context, state):
                         else:independent["map_after"]=time.time()+86400
                     items=read_independent(independent,shows[independent["sid"]],cfg,state,
                                            min(deadline,time.monotonic()+7),log,dates,sizes)
+                    if single and independent.get("failed_sites"):context["_partial_sites"]=True
                     if active and follow.verified(x) and not independent.get("failed_sites") and not cfg.get("_force_search"):
                         if any(allow_upgrade(x,cfg,ep,done.get(key_sid,set())) for ep in x.get("inventory",[])):
                             checked_upgrades.add(key_sid)
@@ -1270,6 +1356,7 @@ def execute(params, context, state):
                     state["history"].insert(0, dict(time=stamp(), text=f"{info['name']} · 更新 {len(new)} 条", sent=[[t] for t in new[:10]], errors=[]))
             except RuntimeError as exc:
                 state["checks"].setdefault(uid(feed), {}).update(error=str(exc), checked=stamp())
+                if single:context["_source_error"]=str(exc)
                 errors.append(f"订阅 {n} · {exc}")
                 continue
             scanned += len(items)
@@ -1471,7 +1558,7 @@ def execute(params, context, state):
         marks = ",".join("?" for _ in scopes) or "NULL"
         pending = f"FROM jobs WHERE scope IN ({marks}) AND status='queue'"
         submitted = []
-        if not single and cfg["metadata"] and (hub_sites(state).get(animehub.MIKAN,{}).get("enabled")
+        if not single and not cfg.get("_resume_stage") and cfg["metadata"] and (hub_sites(state).get(animehub.MIKAN,{}).get("enabled")
                 or any(personal(f) for f in feeds)):
             enrich(state,cfg,min(deadline-5,time.monotonic()+2) if cfg.get("_batch_feed") else min(deadline-15,time.monotonic()+32))
         merge_mikan_titles(shows)
@@ -1514,6 +1601,8 @@ def execute(params, context, state):
                     db.execute(f"UPDATE jobs SET status='queue',ticket=NULL WHERE status='hold' AND ticket=? AND scope IN ({marks})", [retry, *scopes])
             done, blocked = series.submitted(db,state.get("series",{}))
             candidates = db.execute("SELECT id,title,kind,link,scope " + pending + " ORDER BY rowid", scopes).fetchall()
+            if cfg.get("_resume_stage"):
+                candidates=[r for r in candidates if r[0].endswith(":115") and r[2]=="磁力"]
             if focused:
                 candidates=[row for row in candidates if belongs(row[1])]
             by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
@@ -1570,6 +1659,13 @@ def execute(params, context, state):
                         continue
                     if client is None:
                         try:
+                            retry_stage=state.get("stage_retry",{})
+                            if not single and not cfg.get("_resume_stage") and retry_stage and (retry_stage.get("manual") or retry_stage["at"]>time.time()):
+                                affected=queued_stage_feeds(db)
+                                retry_stage["feeds"]=list(dict.fromkeys(retry_stage["feeds"]+affected))
+                                stage_error=state.get("stage_error") or "115 校验失败 · 等待重试"
+                                errors.append(stage_error)
+                                break
                             client=cloud(cfg)
                             staging.validate(client,state["stage"],lambda:save_state(state,context))
                             state.pop("stage_error",None)
@@ -1578,13 +1674,19 @@ def execute(params, context, state):
                             state["stage_error"]=stage_error
                             errors.insert(0,stage_error)
                             log(title,stage_error)
-                            affected=[scope_feeds[scope] for scope, in db.execute(
-                                "SELECT DISTINCT scope FROM jobs WHERE status='queue' AND id LIKE '%:115'") if scope in scope_feeds]
-                            state["stage_retry"]=dict(at=time.time()+900,feeds=list(dict.fromkeys(
-                                state.get("stage_retry",{}).get("feeds",[])+affected)))
+                            affected=queued_stage_feeds(db)
+                            previous=state.get("stage_retry",{})
+                            count=previous.get("count",0)+1
+                            manual=any(k in stage_error for k in ("拒绝授权","可信插件权限","重新登录","账号已变化","缺少 115 组件"))
+                            limits=previous.get("limits",{})
+                            if focused:
+                                for key in affected:
+                                    limits[key]=dict(_season=focused,_episodes=sorted(chosen),_stock_only=bool(cfg.get("_stock_only")))
+                            state["stage_retry"]=dict(at=time.time()+delay(count),count=count,manual=manual,limits=limits,
+                                feeds=list(dict.fromkeys(previous.get("feeds",[])+affected)))
                             break
                 if control.blocked(context):break
-                if use_stage and state.get("stage_retry"):
+                if use_stage and state.get("stage_retry") and not cfg.get("_resume_stage"):
                     waiting_feeds=[f for f in state["stage_retry"]["feeds"] if f not in scanning]
                     if waiting_feeds:state["stage_retry"]["feeds"]=waiting_feeds
                     else:state.pop("stage_retry")
@@ -1635,6 +1737,8 @@ def execute(params, context, state):
                 log(title, "已受理 · "+provider+" · "+("优选升级" if upgraded else "补集" if category=="fill" else "追更")+" · "+why)
                 if single and (quick or control.status(context)["mode"]=="running"):
                     if not quick or accepted>=3:break
+        if cfg.get("_resume_stage"):
+            pending+=" AND kind='磁力' AND id LIKE '%:115'"
         waiting = db.execute("SELECT count(*) " + pending, scopes).fetchone()[0]
         if focused or (active and not errors and wanted):
             pending_titles=[t for t, in db.execute("SELECT title "+pending,scopes)]
@@ -1653,7 +1757,7 @@ def execute(params, context, state):
         state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds, reasons=reasons))
     partial=cfg.get("_batch_ids") and any(not state["checks"].get(k,{}).get("error") for k in context["_processed"])
     batch_error=errors[0] if single and cfg.get("_quick_batch") and accepted and errors else ""
-    if errors and not partial and not (stage_error and single) and not batch_error:
+    if errors and not partial and not (stage_error and (single or cfg.get("_resume_stage"))) and not batch_error:
         print(summary, flush=True)
         raise RuntimeError(" / ".join(errors[-4:]))
     ui = [{"type": "heading", "text": summary}]
@@ -1684,7 +1788,7 @@ def execute(params, context, state):
         else:
             reasons=list(dict.fromkeys(r for _,r in records if r not in ("待提交","首次跳过")))
             reason="、".join(reasons[:2]) or ("没有新资源，旧集可手动选择" if scanned else "订阅暂时没有资源")
-    return {"ui": ui, "skipped":skipped, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
+    return {"ui": ui, "incomplete":bool(errors), "skipped":skipped, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
             "episodes":[part[3] for title,_,_ in submitted[-3:] if (part:=series.parse(title))], "stageBlocked":bool(stage_error), "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
 
 
@@ -2029,7 +2133,8 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
     extra_candidates(cfg,show,items,dates,sizes,log,min(deadline,time.monotonic()+3))
     if not items and len(failures)==len(results):
         if cooling and not results:raise RuntimeError("资源站连续失败，已安排稍后重试，也可手动检测")
-        raise RuntimeError("无可用资源站，请在「资源站」中启用或重新检测")
+        if not results:raise RuntimeError("本订阅没有启用可用来源，请核对资源站和订阅筛选")
+        raise RuntimeError(f"本次 {len(failures)} 个来源均未响应或读取失败，将自动重试")
     return items
 
 
@@ -2317,7 +2422,10 @@ def cloud(params):
     except (ValueError,RuntimeError) as exc:
         if str(exc).startswith(("HTTP 401","HTTP 403")):
             raise staging.StageError("TTD 拒绝授权，请检查 OpenAPI 令牌和可信插件权限") from None
-        raise staging.StageError("无法取得 115 授权，请检查本体连接、115 登录和可信插件权限") from None
+        for key,note in (("503","TTD 暂时无法提供 115 授权（503）"),("429","115 授权请求受限（429）"),
+                         ("超时","获取 115 授权超时"),("时间不足","本批处理时间不足，等待恢复授权")):
+            if key in str(exc):raise staging.StageError(note) from None
+        raise staging.StageError("暂未取得 115 授权，请检查本体连接和 115 登录") from None
     if not isinstance(result,dict) or not isinstance(result.get("cookie"),str) or not result["cookie"].strip():
         raise staging.StageError("TTD 未返回 115 登录凭据，请重新登录并核对可信插件权限")
     try:
@@ -2337,7 +2445,7 @@ def resume_stage_queue(context,state,params):
     include,exclude=scope_filters(cfg)
     feeds=[uid(feed) for feed in combined(params,state) if scope_id(feed,include,exclude,"115",cfg["shares"]) in scopes]
     if not feeds:return False
-    state["stage_retry"]=dict(at=0,feeds=feeds)
+    state["stage_retry"]=dict(at=0,feeds=feeds,limits=state.get("stage_retry",{}).get("limits",{}))
     return True
 
 
@@ -2431,8 +2539,6 @@ def _run(params,context):
             state.pop("feed_queue",None)
             state.pop("next_attempt",None)
             state.pop("stage_retry",None)
-            for source in state["sources"].values():
-                if source.get("mid"):source.update(polled=time.time(),retry_at=time.time()+interval(params)*3600)
             state.update(last_interval=interval(params),last_tick=int((time.time()+28800)//(interval(params)*3600)))
             save_state(state,context)
             return dict(accepted=0,ui=[dict(type="text",text="本轮已停止")])
@@ -2458,9 +2564,83 @@ def cadence(show,hours,now):
     return base if since<129600 else max(base,10800)
 
 
+def delay(count):
+    return (300,600,1200,1800,3600)[min(4,max(0,count-1))]
+
+
 def retry_source(source,now,hours):
     count=min(6,source.get("retry_count",0)+1)
-    source.update(retry_count=count,retry_at=now+min(hours*3600,21600,900*2**(count-1)))
+    source.update(retry_count=count,retry_at=now+delay(count))
+
+
+def resume_pending(params,context,fid):
+    # 只处理当前筛选范围中明确未提交的 115 磁链，hold 和 done 永不重放。
+    saved=load_state(context).get("stage_retry",{}).get("limits",{}).get(fid,{})
+    params=dict(params,**saved)
+    try:
+        result=full_run(dict(params,_resume_stage=True,_budget=12,_batch_feed=fid,_batch_ids=[fid],
+                             retry="",backfill=False),dict(context,_processed=[]))
+    except (RuntimeError,ValueError):
+        state=load_state(context)
+        retry=state.get("stage_retry")
+        if retry:
+            retry["count"]=retry.get("count",0)+1
+            retry["at"]=time.time()+delay(retry["count"])
+            save_state(state,context)
+        raise
+    state=load_state(context)
+    state["last_work"]="resume"
+    state.pop("continue_queue",None)
+    retry=state.get("stage_retry")
+    if retry and not result.get("stageBlocked") and result.get("incomplete") and not state.get("inventory_cache",{}).get("pending"):
+        retry["count"]=retry.get("count",0)+1
+        retry["at"]=time.time()+delay(retry["count"])
+    elif retry and not result.get("stageBlocked"):
+        retry.pop("manual",None)
+        retry.pop("count",None)
+        if result.get("queued") or state.get("inventory_cache",{}).get("pending"):
+            retry["feeds"]=[k for k in retry["feeds"] if k!=fid]+[fid]
+            retry["at"]=time.time()+300
+        else:
+            retry.get("limits",{}).pop(fid,None)
+            retry["feeds"]=[k for k in retry["feeds"] if k!=fid]
+            if not retry["feeds"]:
+                state.pop("stage_retry",None)
+                state.pop("stage_error",None)
+            if not saved and not params.get("_only"):
+                complete_checks(state,[fid],time.time())
+                state["feed_queue"]=[k for k in state.get("feed_queue",[]) if k!=fid]
+    result["resumeIncomplete"]=bool(saved or result.get("queued"))
+    save_state(state,context)
+    return result
+
+
+def complete_checks(state,ids,now):
+    for fid in ids:
+        info=state["checks"].setdefault(fid,{})
+        source=state["sources"].get(fid,{})
+        if info.get("error") or source.get("failed_sites"):continue
+        info.update(completed=now)
+        info.pop("retry_due",None)
+        info.pop("failures",None)
+        source.pop("retry_at",None)
+        source.pop("retry_count",None)
+        if source.get("mid"):source["polled"]=now
+
+
+def retry_check(state,key):
+    info=state["checks"].setdefault(key,{})
+    info["failures"]=min(5,info.get("failures",0)+1)
+    info["retry_due"]=time.time()+delay(info["failures"])
+
+
+def check_due(completed,show,hours):
+    when=completed+hours*3600
+    if show.get("next_air"):
+        with suppress(ValueError,TypeError):
+            air=datetime.fromisoformat(show["next_air"][0]+"T00:00:00+08:00").timestamp()
+            if completed<air:when=min(when,air)
+    return when
 
 
 def run_cycle(params,context):
@@ -2479,22 +2659,35 @@ def run_cycle(params,context):
     # 轮转维护和订阅，每次唤醒仅执行一类网络任务。
     queue=[fid for fid in state.get("feed_queue",[]) if fid in feeds]
     pending_stage=state.get("stage_retry")
-    if pending_stage and p.get("active",True) and pending_stage["at"]<=now:
-        queue.extend(fid for fid in pending_stage["feeds"] if fid in feeds and fid not in queue)
-        state.pop("stage_retry",None)
-        state["feed_queue"]=queue
-        save_state(state,context)
+    blocked_feeds=set()
+    if pending_stage and p.get("active",True) and state.get("stage",{}).get("enabled"):
+        blocked_feeds={k for k in pending_stage["feeds"] if k in feeds and not any(
+            state.get("series",{}).get(state["sources"].get(k,{}).get("sid"),{}).get(f) for f in ("stop","unfollowed"))}
+        if blocked_feeds and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now and state.get("last_work")!="resume":
+            fid=next(k for k in pending_stage["feeds"] if k in blocked_feeds)
+            return resume_pending(params,context,fid)
+        queue=[k for k in queue if k not in blocked_feeds]
     retry=state.get("next_attempt",0)
     due=[]
     for fid in feeds:
+        if fid in blocked_feeds:continue
         src=state["sources"].get(fid,{})
+        tracked=state.get("series",{}).get(src.get("sid"),{})
+        if src.get("mid") and (tracked.get("stop") or tracked.get("unfollowed")):
+            if fid in queue:queue.remove(fid)
+            continue
+        checked=state["checks"].get(fid,{})
+        if checked.get("retry_due"):
+            if now>=checked["retry_due"]:due.append(fid)
+            continue
+        if checked.get("completed") and not src.get("retry_at"):
+            when=check_due(checked["completed"],tracked,hours)
+            if now>=when:due.append(fid)
+            continue
         if not src.get("mid"):
             if fresh or (retry and retry<=now):due.append(fid)
             continue
         show=state["series"][src["sid"]]
-        if show.get("stop") or show.get("unfollowed"):
-            if fid in queue:queue.remove(fid)
-            continue
         when=src.get("retry_at",src["polled"]+cadence(show,hours,now) if "polled" in src else 0)
         if show.get("next_air") and not src.get("retry_at"):
             with suppress(ValueError,TypeError):
@@ -2505,8 +2698,8 @@ def run_cycle(params,context):
     due.sort(key=lambda fid:state.get("series",{}).get(state["sources"].get(fid,{}).get("sid"),{}).get("weekday")!=today)
     queue=list(dict.fromkeys(queue+due))
     scan=queue or (fresh and not feeds) or state.get("continue_queue")
-    maintenance=not scan or (not fresh and state.get("last_work")=="scan")
-    if (not scan or not feeds) and p.get("inventory",True) and connected(p) and state.get("series") and (state.get("stock_requested") or now>=state.get("stock_due",0)):
+    maintenance=state.get("last_work")!="handoff" or not scan
+    if (not scan or not feeds) and p.get("inventory",True) and connected(p) and state.get("series") and (state.get("stock_requested") or now>=state.get("stock_due",0) or now>=state.get("comparison",{}).get("due",float("inf"))):
         before={k:follow.missing(x) for k,x in state["series"].items()}
         state["stock"]=check_inventory(media_get(p,3),state,time.monotonic()+5)
         state["last_work"]="inventory"
@@ -2514,22 +2707,28 @@ def run_cycle(params,context):
             refs=linked_feeds(state,p,db)
         wake=set()
         for k,x in state["series"].items():
-            if not x.get("stop") and any(auto_fill(x,p,n) for n in follow.missing(x)-before.get(k,set())):
+            if not x.get("stop") and any(auto_fill(x,p,n) or (n in official_aired(x) and n>x.get("stock_start",0)) for n in follow.missing(x)-before.get(k,set())):
                 wake.update(refs.get(k,()))
         if wake:state["feed_queue"]=[f for f in feeds if f in wake]
         save_state(state,context)
         return idle(state["stock"])
-    if maintenance and (Path(context["data_dir"])/"handoff.sqlite3").exists():
+    if maintenance and not (blocked_feeds and pending_stage.get("manual")) and now>=state.get("poll_due",0) and (Path(context["data_dir"])/"handoff.sqlite3").exists():
         try:
             worked=task_check(context,state,p)
-            state.pop("poll_error",None)
-        except Exception:
+            if state.pop("poll_error",None):worked=True
+            state.pop("poll_due",None)
+            state.pop("poll_failures",None)
+        except Exception as exc:
             worked=True
-            state["poll_error"]="115 暂存检查失败，请核对授权"
+            state["poll_failures"]=min(5,state.get("poll_failures",0)+1)
+            state["poll_due"]=time.time()+delay(state["poll_failures"])
+            state["poll_error"]=str(exc) if isinstance(exc,staging.StageError) else "115 任务核对暂未完成"
         if worked:
             state["last_work"]="handoff"
             save_state(state,context)
             return idle(state.get("poll_error") or "已分批核对下载与移交")
+    if not scan and blocked_feeds and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now:
+        return resume_pending(params,context,next(k for k in pending_stage["feeds"] if k in blocked_feeds))
     if not scan:return idle(f"暂无到期任务，基础间隔 {hours} 小时")
     if len(feeds)>100:raise ValueError("独立追番和备用订阅合计不能超过 100 个")
     if not queue and feeds:
@@ -2565,6 +2764,10 @@ def run_cycle(params,context):
                 if latest["checks"].get(key,{}).get("error") or source.get("failed_sites"):
                     retry_source(source,now,hours)
                 else:source.pop("retry_count",None)
+            if latest["checks"].get(key,{}).get("error") or source.get("failed_sites"):
+                retry_check(latest,key)
+            elif not (result.get("stageBlocked") or latest.get("continue_queue") or latest.get("inventory_cache",{}).get("pending")):
+                complete_checks(latest,[key],time.time())
         latest["feed_queue"]=queue
         save_state(latest,context)
         if current and (latest.pop("continue_queue",False) or (p.get("inventory",True) and latest.get("inventory_cache",{}).get("pending"))):
@@ -2579,7 +2782,7 @@ def run_cycle(params,context):
             if key in queue:queue.remove(key)
             if failed["sources"].get(key,{}).get("mid"):
                 retry_source(failed["sources"][key],time.time(),hours)
-            else:failed["next_attempt"]=time.time()+900
+            retry_check(failed,key)
         failed["feed_queue"]=queue
         save_state(failed,context)
         raise
@@ -2615,6 +2818,26 @@ def full_run(params, context):
             save_state(state, context)
 
 
+def schedule(state,params):
+    times,due=[],[]
+    retry=state.get("stage_retry",{})
+    for url in combined(params,state):
+        fid=uid(url)
+        source=state["sources"].get(fid,{})
+        show=state.get("series",{}).get(source.get("sid"),{})
+        if show.get("stop") or show.get("unfollowed"):continue
+        info=state["checks"].get(fid,{})
+        last=info.get("completed")
+        if last:times.append(last)
+        if fid in retry.get("feeds",[]):continue
+        if info.get("retry_due"):due.append(info["retry_due"])
+        elif source.get("retry_at"):due.append(source["retry_at"])
+        elif last:due.append(check_due(last,show,interval(params)))
+    return dict(lastCheck=max(times,default=None),nextCheck=min(due,default=None),
+                stageRetryManual=bool(retry.get("manual")),stageRetryAt=retry.get("at") if params.get("active",True) and connected(params) and not retry.get("manual") else None,
+                stageFeeds=len(retry.get("feeds",[])),comparisonNote=state.get("comparison",{}).get("note",""))
+
+
 def mark_skips(cards,items,state,params,context):
     """仅对库存刚核实、无待办的单番订阅省去侧栏请求。共享 RSS 仍需读取。"""
     if not params.get("inventory",True) or params.get("backfill") or params.get("retry"):return
@@ -2630,12 +2853,11 @@ def mark_skips(cards,items,state,params,context):
         key=card["id"]
         src=state["sources"].get(key,{})
         x=by_id.get(src.get("sid"))
-        if key in state.get("stage_retry",{}).get("feeds",[]):card["resumeQueue"]=True
         if not src.get("mid") or not x or x["tracking"] not in ("已追平","已收齐","未开播"):continue
         if (card["error"] or card.get("pending") or card["failedSites"] or x.get("repair") or x.get("retry_episodes")
                 or x.get("issues") or x.get("processing") or x.get("pending_check") or x.get("downloaded")
                 or state.get("picks",{}).get(x["id"]) or key in state.get("stage_retry",{}).get("feeds",[])):continue
-        if params.get("metadata",True) and schedule_due(x):continue
+        if params.get("metadata",True) and schedule_due(x) and not official_aired(x):continue
         if queued:
             cfg=dict(defaults(),**params)
             targets=card["rule"].get("targets") or cfg.get("_targets") or [state.get("auto_disk") if cfg.get("_auto") else cfg.get("target")]
@@ -2644,7 +2866,8 @@ def mark_skips(cards,items,state,params,context):
         sent=set(x["sent"])
         if any(allow_upgrade(x,params,ep,sent) for ep in x.get("inventory",[])):continue
         until=min(time.time()+55,(x.get("synced") or time.time())+STOCK_INTERVAL)
-        if x.get("next_air"):
+        if official_aired(x):until=min(until,x["comparison_at"]+STOCK_INTERVAL)
+        if x.get("next_air") and future_episode(x,x["next_air"][1]):
             with suppress(ValueError,TypeError):
                 until=min(until,datetime.fromisoformat(x["next_air"][0]+"T00:00:00+08:00").timestamp())
         card.update(skip=x["tracking"],skipUntil=until)
@@ -2659,7 +2882,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     cards = []
     for key, source in sources.items():
         c = state["checks"].get(key, {})
-        cards.append(dict(id=key, retryAt=source.get("retry_at") if source.get("retry_count") else None, failedSites=source.get("failed_sites",[]), direct=bool(source.get("mid")), personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
+        cards.append(dict(id=key,resumeQueue=key in state.get("stage_retry",{}).get("feeds",[]), retryAt=c.get("retry_due") or (source.get("retry_at") if source.get("retry_count") else None), failedSites=source.get("failed_sites",[]), direct=bool(source.get("mid")), personal=personal(source["url"]), name="蜜柑 · 我的订阅" if personal(source["url"]) else c.get("name") or source.get("name") or "等待检查",
                           rssOff=not source.get("mid") and not params.get("rss_enabled",True),waitingSite=not ready_source(state,source,params),enabled=source["enabled"], manual=source.get("manual", False),
                           rule=state.get("rules",{}).get(key,{}), checked=c.get("checked",""), preview=c.get("preview") if 0<=time.time()-c.get("preview",{}).get("at",0)<900 else None, count=c.get("count",0), matched=c.get("matched",0),
                           stats={k:v for k,v in c.get("stats",{}).items() if k!="ids"}, recent=c.get("recent",[])[:3 if len(sources)>30 else 10], error=c.get("error",""), new=c.get("new",0)))
@@ -2750,7 +2973,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
     result=dict(siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
-                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
+                siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",True) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
                 targets=params.get("_targets") or ([params["target"]] if params.get("target") in DRIVES else []),
@@ -2895,6 +3118,25 @@ def _handle(action,payload,context):
                       forceSearch=payload.get("forceSearch") is True,season=str(payload.get("season") or "")[:64],send=payload.get("send") is True,stockOnly=payload.get("stockOnly") is True,
                       episodes=[n for n in payload.get("episodes",[])[:999] if type(n)==int and 0<n<=999])
         if op in ("finish","resume","stop","pause"):plan=payload.get("run")
+        if op=="finish" and plan:
+            with control.exclusive(context):
+                before=control.status(context)
+                final=control.status(context,op,plan)
+                job=before.get("plan") or {}
+                completed=set(before.get("completed",[]))
+                reused=payload.get("reused",[])
+                if before["mode"]=="running" and (completed or reused) and (not job.get("season") or job.get("forceSearch")):
+                    state=load_state(context)
+                    if isinstance(reused,list) and reused and not job.get("forceSearch") and 0<=time.time()-state.get("stock_checked",0)<60:
+                        allowed=set(job.get("ids",[]))
+                        view=dashboard(effective(context["params"],context,state),state,context)
+                        completed.update(c["id"] for c in view["cards"] if c.get("skip") and c["id"] in allowed
+                                         and c["id"] in reused and c.get("skipUntil",0)>time.time())
+                    complete_checks(state,completed,time.time())
+                    state["feed_queue"]=[f for f in state.get("feed_queue",[]) if f not in completed]
+                    save_state(state,context)
+                    final.update(schedule(state,effective(context["params"],context,state)))
+                return final
         return control.status(context,None if op=="status" else op,plan)
     if action in ("status","browse","show_info","calendar","libraries","task_list","probe","preview","log","wall_page") or (action=="workspace" and payload.get("op") in ("show","preview","export")):
         return page_action(action,payload,context)
@@ -2913,15 +3155,41 @@ def _handle(action,payload,context):
         current=control.status(context,"begin",dict(run=run,phase=action,id=payload.get("id")))
         if current.get("run")!=run or current["mode"]!="running":
             return dict(problem="任务已经暂停或切换")
-        result=page_action(action,payload,context)
+        context.pop("_source_error",None)
+        context.pop("_partial_sites",None)
+        try:
+            result=page_action(action,payload,context)
+        except (RuntimeError,ValueError):
+            if action in ("submit_scan","scan") and payload.get("id") in (signal.get("plan") or {}).get("ids",[]):
+                state=load_state(context)
+                if context.get("_source_error") and state["checks"].get(payload["id"],{}).get("error"):
+                    retry_check(state,payload["id"])
+                    save_state(state,context)
+                    if action=="submit_scan":
+                        return dict(accepted=0,queued=0,sourceFailed=True,reason=context.pop("_source_error"))
+            raise
         accepted=result.get("accepted",0)
         queued=result.get("queued",0)
         done=action!="verify_stock" and not (accepted and queued) and not any(
             result.get(k) for k in ("problem","stageBlocked","batchError"))
         omitted=[]
         if action=="verify_stock" and not result.get("stockPending") and not any((signal.get("plan") or {}).get(k) for k in ("forceSearch","season")):
-            omitted=[c["id"] for c in result.get("cards",[]) if c.get("skip")]
-        control.status(context,"receipt",dict(run=run,accepted=accepted,queued=queued,done=done,omitted=omitted))
+            omitted=[c["id"] for c in result.get("cards",[]) if c.get("skip") and c.get("skipUntil",float("inf"))>time.time()]
+        if action=="submit_scan" and result.get("stageBlocked") and not signal["plan"].get("season"):
+            state=load_state(context)
+            ids=signal["plan"]["ids"]
+            if payload["id"] in ids and effective(context["params"],context,state).get("active",True) and not control.blocked(context):
+                rest=ids[ids.index(payload["id"])+1:]
+                state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+rest))
+                save_state(state,context)
+        success=payload.get("id") if done and action in ("submit_scan","scan") and not (result.get("incomplete") or result.get("resumeIncomplete")) else None
+        if success and context.get("_partial_sites"):
+            state=load_state(context)
+            if state["sources"].get(success,{}).get("failed_sites"):
+                retry_check(state,success)
+                save_state(state,context)
+                success=None
+        control.status(context,"receipt",dict(run=run,accepted=accepted,queued=queued,done=done,omitted=omitted,success=success))
         return result
 
 
@@ -3086,6 +3354,8 @@ def page_action(action,payload,context):
                 raise ValueError("库存服务器编号无效")
             if sid!=state.get("library",""):
                 state.pop("inventory_cache",None)
+                state.pop("manual_stock_at",None)
+                state.pop("comparison",None)
                 state["library"]=sid
                 for x in shows:
                     for key in ("inventory","inventory_time","stock_ok","last_stock","stock_reason","stock_summary"):x.pop(key,None)
@@ -3095,6 +3365,10 @@ def page_action(action,payload,context):
                                            priority={payload.get("season")})
         finally:
             _batch_deadline.reset(token)
+        cache=state.get("inventory_cache",{})
+        if cache.get("synced") and any(follow.verified(x) for x in shows) and not (cache.get("pending") or cache.get("failed") or cache.get("sync_wait")):
+            state["manual_stock_at"]=time.time()
+            state["stock_due"]=state["manual_stock_at"]+STOCK_INTERVAL
         save_state(state,context)
         return dashboard(params,state,context)
     if action=="calendar":
@@ -3129,8 +3403,13 @@ def page_action(action,payload,context):
         cfg=dict(context["params"],active=True,diagnose=False,_only=fid,_force_search=payload.get("forceSearch") is True,_quick_batch=payload.get("quickBatch") is True,_season=focused,_episodes=selected,_stock_only=payload.get("stockOnly") is True,_prechecked=payload.get("prechecked") is True)
         _page_deadline=time.monotonic()+11
         try:
-            result=run_cycle(cfg,context)
-            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","skipped","stageBlocked","batchError","episodes","scanned") if k in result}
+            if payload.get("resumeQueue") is True:
+                if focused or fid not in state.get("stage_retry",{}).get("feeds",[]) or not state.get("stage",{}).get("enabled"):
+                    return dict(accepted=0,queued=0,incomplete=True,reason="队列已变化，请刷新后核对")
+                result=resume_pending(cfg,context,fid)
+            else:
+                result=run_cycle(cfg,context)
+            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","skipped","incomplete","resumeIncomplete","stageBlocked","batchError","episodes","scanned") if k in result}
         finally:
             _page_deadline=None
     if action=="discover":
@@ -3685,6 +3964,11 @@ def media_get(params,timeout=4):
     base,token=credentials(params)
     def get(path):
         return request(base+path,token=token,timeout=timeout)
+    def compare(server,keys):
+        from urllib.parse import quote
+        return request(base+"/api/media/inventory/servers/"+quote(str(server),safe="")+"/tools",
+                       token=token,body=dict(kind="compare",work_keys=keys),timeout=2)
+    get.compare=compare
     return get
 
 
@@ -3927,6 +4211,7 @@ def wall(state,params,context,known=None):
             progress["gaps"]=sorted(set().union(*(set(g)-set(disks.get(disk,{}).get(k,())) for disk,g in progress["disk_gaps"].items()))-set(progress["pending_check"])-set(show.get("inventory",[])))
         if show["stockRequired"]:
             progress["stockGaps"]=sorted(follow.stock_gaps(show))
+            progress["officialCount"]=len(official_aired(show))
             if progress["stockGaps"] or show.get("stock_reason")=="缺号字段待核实":progress["complete"]=False
             progress["gaps"]=sorted(follow.missing(show)-waiting-set(show.get("ignored",[]))-set(progress["confirmed"]))
             for disk in progress["disk_gaps"]:

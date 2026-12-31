@@ -157,6 +157,56 @@ class Recovery(unittest.TestCase):
                 r.recover_deleted(db,{sid:x},r.tasks(self.ctx) if status=="absent" else {},lambda *_:True)
                 self.assertEqual(db.execute("SELECT count(*) FROM dedup").fetchone()[0],1)
 
+    def test_stage_resume_after_partial(self):
+        self.assertEqual(self.submit(),1)
+        def network(url,*args,**kw):
+            if url==self.feed:
+                return self.route(url).replace(b"E01",b"E02").replace(b"0001</link>",b"0002</link>")
+            return self.route(url,*args,**kw)
+        args=dict(id=p.uid(self.feed),confirmed=True)
+        with patch.object(p,"request",network),patch.object(p,"cloud",side_effect=s.StageError("暂未取得 115 授权")):
+            result=p.handle_page_action("submit_scan",args,self.ctx)
+        self.assertTrue(result["stageBlocked"])
+        state=p.load_state(self.ctx)
+        retry=state["stage_retry"]
+        self.assertAlmostEqual(retry["at"]-time.time(),300,delta=3)
+        self.assertTrue(p.handle_page_action("status",{},self.ctx)["cards"][0]["resumeQueue"])
+        with patch.object(p,"request",wraps=self.route) as net:
+            self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],0)
+            retry["at"]=0
+            p.save_state(state,self.ctx)
+            self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],1)
+            self.assertFalse(any(call.args[0]==self.feed for call in net.call_args_list))
+        self.assertEqual(len(self.c.downloads),2)
+        self.assertNotIn("stage_retry",p.load_state(self.ctx))
+        self.assertEqual(p.handle_page_action("submit_scan",dict(args,resumeQueue=True),self.ctx)["accepted"],0)
+
+    def test_stage_source_failure_isolated(self):
+        fid=p.uid(self.feed)
+        run=p._handle("control",dict(op="start",ids=[fid],send=True),self.ctx)["run"]
+        def fail(url,*args,**kw):
+            if url==self.feed:raise RuntimeError("模拟超时")
+            return self.route(url,*args,**kw)
+        with patch.object(p,"request",fail):
+            out=p._handle("submit_scan",dict(id=fid,run=run,confirmed=True),self.ctx)
+        self.assertTrue(out["sourceFailed"])
+        p._handle("control",dict(op="finish",run=run),self.ctx)
+        info=p.load_state(self.ctx)["checks"][fid]
+        self.assertAlmostEqual(info["retry_due"],time.time()+300,delta=2)
+        self.assertNotIn("completed",info)
+
+    def test_stage_manual_permission(self):
+        args=dict(id=p.uid(self.feed),confirmed=True)
+        with patch.object(p,"cloud",side_effect=s.StageError("TTD 拒绝授权，请检查可信插件权限")):
+            self.assertTrue(p.handle_page_action("submit_scan",args,self.ctx)["stageBlocked"])
+        state=p.load_state(self.ctx)
+        self.assertTrue(state["stage_retry"]["manual"])
+        state["stage_retry"]["at"]=0
+        p.save_state(state,self.ctx)
+        self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],0)
+        self.assertEqual(p.handle_page_action("submit_scan",dict(args,resumeQueue=True),self.ctx)["accepted"],1)
+        self.assertNotIn("stage_error",p.load_state(self.ctx))
+
     def test_stage_diagnosis_and_resume(self):
         self.c.items["1"][1]="移动后"
         args=dict(id=p.uid(self.feed),confirmed=True)

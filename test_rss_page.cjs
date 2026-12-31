@@ -114,6 +114,12 @@ if(process.env.RSS_PROGRESS_UI){
     if(window.verifyFail)return {problem:'暂存目录待核实'};
     return {verified:true,repaired:['暂存'],stage:window.demo.stage,resume:!window.queueWarn,queueWarning:window.queueWarn}
    }
+   if(a==='submit_scan'&&p.resumeQueue){
+    window.retryPayload=p;
+    Object.assign(window.demo,{stageFeeds:0,stageError:'',pollError:''});
+    window.demo.cards[0].resumeQueue=false;
+    return {accepted:1,queued:0}
+   }
    if(a==='submit_scan'&&p.quickBatch){
     if(++window.batches===1)return {accepted:3,episodes:[1,2,3],queued:7,scanned:20};
     await new Promise(resolve=>window.thaw=resolve);
@@ -163,6 +169,25 @@ if(process.env.RSS_PROGRESS_UI){
  await page.locator('#runTime').waitFor({state:'hidden'});
  assert((await page.textContent('#activity')).includes('已确认受理 4 个任务'));
  assert.strictEqual(await page.evaluate(()=>window.batches),2);
+ await page.evaluate(async()=>{
+  const now=Date.now()/1000;
+  Object.assign(window.demo,{stageFeeds:1,stageRetryAt:now+300,lastCheck:now,nextCheck:now+21600,
+   stageError:'115 校验失败 · 暂未取得 115 授权',pollError:'下载状态待复核'});
+  window.demo.cards[0].resumeQueue=true;
+  await document.querySelector('#refresh').onclick()
+ });
+ await page.locator('#issue').getByText(/预计重试/).waitFor();
+ assert.strictEqual(await page.locator('#issue details').evaluate(x=>x.open),false);
+ assert((await page.textContent('#stockNote')).includes('下次检查'));
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await page.locator('#issue').getByText('立即重试').click();
+ await page.waitForFunction(()=>window.retryPayload?.id==='test'&&!document.querySelector('#sendNow').disabled);
+ assert.strictEqual(await page.evaluate(()=>window.batches),2);
+ await page.locator('#extras > summary').click();
+ await page.locator('#advanced > summary').click();
+ await page.locator('#test').click();
+ await page.locator('#checks summary').getByText(/测试完成/).waitFor();
+ assert.strictEqual(await page.locator('#checks details').evaluate(x=>x.open),false);
  await click('订阅番剧');await page.locator('.discoverBox').waitFor();
  assert(await page.evaluate(()=>{
   const color=()=>getComputedStyle(document.querySelector('#panel')).backgroundColor;
@@ -400,7 +425,7 @@ await page.evaluate(()=>{window.failed=false;window.unset=true});
 await click('测试连接');await page.locator('#issue').getByText(/未配置/).waitFor();
 await click('我的订阅');await click('测试连接');
 assert.strictEqual(await page.locator('#checks .probe').count(),2);
-assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await click('收起结果');
+assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.locator('#checks summary').click();await click('收起结果');
 await click('暂停');await click('恢复');await click('运行记录');await click('我的订阅');
 await click('基础设置');assert(await page.evaluate(()=>window.opened));
 assert(!await page.evaluate(()=>window.sent));
