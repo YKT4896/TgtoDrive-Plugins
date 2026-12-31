@@ -1630,7 +1630,7 @@ def execute(params, context, state):
         submitted = []
         if not single and not cfg.get("_resume_stage") and cfg["metadata"] and (hub_sites(state).get(animehub.MIKAN,{}).get("enabled")
                 or any(personal(f) for f in feeds)):
-            enrich(state,cfg,min(deadline-5,time.monotonic()+2) if cfg.get("_batch_feed") else min(deadline-15,time.monotonic()+32))
+            enrich(state,cfg,min(deadline-2,time.monotonic()+1) if cfg.get("_batch_feed") else min(deadline-15,time.monotonic()+32))
         merge_mikan_titles(shows)
         for sid in list(state["versions"]):
             dest=shows.get(sid,{}).get("alias")

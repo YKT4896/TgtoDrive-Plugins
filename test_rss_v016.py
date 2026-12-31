@@ -417,7 +417,7 @@ class Verification(unittest.TestCase):
         tree={"root":[("inner","剧名",False)],"inner":[("leaf","video",False)],
               "leaf":[("1","星海 S01E02 1080p AVC.mkv",True),("2","星海 S01E02 1080p AVC.chs.ass",True)]}
         t=dict(cid="root",season=1,ep=2,display="星海",target_season=3,target_ep=4)
-        with patch.object(staging,"listing",side_effect=lambda c,k:tree[k]):
+        with patch.object(staging,"listing",side_effect=lambda c,k,metadata=None:tree[k]):
             files=staging.files(None,t)
             self.assertEqual(files["1"],"星海 - S03E04 1080p.AVC.mkv")
             self.assertEqual(files["2"],"星海 - S03E04 1080p.AVC.chs.ass")
