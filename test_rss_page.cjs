@@ -105,6 +105,18 @@ await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
 if(process.env.RSS_LAYOUT_UI){
+ await page.evaluate(async()=>{
+  const call=window.TTD.call;
+  window.demo.remaining=9;window.demo.control={mode:'idle',auto:true};
+  window.TTD.call=async(a,p)=>{
+   if(a==='control'&&p.op==='cancel'){window.cancelled=p;window.demo.remaining=0;return window.demo.control}
+   return call(a,p)
+  };
+  await document.querySelector('#refresh').onclick()
+ });
+ await page.locator('#background').getByText(/等待检查 9 个订阅/).waitFor();
+ await click('取消本轮');await page.waitForFunction(()=>window.cancelled?.op==='cancel'&&!window.cancelled.all);
+ await page.locator('#background').getByText('后台空闲').waitFor();
  const fits=async()=>assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth&&[...document.querySelectorAll('dialog[open]')].every(d=>d.scrollWidth<=d.clientWidth+1)),String(width));
  await page.evaluate(()=>{
   const call=window.TTD.call;
@@ -464,17 +476,17 @@ assert.strictEqual(await page.textContent('h1'),'番剧追更');
 assert.strictEqual(await page.getAttribute('#wall','aria-pressed'),'true');
 assert((await page.textContent('#summary')).includes('已启用 0 个资源站'));assert(await page.getByText('先添加资源站',{exact:true}).isVisible());
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 未连接');
-await page.locator('#extras > summary').click();await click('新手设置');await click('一键自检');await page.getByLabel('脱敏诊断信息').waitFor();
+await page.locator('#preferences').click();await click('一键自检');await page.getByLabel('脱敏诊断信息').waitFor();
 await page.locator('#panel .diagnosis').getByText('本体可访问').waitFor();
 assert(await page.locator('#refresh').isHidden());
-await click('关闭面板');await click('保存位置');await click('打开设置');
-await page.evaluate(()=>window.demo.connected=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('保存位置');
+await click('关闭面板');await page.locator('#preferences').click();await click('选择保存位置');await click('打开设置');
+await page.evaluate(()=>window.demo.connected=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await page.locator('#preferences').click();await click('选择保存位置');
 assert.strictEqual(await page.locator('.drive').first().getAttribute('aria-pressed'),'true');
-await click('保存设置');await page.locator('#moreOptions summary').click();await page.locator('#locations').getByText(/Video/).waitFor();
-await page.locator('#advanced > summary').click();await click('添加备用 RSS');await page.fill('#url','https://example.org/rss');await click('测试此链接');
+await click('保存设置');await page.locator('#healthText').click();await page.locator('#locations').getByText(/Video/).waitFor();
+await page.locator('#preferences').click();await page.locator('.settingsNav').getByText('资源偏好').click();await click('添加备用 RSS');await page.fill('#url','https://example.org/rss');await click('测试此链接');
 await page.locator('#single').getByText('已读取订阅').waitFor();
 await click('预览内容');await click('确认添加');assert.strictEqual(await page.locator('.cover').count(),0);await click('我的订阅');
-await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');
+await click('筛选与偏好');await page.selectOption('#panel select:last-of-type >> nth=1','1080');await click('保存规则');await click('追更墙');
 await page.locator('#checkMenu summary').click();await click('同步订阅');await page.waitForFunction(()=>window.verified>0);
 assert(!await page.evaluate(()=>window.sent));
 await click('追更墙');await page.locator('.cover').click();
@@ -483,10 +495,10 @@ await click('剧集管理');await page.getByLabel('第 3 集 暂无合适资源'
 assert.deepStrictEqual(await page.evaluate(()=>window.marked),[3]);
 await click('运行记录');await click('查看明细');await page.getByText('同集另有优先版本').waitFor();
 await click('关闭面板');await click('我的订阅');
-await click('测试连接');await page.locator('#checks summary').getByText(/测试完成/).click();
+await page.locator('#preferences').click();await page.locator('.settingsNav').getByText('记录与诊断').click();await click('测试本体连接');await page.locator('#checks summary').getByText(/测试完成/).click();
 await page.locator('#checks').getByText('本体可访问').waitFor();
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 已连通');
-assert.strictEqual(await page.textContent('#rssSignal'),'订阅 上次正常');
+const prevRss=await page.textContent('#rssSignal');
 await click('追更墙');
 await page.evaluate(()=>{
  const s=window.demo;s.wall=Array.from({length:7},(_,i)=>({...s.wall[0],id:'x'+i,canCover:i===0,poster:i===1?'https://image.tmdb.org/t/p/w342/old.jpg':'',name:['星海','新网球王子 U-17 世界杯','萤火虫的出嫁','百妖谱·京师篇(日配版)','魔法少女育成计划 restart','时光旅行','夜空'][i],groups:['字幕组 A'],feeds:['example']}));
@@ -502,7 +514,7 @@ if(process.env.RSS_SHOT)await page.screenshot({path:process.env.RSS_SHOT+width+'
 await page.locator('.art.unknown').click();await page.getByText('测试合集').waitFor();await click('关闭面板');
 await page.fill('#find','星海');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===1);
 await page.fill('#find','');await page.waitForFunction(()=>document.querySelectorAll('.cover').length===8);
-await page.waitForFunction(()=>window.filled===1);
+assert(!await page.evaluate(()=>window.filled));await click('补全海报');await page.waitForFunction(()=>window.filled===1);
 assert.strictEqual(await page.locator('img[src*=tmdb]').count(),0);
 await click('紧凑列表');await page.locator('#list.compact').waitFor();await click('海报视图');
 await click('批量管理');await page.getByLabel('全选本页').check();
@@ -517,23 +529,23 @@ assert.strictEqual(await page.locator('.episodeGrid [aria-pressed=true]').count(
 await click('追更偏好');await page.getByLabel('沿用订阅与全局偏好').uncheck();await click('＋ 字幕组 A');
 await click('关闭面板');assert((await page.textContent('#panelError')).includes('尚未保存'));await click('关闭面板');
 await click('补全海报');await page.waitForFunction(()=>window.filled===2);
-await page.evaluate(()=>window.failed=true);await click('测试连接');
+await page.evaluate(()=>window.failed=true);await page.locator('#preferences').click();await page.locator('.settingsNav').getByText('记录与诊断').click();await click('测试本体连接');
 await page.locator('#issue').getByText(/401/).waitFor();
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 连接失败');
-assert((await page.textContent('#rssSignal')).includes('异常'));
+assert.strictEqual(await page.textContent('#rssSignal'),prevRss);
 await page.evaluate(()=>{window.failed=false;window.unset=true});
-await click('测试连接');await page.locator('#issue').getByText(/未配置/).waitFor();
-await click('我的订阅');await click('测试连接');
-assert.strictEqual(await page.locator('#checks .probe').count(),2);
+await page.locator('#preferences').click();await page.locator('.settingsNav').getByText('记录与诊断').click();await click('测试本体连接');await page.locator('#issue').getByText(/未配置/).waitFor();
+await click('我的订阅');await page.locator('#preferences').click();await page.locator('.settingsNav').getByText('记录与诊断').click();await click('测试本体连接');
+assert.strictEqual(await page.locator('#checks .probe').count(),1);
 assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.locator('#checks summary').click();await click('收起结果');
 await click('暂停');await click('恢复');await click('运行记录');await click('我的订阅');
-await click('基础设置');assert(await page.evaluate(()=>window.opened));
+await page.locator('#preferences').click();await click('基础设置');assert(await page.evaluate(()=>window.opened));
 assert(!await page.evaluate(()=>window.sent));
 await page.evaluate(()=>window.demo.active=true);await page.evaluate(()=>document.querySelector('#refresh').onclick());await click('追更墙');
 await page.locator('#checkMenu summary').click();await click('同步订阅');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
 assert(!await page.evaluate(()=>window.sent));
-const [send,scan]=await Promise.all(['#sendNow','#all'].map(sel=>page.locator(sel).boundingBox()));
-assert(send.x+send.width<=scan.x && Math.abs(send.y-scan.y)<12);
+await page.locator('#checkMenu summary').click();const [send,scan]=await Promise.all(['#sendNow','#all'].map(sel=>page.locator(sel).boundingBox()));
+assert(send.y+send.height<=scan.y+1);await page.locator('#checkMenu summary').click();
 await page.evaluate(()=>{
  Object.assign(window.demo.wall[0],{latest:12,stockRequired:true,verified:true,inventory:[12],stockGaps:Array.from({length:11},(_,i)=>i+1),unconfirmed:[1,2]});
  window.demo.active=false
@@ -552,9 +564,9 @@ await click('停止本次任务');await page.evaluate(()=>{window.freeze=false;w
 await page.waitForFunction(()=>!document.querySelector('#all').disabled);
 assert.strictEqual(await page.evaluate(()=>window.sent),3);
 assert(await page.evaluate(()=>!window.demo.active));
-await click('管理资源站 · 0');
-await page.getByLabel('资源站官网').fill('example.org');await click('识别并添加');
-await page.getByText('example.org',{exact:true}).first().waitFor();
+await click('资源管理');await page.getByText('批量导入',{exact:true}).click();
+await page.getByLabel('批量地址').fill('example.org');await click('开始导入');
+await page.locator('#panel strong').filter({hasText:'example.org'}).first().waitFor();
 await page.getByLabel('搜索范围').selectOption('example.org');
 await page.getByLabel('资源片名').fill('星海');await click('试搜资源');
 await page.getByText('星海 - 01 1080P',{exact:false}).first().waitFor();
@@ -583,7 +595,7 @@ await page.getByLabel('番剧结果页码').selectOption(width===360?'16':'8');
 assert.strictEqual(await page.locator('.discoverTile').count(),5);
 assert(await page.locator('#panel').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
 await page.locator('#panelClose').click();assert.strictEqual(await page.locator('#account').count(),0);
-await click('保存位置');await click('115 自动改名 · 设置');
+await page.locator('#preferences').click();await click('选择保存位置');await click('115 自动改名 · 设置');
 await page.getByText('试试看文件会改成什么名字').click();await click('预览改名');await page.getByText('示例 S01E08 1080p.mkv').waitFor();
 await click('保存并开启自动改名');assert((await page.textContent('#panelError')).includes('监控'));
 await page.locator('#panelBody input[type=checkbox]').check();await click('保存并开启自动改名');

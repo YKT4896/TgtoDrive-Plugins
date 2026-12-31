@@ -495,16 +495,7 @@ def source_probe(params,state,url):
 
 
 def connection_report(params, state):
-    urls = [s.strip() for s in params.get("feeds", "").splitlines() if s.strip()]
-    urls.extend(s["url"] for s in state["sources"].values() if s["enabled"] and ready_source(state,s,params))
-    urls = list(dict.fromkeys(urls))
-    more=max(0,len(urls)-20)
-    urls=urls[:20]  # 避免整批超时
-    checks = [(f"订阅 {i}", source_probe(params,state,url)) for i, url in enumerate(urls, 1)]
-    if more:checks.append(("其余订阅",dict(status="未检查",detail=f"本次只测试前 20 个，另有 {more} 个可在侧栏逐个测试",ms=None)))
-    if not checks:
-        checks.append(("订阅", dict(status="未填写", detail="请先到「订阅番剧」追番或启用订阅。", ms=None)))
-    checks.append(("TgtoDrive", probe(params)))
+    checks=[("TgtoDrive",probe(params))]
     rows = [[name, r["status"], "—" if r["ms"] is None else str(r["ms"])+" ms", r["detail"]] for name,r in checks]
     return {"ui": [{"type":"table", "label":"连接测试 · 未提交下载", "headers":["检查项","结果","耗时","说明"],"rows":rows}],
             "checks": dict(checks), "accepted":0}
@@ -1314,6 +1305,7 @@ def execute(params, context, state):
                         else:independent["map_after"]=time.time()+86400
                     cfg["_seek"]=set(chosen) if chosen else plan
                     cfg["_sourceRule"]=rule
+                    cfg["_stopSearch"]=lambda:control.blocked(context)
                     cfg["_skipKeys"]={k.split(":")[0] for k in removed}|{k.split(":")[0] for k in failed_tasks}
                     cfg["_browseAll"]=bool(backfill or picks.get(key_sid) or cfg.get("_force_search") or checked_upgrades or
                                            (plan and plan & done.get(key_sid,set())))
@@ -1585,7 +1577,7 @@ def execute(params, context, state):
                                     log(title,reason)
                                     score=(-1,)
                                     label=reason
-                                choices[jid] = ((sid,ep,disk),score)
+                                choices[jid] = ((sid,ep,disk),(label=="待提交",-cfg.get("_sourcePriority",{}).get(key,999),score))
                                 key_titles[jid] = clean(title)
                             if label != "待提交":
                                 log(title,label)
@@ -1608,7 +1600,7 @@ def execute(params, context, state):
                                 continue
                             if status=="queue":
                                 if context.get("_heartbeat") and not cfg.get("_manualBatch") and category not in ("manual","pick"):
-                                    if previous!="queue" and db.execute("SELECT count(*) FROM automatic JOIN jobs USING(id) WHERE status='queue'").fetchone()[0]>=state.get("limits",{}).get("pending",10):
+                                    if previous!="queue" and db.execute("SELECT count(*) FROM jobs JOIN automatic USING(id) WHERE status='queue'").fetchone()[0]>=state.get("limits",{}).get("pending",10):
                                         log(title,"自动队列已满，下一轮重新核对")
                                         continue
                                     db.execute("INSERT OR IGNORE INTO automatic VALUES(?)",(jid,))
@@ -2479,10 +2471,11 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             if not keys:continue
             for key in keys:cfg.setdefault("_sourcePriority",{}).setdefault(key,len(results))
             if not series.collection(title):remaining.discard(part[3])
+    stop=cfg.get("_stopSearch",lambda:False)
     if ordered:
         results=[]
         for h,site in available.items():
-            if targets and not remaining:break
+            if (targets and not remaining) or stop():break
             if time.monotonic()+0.4>=deadline:break
             result=site_results({h:site},show,cfg,deadline)[0]
             results.append(result)
@@ -2499,14 +2492,25 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             site["failures"]=min(7,site.get("failures",0)+1)
             if site["failures"]>=3:
                 site["resume_at"]=now+min(21600,900*2**(site["failures"]-3))
+    # 用户另填的搜索模板也属于站点，先于 RSS 执行。
+    if cfg.get("extra_sites") and not stop() and (not ordered or not targets or remaining):
+        for i,template in enumerate([x for x in cfg["extra_sites"].splitlines() if x.strip()][:2]):
+            if stop() or (ordered and targets and not remaining):break
+            extra,ds,sz=[],{},{}
+            extra_candidates(dict(cfg,extra_sites=template),show,extra,ds,sz,log,min(deadline,time.monotonic()+3))
+            if extra:
+                results.append(("附加站点 "+str(i+1),extra,ds,sz))
+                collect(results[-1])
     fallbacks=[]
     if cfg.get("rss_enabled",True):
         if source.get("custom_rss"):fallbacks.append(source["custom_rss"])
         if targets and ordered:
+            # 带有单独目标或筛选规则的订阅沿用自己的处理流程，不能绕过其限制。
             fallbacks.extend(url for url in rss_sources(state,cfg).values() if not personal(url) and
+                             not state.get("rules",{}).get(uid(url)) and not state.get("excluded",{}).get(uid(url)) and
                              (url in manual(cfg) or state["sources"][uid(url)]["enabled"]))
     for url in dict.fromkeys(fallbacks):
-        if ordered and targets and not remaining:break
+        if (ordered and targets and not remaining) or stop():break
         if time.monotonic()+0.4>=deadline:break
         ds,sz={},{}
         label="单番 RSS" if url==source.get("custom_rss") else "RSS "+uid(url)[:6]
@@ -2527,7 +2531,7 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             log(show["name"],host+" 暂不可用")
             continue
         site_id=uid(source["custom_rss"]) if host=="单番 RSS" else host
-        initial=site_id not in known
+        initial=site_id not in known and not host.startswith("附加站点 ")
         known.add(site_id)
         direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
         for title,links,identity in rows:
@@ -2545,7 +2549,6 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
     if not source["failed_sites"]:
         source.pop("retry_at",None)
         source.pop("retry_count",None)
-    if not ordered or not targets or remaining:extra_candidates(cfg,show,items,dates,sizes,log,min(deadline,time.monotonic()+3))
     if not items and len(failures)==len(results):
         if cooling and not results:raise RuntimeError("资源站连续失败，已安排稍后重试，也可手动检测")
         if not results:raise RuntimeError("本订阅没有启用可用来源，请核对资源站和订阅筛选")
@@ -2992,7 +2995,10 @@ def cancel_background(context,request):
     state=load_state(context)
     if request["all"]:
         for name in ("manualQueue","repair","picks"):state.pop(name,None)
-    for name in ("continue_queue","feed_queue","next_attempt","stage_retry","stage_error"):state.pop(name,None)
+    for name in ("continue_queue","feed_queue","next_attempt"):state.pop(name,None)
+    if request["all"] or not state.get("stage_retry",{}).get("limits"):
+        state.pop("stage_retry",None)
+        state.pop("stage_error",None)
     state["autoRound"]=dict(start=time.time(),remaining=[],dispatch=[])
     path=reconcile.jobs_path(context)
     if path.exists():
@@ -3046,7 +3052,7 @@ def _run(params,context):
                 return dict(accepted=0,ui=[dict(type="text",text="原计划等待手动继续，已提交任务独立核对")])
         if signal["mode"]!="idle" or control.blocked(context):
             return dict(accepted=0,ui=[dict(type="text",text="已暂停或侧栏检查中")])
-        return run_cycle(params,context)
+        return run_cycle(params,dict(context,_checksOff=signal.get("checksOff",False)))
 
 
 def cadence(show,hours,now):
@@ -3229,8 +3235,7 @@ def advance_refill(params,context,state):
     sid,ep=job["sid"],job["ep"]
     show=state.get("series",{}).get(sid,{})
     cfg=effective(params,context,state)
-    active={uid(f) for f in combined(cfg,state)}
-    feeds=[k for k in job["feeds"] if k in active]
+    feeds=[uid(url) for url in combined(cfg,state) if uid(url) in job["feeds"]]
     result=dict(accepted=0)
     message="订阅、库存或连接已变化，请核对后重新选择"
     if feeds and show and not any(show.get(k) for k in ("stop","unfollowed","stockAlarm","alias")) and connected(cfg) and cfg.get("inventory",True):
@@ -3284,6 +3289,10 @@ def run_cycle(params,context):
     targets=(targets|set(p.get("shares",[])))&DRIVES
     all_paused=p.get("active",True) and bool(targets) and targets<=paused
     blocked_feeds=set()
+    if native and context.get("_checksOff",False):
+        # 关闭自动检查时保留已受理的跟踪和单独确认的补番计划。
+        feeds=[]
+        queue=[]
     if native and not feeds:pending_stage=None
     if native and feeds:
         before=window.get("start")
@@ -3407,7 +3416,7 @@ def run_cycle(params,context):
             for key in queue[:3]:
                 if not state["sources"].get(key,{}).get("mid"):break
                 batch.append(key)
-        context=dict(context,_processed=[])
+        context=dict(context,_processed=[],_autoScan=bool(native))
         budget=5 if context.get("_heartbeat") else 12
         token=_batch_deadline.set(time.monotonic()+budget)
         try:
@@ -3502,7 +3511,7 @@ def schedule(state,params):
         if info.get("retry_due"):due.append(info["retry_due"])
         elif source.get("retry_at"):due.append(source["retry_at"])
         elif last:due.append(check_due(last,show,interval(params)))
-    if state.get("autoRound"):due=[state["autoRound"]["start"]+interval(params)*3600]
+    if state.get("autoRound") and combined(params,state):due=[state["autoRound"]["start"]+interval(params)*3600]
     return dict(lastCheck=max(times,default=None),nextCheck=min(due,default=None),
                 stageRetryManual=bool(retry.get("manual")),stageRetryAt=retry.get("at") if params.get("active",True) and connected(params) and not retry.get("manual") else None,
                 stageFeeds=len(retry.get("feeds",[])),comparisonNote=state.get("comparison",{}).get("note",""))
@@ -3811,11 +3820,15 @@ def handle_page_action(action, payload, context):
 def _handle(action,payload,context):
     if action=="control":
         op=payload.get("op")
+        if op=="checks":
+            if type(payload.get("enabled")) is not bool:raise ValueError("请选择检查状态")
+            return control.status(context,"checks",payload["enabled"])
         if op=="suspend":
             hours=payload.get("hours")
             if hours not in (0,1,6,24,-1):raise ValueError("请选择暂停时间")
             return control.status(context,op,time.time()+hours*3600 if hours>=0 else 253402300799)
         if op=="cancel":
+            if type(payload.get("all",False)) is not bool:raise ValueError("请确认取消范围")
             if payload.get("all") and payload.get("confirmed") is not True:raise ValueError("请确认取消全部计划")
             signal=control.status(context,op,bool(payload.get("all")))
             try:
@@ -3865,6 +3878,7 @@ def _handle(action,payload,context):
                     final.update(schedule(state,effective(context["params"],context,state)))
                 return final
         return control.status(context,None if op=="status" else op,plan)
+    if action=="sites" and payload.get("op")=="list":return page_action(action,payload,context)
     if action in ("status","browse","show_info","calendar","libraries","task_list","probe","preview","log","wall_page") or (action=="workspace" and payload.get("op") in ("show","preview","export")):
         return page_action(action,payload,context)
     with control.exclusive(context):
@@ -3949,6 +3963,7 @@ def drop_feed(state,db,fid):
     for field in ("sources","checks","rules","excluded"):
         state.get(field,{}).pop(fid,None)
     state["feed_queue"]=[k for k in state.get("feed_queue",[]) if k!=fid]
+    state["rssOrder"]=[k for k in state.get("rssOrder",[]) if k!=fid]
 
 
 def delete_shows(payload,state,params,context):
@@ -4894,6 +4909,7 @@ def wall(state,params,context,known=None):
                 notes.setdefault(sid,[]).append(f"{label} · {msg} {when}")
     visible={}
     active_feeds=combined(params,state)
+    feed_order={uid(f):i for i,f in enumerate(active_feeds)}
     ranges={}
     for f in active_feeds:
         for k,packs in state["checks"].get(uid(f),{}).get("packs",{}).items():
@@ -5006,7 +5022,7 @@ def wall(state,params,context,known=None):
         packs=sorted(ranges.get(k,()))
         progress.update(packs=[f"{a}–{b}" for a,b in packs[:8]],found=len(found),resources=len(rows),suitable=len(eligible),lanes=notes.get(k,[])[:12],
                         stale=bool(rows and not show_feeds.get(k)) or any(state["checks"].get(fid,{}).get("error") for fid in show_feeds.get(k,())))
-        feeds=sorted(show_feeds.get(k,()))
+        feeds=sorted(show_feeds.get(k,()),key=feed_order.__getitem__)
         out.append(dict(id=k,feeds=feeds,attached=list(attached.get(k,{}).values())[:20],aliases=aliases.get(k,[])[:40],**show,**progress,available=available,repair=k in state.get("repair",[])))
     return out
 

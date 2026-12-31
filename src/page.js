@@ -49,7 +49,7 @@ for(const [id,path] of Object.entries({
 function signal(id,text,tone='idle'){
  const node=$(id);node.textContent=text;node.dataset.tone=tone;
 }
-$('health').append($('signals'),$('stockNote'));
+$('health').append($('signals'),$('stockNote'),$('locations'));
 $('discover').onclick=()=>discoverShows();
 $('preferences').onclick=()=>setup();
 $('quickCheck').onclick=()=>$(state.active&&state.connected?'sendNow':'all').click();
@@ -75,7 +75,7 @@ function signals(){
   if(!disks.length)el(paths,'div','请在「保存位置」选择磁链网盘。');
  }
  const invalid=api?.targets?.filter(d=>targets.includes(d.id)&&!d.ready)||[];
- signal('saveSignal',state.control?.auto===false?'定时已暂停':state.active?'自动转存 已开':'自动转存 已关',state.active?'ok':'idle');
+ signal('saveSignal',state.control?.auto===false||state.control?.checksOff?'定时已暂停':state.active?'自动转存 已开':'自动转存 已关',state.active?'ok':'idle');
  signal('fillSignal',state.autoFill?'补全已播 已开':state.fillGaps?'自动补缺 已开':'自动补缺 已关',state.autoFill||state.fillGaps?'ok':'idle');
  const problems=[];
  const counts=state.tasks?.counts||{};
@@ -104,7 +104,7 @@ function signals(){
  const health=$('healthText');
  const warn=problems.length||state.counts?.stockAlarms||state.drivePauses?.length;
  health.dataset.tone=warn?'bad':pass?'ok':'idle';
- health.textContent=(warn?'需核对':state.control?.auto===false?'后台已关闭':pass?'运行正常':state.connected?'本体已配置':'待配置')+(state.nextCheck&&state.control?.auto!==false?' · '+when(state.nextCheck):'');
+ health.textContent=(warn?'需核对':state.control?.auto===false?'后台已关闭':pass?'运行正常':state.connected?'本体已配置':'待配置')+(state.nextCheck&&!state.control?.checksOff&&state.control?.auto!==false?' · '+when(state.nextCheck):'');
  clearTimeout(guardTimer);
  const pauses=(state.drivePauses||[]).filter(x=>x.manual||x.until>Date.now()/1000);
  const limited=pauses.some(x=>x.provider==='115');
@@ -2105,7 +2105,16 @@ async function manageSites(){
    if(!body.contains(host))return;
    urls.value=failed.concat(lines.slice(i)).join('\n');report.textContent='成功 '+ok+' · 重复 '+skip+' · 失败 '+failed.length+' · 未处理 '+(lines.length-i)+' '+errors.join(' / ');
    submit.disabled=false;cancel.hidden=true;submit.textContent=urls.value?'重试剩余项':'开始导入';
-   if(ok){$('refresh').click();const latest=await invoke('sites',{op:'list'});if(latest&&body.contains(host)){draw(latest);host.firstChild.replaceWith(imports)}}
+   if(ok){
+    $('refresh').click();
+    const latest=await invoke('sites',{op:'list'});
+    if(latest&&body.contains(host)){
+     draw(latest);
+     const fresh=host.firstChild;fresh.open=true;
+     fresh.querySelector('textarea').value=urls.value;fresh.querySelector('select').value=mode.value;
+     fresh.append(report)
+    }
+   }
   },'primary');
   btn(imports,'导出站点顺序',()=>{const field=el(imports,'textarea');field.readOnly=true;field.value=data.items.map(x=>'https://'+x.host).join('\n');field.select()});
   async function change(op,b,params={}){
@@ -2178,7 +2187,6 @@ async function manageSites(){
    const tools=el(line,'div','','tools');
    if(site.lastOK||site.failures)note([site.lastOK&&('上次成功 '+relative(site.lastOK)),site.failures&&('连续失败 '+site.failures+' 次')].filter(Boolean).join(' · '),line);
    if(site.resume_at>Date.now()/1000)note('连续失败，后台暂缓至 '+when(site.resume_at)+'。可立即检测。',line);
-   if(site!==data.items[0])btn(tools,'优先使用',e=>change('first',e.currentTarget,{host:site.host}));
    for(const [op,label] of [['test','重新检测'],['toggle',site.enabled?'暂停站点':'启用站点'],['remove','移除站点']]){
     const b=btn(tools,label,()=>{
      if(op==='remove'&&!b.dataset.ask){b.textContent='确认移除';b.dataset.ask='1';return}
@@ -2241,6 +2249,12 @@ function setup(){
  btn(resources,'来源与画质预设',manageSites);btn(resources,'添加备用 RSS',()=>$('backupFeed').click());
  btn(records,'运行记录',()=>{panel.close();switchPage(true)});
  btn(records,'测试本体连接',()=>{panel.close();$('test').click()});
+ const checksSwitch=btn(auto,'',async e=>{
+  const c=await invoke('control',{op:'checks',enabled:!!state.control?.checksOff},e.currentTarget);
+  if(c){state.control=c;render(state);labelChecks()}
+ });
+ function labelChecks(){checksSwitch.textContent=state.control?.checksOff?'开启自动检查':'关闭自动检查（保留下载跟踪）'}
+ labelChecks();
  const backgroundSwitch=btn(auto,'',async e=>{
   const c=await invoke('control',{op:state.control?.auto===false?'on':'off'},e.currentTarget);
   if(c){state.control=c;render(state);labelSwitch()}
@@ -2303,7 +2317,7 @@ function setup(){
  marker.remove();auto.append(quota);quota.open=true;
  btn(auto,'保存限额',()=>{if(mode.value==='fill'){activate('追更策略');save.click()}else save.click()},'primary');
  btn(policy,'调整任务限额',()=>activate('后台与限额'));
- storage.append(el(storage,'p','用于恢复订阅和单番偏好，导出文件请妥善保管。','muted'));
+ note('用于恢复订阅和单番偏好，导出文件请妥善保管。',storage);
  if(state.orphanCount)btn(storage,'清理无来源番剧',()=>$('cleanOrphans').click());
  const advanced=el(storage,'details');advanced.open=true;el(advanced,'summary','高级设置与偏好备份');
  activate('连接与入门');
@@ -2371,18 +2385,21 @@ let foregroundTimer;
 function background(s){
  const box=$('background'),c=s.control||{};
  box.replaceChildren();
- const paused=c.until>Date.now()/1000,waiting=s.remaining||s.manualPending;
- const text=c.cancel?'正在停止，等待当前操作结束':!c.auto&&c.auto===false?'后台已关闭':paused?'后台已暂停'+(c.until<253402300799?'至 '+when(c.until):''):waiting?'等待检查 '+(s.remaining||0)+' 个订阅 · 手动补番 '+(s.manualPending||0)+' 集':'后台空闲';
+ const paused=c.until>Date.now()/1000,waiting=s.remaining||s.manualPending||s.stageFeeds;
+ const text=c.cancel?'正在停止，等待当前操作结束':c.auto===false?'后台已关闭':paused?'后台已暂停'+(c.until<253402300799?'至 '+when(c.until):''):c.checksOff?'自动检查已关闭 · 保留下载跟踪':waiting?'等待检查 '+(s.remaining||0)+' 个订阅 · 手动补番 '+(s.manualPending||0)+' 集'+(s.stageFeeds?' · 待重试 '+s.stageFeeds+' 个来源':''):'后台空闲';
  const details=el(box,'details');el(details,'summary',text);
  const bar=el(details,'div','','tools');
  async function command(data,b){
   const result=await invoke('control',data,b);
   if(!result)return;
   s.control=result;
-  if(data.op==='cancel'&&!result.cancel){s.remaining=0;if(data.all)s.manualPending=0;activity('计划已取消，已提交的任务继续跟踪');$('refresh').click()}
+  if(data.op==='suspend')activity(data.hours?'后台暂停已保存，当前请求结束后停止派发':'后台已恢复，等待下次调度');
+  if(data.op==='cancel'&&!result.cancel){s.remaining=0;if(data.all)s.manualPending=0;activity('计划已取消，不撤回已提交的下载');$('refresh').click()}
   background(s)
  }
- if(waiting&&!c.cancel)btn(box,'取消本轮',e=>command({op:'cancel'},e.currentTarget));
+ if(!c.cancel)btn(s.remaining||s.stageFeeds?box:bar,'取消本轮',e=>command({op:'cancel'},e.currentTarget));
+ if(c.cancel)btn(box,'刷新停止状态',()=>$('refresh').click());
+ if(s.manualPending&&!c.cancel)btn(box,'管理手动计划',()=>refillPanel());
  btn(bar,paused?'继续后台':'暂停后台',e=>command({op:'suspend',hours:paused?0:-1},e.currentTarget));
  for(const hours of [1,6,24])btn(bar,'暂停 '+hours+' 小时',e=>command({op:'suspend',hours},e.currentTarget));
  btn(bar,'取消全部待执行任务',e=>{
@@ -2405,7 +2422,7 @@ function renderTimes(s){
  if(s.lastCheck)times.push('上次完成 '+when(s.lastCheck));
  const suspended=['paused','stopped'].includes(s.control?.mode);
  if(suspended)times.push(s.control.interrupted?'页面已中断，原计划等待恢复':'本轮已暂停或停止');
- if(!suspended&&s.nextCheck&&s.control?.auto!==false)times.push(s.nextCheck<=Date.now()/1000?'订阅已到期，等待调度':'下次检查 '+when(s.nextCheck));
+ if(!suspended&&s.nextCheck&&!s.control?.checksOff&&s.control?.auto!==false)times.push(s.nextCheck<=Date.now()/1000?'订阅已到期，等待调度':'下次检查 '+when(s.nextCheck));
  const stockNote=$('stockNote');stockNote.replaceChildren();
  if(s.inventoryEnabled&&s.connected){
   if(s.stockSynced)times.push((s.stockServer||'TTD')+' 库存同步 '+when(s.stockSynced));
@@ -2527,7 +2544,7 @@ function syncSettings(){
 window.addEventListener('focus',syncSettings);
 document.addEventListener('visibilitychange',syncSettings);
 $('settings').onclick=openSettings;
-$('backupFeed').onclick=open;
+$('backupFeed').onclick=()=>{if(panel.open)panel.close();open()};
 $('cleanOrphans').onclick=()=>deleteShows({kind:'orphans'});
 $('help').onclick=()=>{$('manual').open=!$('manual').open};
 $('manual').ontoggle=()=>{$('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤'};

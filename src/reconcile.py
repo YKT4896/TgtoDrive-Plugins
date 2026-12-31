@@ -512,7 +512,7 @@ def delete_records(context,state,payload):
         deleted={r[0] for r in plan}
         if deleted:
             marks=",".join("?" for _ in deleted)
-            for table in ("jobs","selection","job_targets","rejected","origins","stage.handoff"):
+            for table in ("jobs","selection","job_targets","rejected","origins","automatic","stage.handoff"):
                 if table in tables or (table=="stage.handoff" and staged):
                     db.execute(f"DELETE FROM {table} WHERE id IN ({marks})",tuple(deleted))
         state["hidden_jobs"]=[k for k in state.get("hidden_jobs",[]) if k not in deleted]

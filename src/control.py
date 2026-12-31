@@ -20,6 +20,7 @@ def status(context,op=None,plan=None):
                 state["cancel"]=dict(id=str(time.time_ns()),all=plan or state.get("cancel",{}).get("all",False))
             elif op=="clear_cancel":
                 if state.get("cancel",{}).get("id")==plan:state.pop("cancel",None)
+            elif op=="checks":state["checksOff"]=not plan
             elif op=="suspend":state["until"]=plan
             elif op=="start":
                 if state.get("cancel"):raise ValueError("后台正在停止，请稍后再试")
@@ -76,6 +77,7 @@ def foreground(state):
 
 def blocked(context):
     state=status(context)
+    if context.get("_autoScan") and state.get("checksOff"):return True
     if context.get("_heartbeat") and (state.get("cancel") or not state["auto"] or state.get("until",0)>time.time() or foreground(state)):return True
     if context.get("_maintenance") and state.get("interrupted") and state["mode"]=="paused":
         return False

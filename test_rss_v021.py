@@ -310,4 +310,51 @@ class Changes(unittest.TestCase):
             self.assertEqual(len(sites.call_args.args[0]),3)
 
 
+    def test_ten_thousand(self):
+        with r.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db,db:
+            db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,title,status,ticket)")
+            db.executemany("INSERT INTO jobs VALUES(?,?,'queue',NULL)",[(str(i)+":115",f"星海{i//50} S01E{i%50+1:02}") for i in range(10000)])
+        for size in [10,20,50]:
+            start=time.perf_counter()
+            result=p.handle_page_action("task_list",dict(limit=size,offset=99999,group=True),self.ctx)
+            self.assertEqual((result["count"],result["offset"],len(result["rows"])),(10000,10000-size,size))
+            print("group",size,round((time.perf_counter()-start)*1000),"ms")
+
+    def test_many_sites(self):
+        hosts=["s"+str(i)+".example.org" for i in range(30)]
+        state=p.load_state(self.ctx)
+        state.update(sites={h:dict(host=h,path="/rss?q={keyword}",enabled=True) for h in hosts})
+        urls=["https://rss.example.org/"+str(i) for i in range(4)]
+        state.update(sources={p.uid(x):dict(url=x,enabled=True) for x in urls},rssOrder=list(map(p.uid,reversed(urls))))
+        self.assertEqual(p.combined({},state),urls[::-1])
+        with self.assertRaises(ValueError):p.site_action(dict(op="add",url="extra.example.org"),state,{},self.ctx)
+        with patch.object(p,"request",return_value=b"<rss><channel/></rss>") as probe:
+            for i in range(0,30,3):
+                result=p.site_action(dict(op="health",ids=hosts[i:i+3]),state,{},self.ctx)
+                self.assertEqual(len(result["reports"]),3)
+            self.assertEqual(probe.call_count,90)
+        self.assertEqual(list(p.load_state(self.ctx)["sites"]),hosts)
+
+    def test_total_cap(self):
+        with r.closing(p.sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE round_jobs(id PRIMARY KEY,start,kind,sid)")
+            for i in range(10):
+                self.assertTrue(p.permit_auto(db,dict(start=1),"new","a",{}))
+                db.execute("INSERT INTO round_jobs VALUES(?,1,'new','a')",(i,))
+            for k in ("fill","upgrade","new"):self.assertFalse(p.permit_auto(db,dict(start=1),k,"a",{}))
+
+
+    def test_checks_off(self):
+        cfg=dict(feeds="https://example.org/rss",active=False,inventory=False)
+        def switch(on):p.handle_page_action("control",dict(op="checks",enabled=on),self.ctx)
+        with patch.object(p,"full_run",return_value={}) as run:
+            switch(False)
+            p.run(cfg,self.ctx)
+            run.assert_not_called()
+            self.assertTrue(p.control.status(self.ctx)["auto"])
+            switch(True)
+            p.run(cfg,self.ctx)
+            run.assert_called_once()
+
+
 if __name__=="__main__":unittest.main()

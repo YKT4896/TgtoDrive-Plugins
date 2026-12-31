@@ -225,8 +225,10 @@ class Test(unittest.TestCase):
         self.assertEqual(m.manifest()["name"],"番剧追更")
         self.assertEqual(m.manifest()["sidebar"]["label"],"番剧追更")
         url=self.base+"/news?token=must-hide"
-        r=self.go(diagnose=True,backfill=True,feeds=url+"\n"+self.base+"/fail")
-        self.assertEqual([c["status"] for c in r["checks"].values()],["通过","失败","通过"])
+        with patch.object(m,"source_probe",side_effect=AssertionError("诊断不扫描订阅")):
+            r=self.go(diagnose=True,backfill=True,feeds=url+"\n"+self.base+"/fail")
+        self.assertEqual(list(r["checks"]),["TgtoDrive"])
+        self.assertEqual(r["checks"]["TgtoDrive"]["status"],"通过")
         self.assertNotIn("must-hide",json.dumps(r))
         self.assertFalse(list(Path(self.d.name).iterdir()))
         ctx=dict(data_dir=self.d.name,params=dict(feeds=url))
@@ -643,9 +645,10 @@ class Test(unittest.TestCase):
             self.act("browse")
             for row in cards["items"]:self.act("follow_show",mid=row["id"])
         with patch.object(m,"public_mikan",return_value=self.srv.feed) as calls:
-            m.run(self.ctx["params"],self.ctx)
-            self.assertEqual(calls.call_count,4)
-            self.assertEqual(len(m.load_state(self.ctx)["feed_queue"]),2)
+            for i in range(1,7):
+                m.run(self.ctx["params"],self.ctx)
+                self.assertEqual(calls.call_count,i)
+                self.assertEqual(len(m.load_state(self.ctx)["feed_queue"]),6-i)
             m.run(self.ctx["params"],self.ctx)
             self.assertEqual(calls.call_count,6)
 
