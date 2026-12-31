@@ -18,13 +18,14 @@ with sync_playwright() as pw:
           const state=window.demo={connected:true,config:{},preview:true,hours:6,total:1,
              records:[{id:'123',name:'01.mkv',hint:{kind:'tv',title:'示例'},status:'待确认'}]};
           window.TTD={root:document.getElementById('root'),openSettings(){},call:async(a,p)=>{
-            if(a==='state')return state;
+            if(a==='state')return structuredClone(state);
             if(a==='detect')return {source:'11',targets:['22']};
             if(a==='resolve')return {name:'/影视/未识别'};
             if(a==='sample')return {new:'示例 S01E01.mkv',tmdb:'88'};
             if(a==='folders')return {items:[{name:'目录',id:'9250000000000000011'}]};
             if(a==='save')state.config=p;
-            if(a==='queue')state.queued=p.mode==='cancel'?null:p.mode;
+            if(a==='queue'){state.queued=p.mode==='cancel'?null:p.mode;state.code='4231';}
+            if(a==='history'){state.ready=true;return {count:1};}
             if(a==='search')return {items:[{title:'示例',year:2020,id:'88'}]};
             if(a==='choose')state.records[0].status='已指定';
             return {};
@@ -67,7 +68,15 @@ with sync_playwright() as pw:
         assert not page.evaluate("demo.queued")
         page.locator("#back").click()
         assert page.locator("#confirm").is_hidden()
-        page.evaluate("demo.ready=true")
+        page.locator("#apply").click()
+        page.locator("#commitAction").click()
+        assert "4231" in page.locator("#plan").inner_text()
+        page.locator("#cancel").click()
+        page.evaluate("demo.needs_history=true")
+        page.locator("#reload").click()
+        assert page.locator("#auto").is_disabled()
+        page.locator("#checkHistory").click()
+        assert "核实入库" in page.locator("#message").inner_text()
         page.locator("#reload").click()
         page.locator("#auto").click()
         assert page.evaluate("demo.config.auto")
@@ -78,7 +87,7 @@ with sync_playwright() as pw:
         page.get_by_text("搜索").click()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.get_by_text("示例 (2020)", exact=False).click()
-        page.get_by_text("已指定", exact=False).wait_for()
+        page.locator("#records").get_by_text("已指定", exact=False).wait_for()
         assert not errors, errors
         page.close()
         print("OK", width)

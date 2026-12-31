@@ -92,16 +92,19 @@ function overview(d){
   const last=d.last,c=last?.counts;
   const local=d.config.in_place!==false;
   $('preview').disabled=!!d.pending||!!d.queued;
-  $('apply').disabled=!d.preview||!!d.queued||(!d.pending&&!d.has_selection&&last?.mode==='check'&&!c?.预览);
+  $('apply').disabled=!d.preview||!!d.queued||(!d.pending&&d.eligible===0);
+  $('historyCheck').hidden=!d.needs_history;
+  $('awaiting').textContent=d.pending?'移动结果待核实':(d.awaiting||0)+' 个视频等待确认入库';
+  $('openRun').hidden=d.queued!=='apply';
   $('cancel').hidden=$('cancel').disabled=!d.queued;
   $('status').textContent=(d.config.auto?'自动':'手动')+' · '+(local?'仅改名':'改名并移动');
   $('auto').disabled=!d.config.auto&&(!d.ready||!!d.queued);
   $('auto').textContent=d.config.auto?'关闭自动处理':'开启自动处理';
   $('interval').textContent=d.config.auto?'每 '+d.hours+' 小时处理一次，下次检查不早于 '+date(d.due):
-    d.ready?'已完成手动验证。开启后，每 '+d.hours+' 小时按当前设置处理。':'先手动成功处理一个视频，再按需开启。';
-  $('plan').textContent=d.queued?(d.queued==='apply'?'已确认执行，等待运行':'只读检测，等待运行'):
+    d.ready?'已完成手动验证。开启后，每 '+d.hours+' 小时按当前设置处理。':(local?'手动改名成功后可开启。':'手动移动后，请先检查入库结果。至少核实一个视频已入库才能开启。');
+  $('plan').textContent=d.queued?(d.queued==='apply'?'本次确认码 '+d.code+' · 10 分钟内有效':'只读检测，等待运行'):
     !last?'先检测，再决定是否修改':last.mode==='apply'?'已完成处理':'检测完成，尚未修改文件';
-  $('summary').textContent=d.queued?'请在 TTD 弹窗点「运行」，完成后刷新结果。未取消的任务也会在每小时第 17 分钟运行。':
+  $('summary').textContent=d.queued?(d.queued==='apply'?'打开运行窗口，输入上方确认码并点击「运行」。无需保存，未填码不会执行本次写入。':'请在 TTD 弹窗点「运行」，完成后刷新结果。'):
     last?date(last.time)+' · 扫描 '+c.扫描+' 个视频，'+(last.mode==='apply'?'已处理 '+(c.已原地改名||c.已回送||0):'建议处理 '+c.预览)+' 个，待确认 '+c.待确认+' 个，跳过 '+c.跳过+' 个。':'检测后会在这里对比原名和建议名称。';
   $('examples').replaceChildren();
   if(!d.preview&&last&&!d.pending&&!d.queued)$('plan').textContent='上次结果 · 请按当前设置重新检测';
@@ -111,7 +114,7 @@ function overview(d){
       const col=node(r,'div');node(col,'small',label);node(col,'div',name);
     }
   }
-  $('execution').textContent=d.preview?'执行前重新扫描。未通过复核或静置不足 10 分钟的文件会跳过。':'完成检测后才能执行。';
+  $('execution').textContent=d.preview?'只处理本轮清单。文件变化、复核失败或静置不足 10 分钟会跳过。':'完成检测后才能执行。';
   modeUI();
 }
 async function load(){
@@ -162,7 +165,15 @@ for(const k of ['source','target','local','send'])$(k).addEventListener('input',
   if(k==='local'||k==='send')$('picker').hidden=true;
   modeUI();
 });
-bind($('reload'),load);
+async function refresh(){
+  let result;
+  try{if(current?.needs_history)result=await call('history');}
+  finally{await load();}
+  if(result)show(result.count?'本次核实入库 '+result.count+' 个视频。':'暂无新的入库记录，请稍后再查。');
+}
+bind($('reload'),refresh);
+bind($('checkHistory'),refresh);
+bind($('openRun'),()=>TTD.openSettings());
 bind($('results'),()=>{tab='all';page=0;return load();});
 bind($('sample'),async()=>{
   const name=$('sampleName').value.trim();
@@ -192,12 +203,13 @@ async function submit(mode){
   if(dirty&&mode==='check')await save();
   if(dirty&&mode==='apply')return show('当前选择已更改，请重新检测。');
   await call('queue',{mode});await load();
-  if(mode!=='cancel')TTD.openSettings();
+  if(mode==='check')TTD.openSettings();
+  if(mode==='apply')$('plan').scrollIntoView({block:'center'});
 }
 bind($('preview'),()=>submit('check'));
 bind($('cancel'),()=>submit('cancel'));
 bind($('apply'),()=>{
-  $('notice').textContent=($('local').checked?'将修改原目录内的文件名，不移动。':'将改名并移动到 '+$('targetName').textContent+'。')+' 将重新检查整个目录，包括新增文件。确认后即使关闭弹窗，任务仍会在下一次调度执行。';
+  $('notice').textContent=($('local').checked?'将修改原目录内的文件名，不移动。':'将改名并移动到 '+$('targetName').textContent+'。')+' 只处理本轮检测或已指定的文件及匹配字幕，新增文件留到下次检测。';
   $('confirm').hidden=false;
 });
 bind($('back'),()=>{$('confirm').hidden=true;});
@@ -209,5 +221,5 @@ bind($('abandon'),async()=>{
   }
   await call('abandon');delete $('abandon').dataset.confirm;dirty=false;await load();
 });
-bind($('refresh'),load);bind($('prev'),()=>{page--;return load();});bind($('next'),()=>{page++;return load();});
+bind($('refresh'),refresh);bind($('prev'),()=>{page--;return load();});bind($('next'),()=>{page++;return load();});
 load().then(()=>{if(current.connected)return readDefaults();}).catch(()=>show('未能读取目录，请重新读取或手动选择。'));

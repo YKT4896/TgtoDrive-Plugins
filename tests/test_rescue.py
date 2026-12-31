@@ -121,8 +121,10 @@ class Rescue(unittest.TestCase):
         return plugin.handle_page_action(action, kw, self.ctx)
 
     def execute(self, mode="preview"):
-        self.action("queue", mode=mode)
-        return plugin.run(self.params, self.ctx)
+        response = self.action("queue", mode=mode)
+        return plugin.run(
+            dict(self.params, approval=response.get("code", "")), self.ctx
+        )
 
     def test_sample_only(self):
         r = self.action("sample", name="庆余年第二季/01.mkv")
@@ -237,6 +239,188 @@ class Rescue(unittest.TestCase):
             with self.assertRaises(Stop):
                 self.action("resolve", id="22")
 
+    def test_manual_snapshot(self):
+        self.execute("check")
+        self.drive.data.append(file("51", "03.mkv"))
+        self.drive.data.append(file("52", "01.en.srt"))
+        result = self.execute("apply")
+        self.assertEqual(result["已回送"], 1)
+        self.assertEqual(
+            [r["name"] for r in self.drive.folder("33")[1]],
+            ["01.mkv", "01.zh-CN.srt", "03.mkv", "01.en.srt"],
+        )
+
+    def test_no_heartbeat_write(self):
+        self.execute("check")
+        code = self.action("queue", mode="apply")["code"]
+        self.assertEqual(len(code), 4)
+        for params in (self.params, dict(self.params, approval="bad")):
+            plugin.run(params, self.ctx)
+        self.assertFalse(self.drive.writes)
+        with patch("time.time", return_value=time.time() + 601):
+            plugin.run(dict(self.params, approval=code), self.ctx)
+        self.assertFalse(self.drive.writes)
+        self.assertFalse(self.action("state")["queued"])
+
+    def test_missing_env_forbids_move(self):
+        self.env = {}
+        self.action("save", source="11", target="22", in_place=False)
+        self.assertEqual(self.execute("check")["预览"], 2)
+        with self.assertRaises(Stop):
+            self.execute("apply")
+        self.assertFalse(self.drive.writes)
+
+    def test_season_conflict(self):
+        self.drive.data[1]["name"] = "S01E03.mkv"
+        self.assertEqual(self.execute("check")["待确认"], 1)
+        self.assertEqual(self.execute("apply")["已回送"], 1)
+        self.assertTrue(parse("庆余年2.第03集.mkv", [])["ambiguous"])
+        self.assertEqual(self.drive.data[1]["parent"], "33")
+
+    def test_size_changed_after_rename(self):
+        self.execute("check")
+        invoke = self.drive.invoke
+
+        def changing(*args):
+            invoke(*args)
+            self.drive.data[1]["size"] = "99"
+
+        with (
+            patch.object(self.drive, "invoke", side_effect=changing),
+            self.assertRaises(Stop),
+        ):
+            self.execute("apply")
+        self.assertTrue(self.action("state")["pending"])
+        self.assertEqual(self.drive.writes, ["fs_rename"])
+
+    def test_fast_archive(self):
+        self.drive.data = self.drive.data[:3]
+        self.execute("check")
+        invoke = self.drive.invoke
+
+        def fast(method, *args):
+            invoke(method, *args)
+            if method == "fs_move":
+                for x in self.drive.data:
+                    if x["parent"] == "22":
+                        x["parent"] = "99"
+
+        with patch.object(self.drive, "invoke", side_effect=fast):
+            self.execute("apply")
+        d = self.action("state")
+        self.assertFalse(d["pending"])
+        self.assertTrue(d["ready"])
+        self.assertEqual(d["records"][0]["status"], "已入库")
+        self.assertEqual(self.drive.writes.count("fs_move"), 1)
+
+    def test_delayed_archive(self):
+        self.drive.data = self.drive.data[:3]
+        self.execute("check")
+        invoke = self.drive.invoke
+
+        def lost(method, *args):
+            invoke(method, *args)
+            if method == "fs_move":
+                self.drive.data = []
+                raise Stop("timeout")
+
+        with (
+            patch.object(self.drive, "invoke", side_effect=lost),
+            self.assertRaises(Stop),
+        ):
+            self.execute("apply")
+        self.assertFalse(self.action("state")["ready"])
+        self.assertEqual(self.action("history")["count"], 1)
+        self.assertTrue(self.action("state")["ready"])
+        self.assertFalse(self.action("state")["pending"])
+        self.assertEqual(self.drive.writes.count("fs_move"), 1)
+
+    def test_archive_refresh(self):
+        self.execute("check")
+        self.execute("apply")
+        self.assertFalse(self.action("state")["ready"])
+        self.assertEqual(self.action("state")["awaiting"], 2)
+        self.action("history")
+        self.action("history")
+        self.assertEqual(self.calls.count("organize-history"), 1)
+        self.assertEqual(self.action("state")["awaiting"], 1)
+        self.assertTrue(self.action("state")["ready"])
+
+    def test_original_stem_late_subtitle(self):
+        self.action("save", in_place=True)
+        self.execute("check")
+        self.execute("apply")
+        self.drive.data.append(file("80", "01.en.srt"))
+        self.action("save", in_place=False)
+        self.execute("check")
+        self.execute("apply")
+        self.assertEqual(self.drive.data[-1]["parent"], "22")
+        self.assertEqual(self.drive.data[-1]["name"], "庆余年 (2019) S02E01.en.srt")
+
+    def test_large_directory(self):
+        self.drive.data = [self.drive.data[0]] + [
+            file(str(i + 1000), f"{i + 1:03d}.mkv") for i in range(102)
+        ]
+        self.assertEqual(self.execute("check")["预览"], 100)
+        self.execute("check")
+        ids = {r["id"] for r in self.action("state")["records"]}
+        self.assertEqual(self.action("state")["total"], 102)
+        self.assertEqual(self.calls.count("tmdb-regex-rules/search-tmdb"), 1)
+        self.assertTrue(ids)
+
+    def test_movie_and_subtitles(self):
+        self.drive.data = [
+            file("101", "电影名.2023.2160p.HDR.mkv", "11"),
+            file("102", "电影名.2023.2160p.HDR.zh.srt", "11"),
+        ]
+
+        def movie(path, query=None, body=None):
+            if path.endswith("search-tmdb"):
+                return {
+                    "results": [
+                        {
+                            "title": "电影名",
+                            "year": 2023,
+                            "id": "1019",
+                            "media_type": "movie",
+                        }
+                    ]
+                }
+            if path.endswith("recognize-test"):
+                return {
+                    "result": {
+                        "tmdb_id": "1019",
+                        "media_type": "MOVIE",
+                        "recognized": True,
+                    }
+                }
+            return self.request(path, query, body)
+
+        with patch.object(TTD, "call", side_effect=movie):
+            self.execute("check")
+            self.assertEqual(self.execute("apply")["已回送"], 1)
+            self.assertEqual(
+                self.drive.folder("22")[1][1]["name"], "电影名 (2023) 2160p.HDR.zh.srt"
+            )
+
+    def test_history_wrong_episode(self):
+        self.execute("check")
+        self.execute("apply")
+        with patch.object(
+            TTD,
+            "call",
+            return_value=[
+                {
+                    "file_id": "41",
+                    "status": "success",
+                    "timestamp": int(time.time()),
+                    "episode": 9,
+                }
+            ],
+        ):
+            self.assertEqual(self.action("history")["count"], 0)
+        self.assertFalse(self.action("state")["ready"])
+
     def test_manifest(self):
         m = json.loads(Path("plugin.json").read_text(encoding="utf8"))
         self.assertEqual(m["version"], "0.0.2")
@@ -277,6 +461,9 @@ class Rescue(unittest.TestCase):
         with self.assertRaises(Stop):
             self.action("save", auto=True)
         self.execute("apply")
+        with self.assertRaises(Stop):
+            self.action("save", auto=True)
+        self.action("history")
         self.drive.data.extend([file("90", "03.mkv"), file("91", "04.mkv")])
         self.action("save", auto=True)
         n = len(self.calls)
@@ -370,6 +557,7 @@ class Rescue(unittest.TestCase):
         with self.assertRaises(Stop):
             self.action("choose", index=0, id="41", tmdb="9", season=2, episode=1)
         self.action("choose", index=0, id="41", tmdb="9", season=2, episode=3)
+        self.execute("check")
         self.assertEqual(self.execute("apply")["已回送"], 1)
 
     def test_batch(self):
