@@ -11,7 +11,7 @@ def status(context,op=None,plan=None):
         row=db.execute("SELECT body FROM settings WHERE id=1").fetchone()
         state=json.loads(row[0]) if row else dict(mode="idle",auto=True)
         if op:
-            if op in ("pause","stop","resume","lost","finish") and plan and plan!=state.get("run"):
+            if op in ("pause","stop","resume","lost","finish","reclaim") and plan and plan!=state.get("run"):
                 raise ValueError("任务已切换，请刷新进度")
             if op=="lost" and (state["mode"]!="running" or time.time()-state.get("at",0)<60):
                 return state
@@ -24,7 +24,8 @@ def status(context,op=None,plan=None):
                              progress=dict(phase="start",index=0,accepted=0,queued=0,here=0),interrupted=False)
             elif op in ("pause","lost"):
                 state.update(mode="paused",interrupted=op=="lost")
-            elif op=="resume":
+            elif op in ("resume","reclaim"):
+                if op=="reclaim" and not (state.get("interrupted") and state.get("auto")):return state
                 state.update(mode="idle",at=0)
             elif op=="stop":
                 state.update(mode="stopped",plan=None,at=time.time())
@@ -64,7 +65,10 @@ def status(context,op=None,plan=None):
 
 def blocked(context):
     state=status(context)
-    return state["mode"] in ("paused","stopped") or (context.get("_heartbeat") and not state["auto"])
+    if context.get("_heartbeat") and not state["auto"]:return True
+    if context.get("_maintenance") and state.get("interrupted") and state["mode"]=="paused":
+        return False
+    return state["mode"] in ("paused","stopped")
 
 
 @contextmanager

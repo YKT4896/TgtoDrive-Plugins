@@ -58,12 +58,12 @@ def stem(name,season,ep,source):
     return (f"{title} - S{season:02}E{ep:02} "+".".join(specs)).strip()
 
 
-def contents(c,root):
+def contents(c,root,metadata=None):
     seen=set()
     for _ in range(6):
         if root in seen:break
         seen.add(root)
-        rows=list(listing(c,root))
+        rows=list(listing(c,root,metadata))
         if len(rows)==1 and not rows[0][2]:
             root=rows[0][0]
             continue
@@ -118,7 +118,7 @@ def ident(i):
     return str(i)
 
 
-def listing(c,cid):
+def listing(c,cid,metadata=None):
     offset=0
     while True:
         r=checked(c.fs_files({"cid":str(cid),"offset":offset,"limit":500,"show_dir":1},timeout=5))
@@ -128,6 +128,8 @@ def listing(c,cid):
             raise RuntimeError("目录位置变化，请重新选择")
         for f in r["data"]:
             file=bool(f.get("fid"))
+            if file and metadata is not None:
+                metadata[str(f["fid"])]=(str(f.get("s","")),str(f.get("sha","")).lower())
             yield ident(f["fid"] if file else f["cid"]),f["n"],file
         offset+=len(r["data"])
         if offset>=int(r["count"]):
@@ -368,15 +370,14 @@ def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid="",target
             leaf=next((leaf+f"-new{i}" for i in range(1,1001) if leaf+f"-new{i}" not in existing),None)
             if not leaf:raise ValueError("同名任务目录过多，请核对")
         cid=create(c,parent,leaf)
-        t=dict(id=jid,sid=sid,attempt=attempt,settings=settings,cid=cid,parent=parent,hash=digest,target_season=target_season or season,target_ep=ep+offset,display=name,release=title,stem=newname,ep=ep,season=season)
+        t=dict(id=jid,sid=sid,submittedAt=time.time(),attempt=attempt,settings=settings,cid=cid,parent=parent,hash=digest,target_season=target_season or season,target_ep=ep+offset,display=name,release=title,stem=newname,ep=ep,season=season)
         put(db,t,"提交待核对")
         checked(c.clouddownload_task_add_url({"url":link,"wp_path_id":cid},timeout=5))
         put(db,t,"下载中")
 
 
-def files(c,t):
-    root=t["cid"]
-    items=contents(c,root)
+def files(c,t,items=None):
+    if items is None:items=contents(c,t["cid"])
     videos=[(k,n) for k,n,file in items if file and Path(n).suffix.lower() in VIDEO]
     if len(videos)!=1:
         raise ValueError("未找到唯一正片或包含多集，请核对")
@@ -420,7 +421,49 @@ def files(c,t):
     return mapping
 
 
-def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=None):
+def verify_orphan(c,t):
+    # 只在完整下载列表缺少本任务时使用。两次比对专属目录和独立的文件信息。
+    meta={}
+    rows=contents(c,t["cid"],meta)
+    if not rows:
+        t.pop("observation",None)
+        t["note"]="未找到下载记录，任务目录暂无文件"
+        return False
+    t["note"]="目录已有文件，缺少完整性证据，暂缓移交"
+    videos=[(k,n) for k,n,f in rows if f and Path(n).suffix.lower() in VIDEO]
+    if len(videos)!=1 or any(Path(n).suffix.lower() not in VIDEO|SUB for k,n,f in rows):
+        t.pop("observation",None)
+        return False
+    fid,name=videos[0]
+    size,sha=meta[fid]
+    t["observedName"]=name
+    t["fileBytes"]=int(size) if size.isdecimal() else 0
+    numbers=re.findall(r"(?i)(?:S\d{1,2}E|\[|第)(\d{1,3})(?=\]|集|[ ._\-])",name)
+    if (not numbers or any(int(n)!=t["ep"] for n in numbers) or not t["fileBytes"]
+            or not re.fullmatch("[0-9a-f]{40}",sha) or sha=="0"*40):
+        t.pop("observation",None)
+        return False
+    signature=sorted([k,n,*meta[k]] for k,n,f in rows)
+    old=t.get("observation",{})
+    now=time.time()
+    if old.get("files")!=signature or not 0<=now-old["at"]<=3600:
+        t["observation"]=dict(files=signature,at=now)
+        t["note"]="已发现正片，等待下一次文件核验"
+        return False
+    if now-old["at"]<300:return False
+    data=checked(c.fs_file_skim(fid,timeout=4)).get("data",[])
+    if len(data)!=1:return False
+    row=data[0]
+    if (str(row.get("file_id",row.get("fid")))!=fid or str(row.get("area_id",row.get("aid")))!="1"
+            or str(row.get("file_size",row.get("size")))!=size
+            or str(row.get("sha1",row.get("sha",""))).lower()!=sha):return False
+    t["names"]=files(c,t,rows)
+    t["verifiedBy"]="目录与文件信息复核"
+    t["note"]=""
+    return True
+
+
+def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=None,inspect_only=False):
     settings=t["settings"]
     # 已在下载的任务只接续同一路径自动补建的移交目录，绝不重定向原下载目录。
     target=settings["target"]
@@ -442,6 +485,7 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
         raise ValueError("任务目录发生变化")
     if t["phase"] in ("下载中","提交待核对","下载待核对"):
         status=completed.get(t["hash"])
+        if t["hash"] in completed:t.pop("observation",None)
         if status in (-1,3):
             if list(listing(c,t["cid"])):
                 t.update(phase="下载待核对",note="115 提示失败但目录仍有文件，先核对")
@@ -449,17 +493,19 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
                 t.update(phase="下载失败",note="115 报告失败且任务目录为空")
             return
         if status!=2:
-            t["note"]="等待 115 返回完成记录" if status is None else ""
-            if status is None and list(listing(c,t["cid"])):
-                t["note"]="目录已有文件，115 未返回完成记录，暂缓改名"
-            return
+            if t["hash"] in completed:
+                t["note"]="115 下载状态不明确，等待核对"
+                return
+            t["phase"]="下载待核对"
+            if not verify_orphan(c,t):return
         try:
-            t["names"]=files(c,t)
+            if status==2:t["names"]=files(c,t)
         except ValueError as exc:
             t["phase"]="改名待核对"
             raise
         t["was_live"]=True
         put(db,t,"待改名")
+    if inspect_only:return
     if t["phase"]=="改名待核对":
         t["names"]=files(c,t)
         t["was_live"]=True
@@ -500,7 +546,7 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
     if not names.items()<=current().items():
         raise ValueError("移交前文件名发生变化")
     if blocked():return
-    if isinstance(c,guard.Client):guard.check(c.context,file=True)
+    if isinstance(c,guard.Client):c.file_slot()
     put(db,t,"移交待核对")
     result=c.fs_move(list(names),dest,timeout=5)
     if isinstance(result,dict) and result.get("state") is False:
@@ -516,26 +562,37 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
 DOWNLOAD={"下载中","提交待核对","下载待核对"}
 
 
-def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
+def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspect_ids=None,checked_ids=None):
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         now=time.time()
         tasks=[t for t in tasks if force or t.get("retry_after",0)<=now]
+        inspecting=inspect_ids is not None
+        if inspecting:
+            tasks=[t for t in tasks if t["id"] in inspect_ids and t["phase"] in DOWNLOAD]
+            active=save=None
         download=DOWNLOAD
         # 先处理已下载的文件。离线列表异常不影响已有文件的改名与移交。
-        tasks.sort(key=lambda t:t["phase"] in download)
+        def ready(t):
+            return (t["phase"] in download and t.get("confirmedHash")==t["hash"]
+                    and 0<=now-t.get("confirmedAt",0)<1800)
+        tasks.sort(key=lambda t:0 if t["phase"] not in download else 1 if ready(t) else 2)
         completed={}
-        needed={t["hash"] for t in tasks if t["phase"] in download}
+        needed={t["hash"] for t in tasks if t["phase"] in download and not ready(t)}
         loaded=unavailable=False
+        locations={}
         for t in tasks:
-            if time.monotonic()>=deadline or control.blocked(context):
+            if time.monotonic()>=deadline or (not inspecting and control.blocked(context)):
                 break
-            if t["phase"] in download and not loaded:
-                if isinstance(c,guard.Client) and guard.poll_due(context,reserve=True):break
+            if t["phase"] in download and not ready(t) and not loaded:
+                wait=guard.poll_due(context,reserve=True) if isinstance(c,guard.Client) else 0
+                if wait:
+                    if inspecting and not checked_ids:raise guard.Paused("115 下载列表",wait,spacing=True)
+                    break
                 loaded=True
                 page=1
                 try:
-                    while time.monotonic()<deadline and not control.blocked(context):
+                    while time.monotonic()<deadline and (inspecting or not control.blocked(context)):
                         r=checked(c.clouddownload_task_list(page,timeout=4))
                         rows=r.get("tasks")
                         if not isinstance(rows,list):raise RuntimeError("115 下载列表格式异常")
@@ -543,24 +600,49 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
                             if not isinstance(row,dict):continue
                             digest=str(row.get("info_hash","")).strip().lower()
                             if digest not in needed:continue
+                            dest=str(row.get("wp_path_id") or "")
+                            if dest:locations.setdefault(digest,set()).add(dest)
                             value=str(row.get("status","")).strip()
                             status=int(value) if re.fullmatch(r"-?[0-9]{1,3}",value) else None
                             completed[digest]=status if completed.get(digest,status)==status else None
                         if needed<=completed.keys() or page>=int(r.get("page_count",1)):
                             break
                         page+=1
+                    # 下载完成是单个任务的回执。下一轮仍须核对账号、路径和实际文件。
+                    for item in tasks:
+                        if (item["phase"] in download and completed.get(item["hash"])==2
+                                and locations.get(item["hash"],{item["cid"]})=={item["cid"]}
+                                and item["settings"]["account"]==account(c)):
+                            item.update(confirmedHash=item["hash"],confirmedAt=now,lastChecked=now)
+                            put(db,item,item["phase"])
                 except guard.Paused:raise
                 except Exception:
                     unavailable=True
-                if time.monotonic()>=deadline or control.blocked(context):break
+                if time.monotonic()>=deadline or (not inspecting and control.blocked(context)):break
             t["note"]=""
+            t["lastChecked"]=time.time()
             failed=True
             try:
+                if t["phase"] in download and t["settings"]["account"]!=account(c):
+                    raise StageError("115 账号已变化，保留原任务")
+                if t["phase"] in download and locations.get(t["hash"],{t["cid"]})!={t["cid"]}:
+                    t.pop("observation",None)
+                    raise ValueError("115 下载目录与本任务不一致，暂缓移交")
                 if t["phase"] in download and unavailable and t["hash"] not in completed:
                     raise RuntimeError("115 下载列表暂不可读，保留原任务等待重试")
                 # 下载列表已确认排队或下载中的项目，无需逐项再读三个目录。
-                if t["phase"] not in download or completed.get(t["hash"]) not in (0,1):
-                    advance(c,db,t,completed,verify,lambda:control.blocked(context),active,save)
+                if t["phase"] in download and completed.get(t["hash"]) in (0,1):
+                    t.pop("observation",None)
+                    t["phase"]="下载中"
+                    t["downloadStatus"]=completed[t["hash"]]
+                else:
+                    t.pop("downloadStatus",None)
+                    evidence={t["hash"]:2} if ready(t) else completed
+                    legacy=context.get("_heartbeat") and "submittedAt" not in t and not t.get("legacyChecked") and t["phase"] in download
+                    advance(c,db,t,evidence,verify,lambda:control.blocked(context),
+                            None if legacy else active,None if legacy else save,inspect_only=inspecting or legacy)
+                    if legacy:t["legacyChecked"]=True
+                if checked_ids is not None:checked_ids.append(t["id"])
                 failed=False
             except guard.Paused as exc:
                 if exc.spacing:

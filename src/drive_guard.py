@@ -5,6 +5,8 @@ from pathlib import Path
 from time import time as now
 import math
 import sqlite3
+import time
+import control
 
 
 class Paused(RuntimeError):
@@ -112,12 +114,35 @@ def inspect(context,provider,response):
         raise pause(context,provider,response.get("retry_after"),manual,code)
 
 
+def submit_slot(context,provider,deadline):
+    try:check(context,provider,submit=True)
+    except Paused as exc:
+        wait=exc.until-now()
+        if not (exc.spacing and 0<wait<=5 and time.monotonic()+wait+8<deadline):raise
+        time.sleep(wait)
+        if control.blocked(context):raise
+        check(context,provider,submit=True)
+
+
 class Client:
     """只保留本轮客户端。网盘原始响应、请求参数与授权均不写入限流记录。"""
     def __init__(self,context,client,file_delay=2):
         self.file_delay=file_delay
         self.context=context
         self.client=client
+
+    work_until=0
+    page_until=None
+
+    def file_slot(self):
+        try:check(self.context,file=True)
+        except Paused as exc:
+            left=exc.until-now()
+            if not (exc.spacing and 0<left<=5 and self.work_until>time.monotonic()+left+5):raise
+            # 仅原生任务内衔接相邻写操作，页面调用或长冷却立即返回。
+            time.sleep(left)
+            if control.blocked(self.context):raise
+            check(self.context,file=True)
 
     def __getattr__(self,name):
         if name=="user_id":check(self.context)
@@ -128,6 +153,11 @@ class Client:
             submit=name=="clouddownload_task_add_url"
             if file and callable(self.file_delay):
                 self.file_delay=self.file_delay()
+            if self.page_until:
+                left=self.page_until-time.monotonic()
+                if left<0.5:raise RuntimeError("页面时间不足，等待后台核对")
+                kwargs["timeout"]=min(kwargs.get("timeout",5),left)
+            if file and self.work_until:self.file_slot()
             check(self.context,file=file,submit=submit,reserve=file or submit)
             try:
                 result=method(*args,**kwargs)

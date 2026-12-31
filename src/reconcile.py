@@ -145,6 +145,7 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
             except guard.Paused:raise
             except Exception:
                 t["note"]="115 文件身份暂时无法核实，请检查网盘连接和账号"
+            t["lastChecked"]=time.time()
             if t.get("note") and not t.get("missing_since"):
                 t["check_errors"]=min(6,t.get("check_errors",0)+1) if old==t["phase"] else 1
                 delay=min(3600,180*2**(t["check_errors"]-1))
@@ -191,6 +192,20 @@ def position(t,shows):
     return shows.get(sid,{}).get("alias",sid),t["ep"]
 
 
+def reservations(known,shows):
+    """未同步到当前库存的整理成功记录也要保护，直到明确丢失。"""
+    active=set()
+    waiting=set()
+    for t in known.values():
+        if t["phase"] in TERMINAL:continue
+        sid,ep=position(t,shows)
+        x=shows.get(sid,{})
+        waiting.add((sid,ep))
+        if t["phase"]!="已入库" or not follow.verified(x) or ep not in x.get("inventory",[]):
+            active.add((sid,ep))
+    return active,waiting
+
+
 def index(context,shows,known=None):
     result={}
     for t in (known if known is not None else tasks(context)).values():
@@ -208,6 +223,11 @@ def index(context,shows,known=None):
 
 
 def display_phase(t,shows):
+    if t["phase"] in staging.DOWNLOAD:
+        if (t.get("confirmedHash") and t["confirmedHash"]==t.get("hash")
+                and 0<=time.time()-t.get("confirmedAt",0)<1800):return "已下载"
+        if t.get("downloadStatus")==0:return "网盘排队中"
+        if t["phase"]=="下载中" and not t.get("lastChecked"):return "已提交待查询"
     if t["phase"]=="已入库":
         sid,ep=position(t,shows)
         show=shows.get(sid,{})
@@ -244,8 +264,9 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
             phase="已换源"
         ignored=ep in shows.get(sid,{}).get("ignored",[])
         rows.append(dict(id=t["id"],title=t["stem"],original=list(t.get("original",{}).values())[:5],phase=phase,note=t.get("note",""),
-                         files=list(t.get("names",{}).values())[:5],events=t.get("events",[]),checkable=t["phase"] in ARCHIVE,ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
-                         nextCheck=t.get("next_check" if t["phase"] in ARCHIVE else "retry_after",0) if t["phase"] not in TERMINAL else 0,
+                         files=list(t.get("names",{}).values())[:5],events=t.get("events",[]),checkable=t["phase"] in ARCHIVE|staging.DOWNLOAD,ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
+                         lastChecked=t.get("lastChecked"),observedName=t.get("observedName"),fileBytes=t.get("fileBytes"),
+                         evidence=t.get("verifiedBy"),nextCheck=t.get("next_check" if t["phase"] in ARCHIVE else "retry_after",0) if t["phase"] not in TERMINAL else 0,
                          issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
     if jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
@@ -281,6 +302,11 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         r["stalled"]=bool(events and not r["done"] and time.time()-events[-1][0]>86400)
     rows=[r for r in rows if r["hidden"]==(category=="hidden")]
     rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
+    phases={"queue":{"待提交"},"rename":{"已下载","待改名","改名待核对"},"handoff":{"待移交","移交待核对"},
+            "sync":{"已整理，待核实"},"library":{"已入库","库存已确认"}}
+    if category in phases:
+        rows=[r for r in rows if r["phase"] in phases[category]]
+        category=None
     if category=="orphan":
         rows=[r for r in rows if r["orphan"]]
         category=None
@@ -293,7 +319,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
             if r["issue"]:return "issues"
             if r["phase"] in ("已入库","库存已确认","已换源","已归档"):return "done"
             if r["phase"] in ("已整理，待核实","已下载","已移交","已改名","等待整理","待改名","待移交"):return "organize"
-            if r["phase"]=="已受理":return "verify"
+            if r["phase"] in ("已受理","已提交待查询","待提交"):return "verify"
             return "working"
         rows=[r for r in rows if section(r)==category]
     if issues:

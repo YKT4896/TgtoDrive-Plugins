@@ -358,11 +358,20 @@ if(process.env.RSS_STOCK_UI){
  await page.locator('.cover').click();
  await page.getByLabel('第 12 集 已入库',{exact:true}).waitFor();
  assert.strictEqual(await page.locator('.episodeGrid button').filter({hasText:'库存缺集'}).count(),11);
- assert.deepStrictEqual(await page.locator('.stats b').allTextContents(),['1','11','0','0']);
+ assert.deepStrictEqual(await page.locator('.stats b').allTextContents(),['1','11','11','0','0']);
  assert(await page.evaluate(()=>document.querySelector('#panel').scrollWidth<=document.querySelector('#panel').clientWidth));
  await click('关闭面板');
  await page.evaluate(()=>{
-  Object.assign(window.demo.wall[0],{verified:false,summaryMissing:11,previousStock:{count:1},library:[],confirmed:[],gaps:[]});
+  Object.assign(window.demo.wall[0],{gaps:[11],queuedEpisodes:[1],processing:[2],downloaded:[3],organized:[4]});
+  document.querySelector('#refresh').onclick()
+ });
+ await page.locator('.cover').getByText(/实际待补 1 集.*排队 1 集.*待同步 1 集/).waitFor();
+ await page.locator('.cover').click();
+ await page.getByLabel('第 1 集 排队待提交',{exact:true}).waitFor();
+ await page.getByLabel('第 4 集 已整理，待核实',{exact:true}).waitFor();
+ await click('关闭面板');
+ await page.evaluate(()=>{
+  Object.assign(window.demo.wall[0],{queuedEpisodes:[],processing:[],downloaded:[],organized:[],verified:false,summaryMissing:11,previousStock:{count:1},library:[],confirmed:[],gaps:[]});
   document.querySelector('#refresh').onclick()
  });
  await page.locator('.cover').getByText(/上次确认已入库 1 集/).waitFor();

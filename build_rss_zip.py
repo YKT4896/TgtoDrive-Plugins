@@ -23,5 +23,6 @@ with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(name) as z:
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v012.py',tmp],check=True,env=env)
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v013.py',tmp],check=True,env=env)
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v016.py',tmp],check=True,env=env)
+    subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v019.py',tmp],check=True,env=env)
     subprocess.run(['node','test_rss_page.cjs',tmp],check=True)
 print(name,Path(name).stat().st_size)

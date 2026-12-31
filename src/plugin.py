@@ -144,10 +144,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.18", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.19", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.18 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.19 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -1127,8 +1127,7 @@ def execute(params, context, state):
     repairs=wanted|{k for k,x in shows.items() if x.get("retry_episodes")}
     ledger=reconcile.tasks(context)
     failed_tasks={jid:t for jid,t in ledger.items() if t["phase"] in reconcile.FAILED}
-    cfg["_inflight"]={reconcile.position(t,shows) for t in ledger.values() if t["phase"] not in reconcile.TERMINAL|{"已入库"}}
-    cfg["_waiting"]={reconcile.position(t,shows) for t in ledger.values() if t["phase"] not in reconcile.TERMINAL}
+    cfg["_inflight"],cfg["_waiting"]=reconcile.reservations(ledger,shows)
     cfg["_failed"]=failed_tasks
     failed_eps={reconcile.position(t,shows) for t in failed_tasks.values()}
     strategies,file_delay=follow.organize_settings(media_get(cfg,3)) if active else ({},2)
@@ -1140,7 +1139,12 @@ def execute(params, context, state):
             follow.remember_stock(x)
             x["stock_ok"]=False
             x.pop("inventory",None)
-    recent=(cfg.get("_prechecked") and 0<=time.time()-state.get("stock_checked",0)<60
+    recent=((cfg.get("_prechecked") or cfg.get("_batch_feed")) and not cfg.get("_force_search")
+            and 0<=time.time()-state.get("stock_checked",0)<60
+            and not state.get("inventory_cache",{}).get("sync_wait")
+            and state.get("comparison",{}).get("due",float("inf"))>time.time()
+            and all(follow.verified(shows[sid]) for f in feeds
+                    if (sid:=state["sources"].get(uid(f),{}).get("sid")) in shows)
             and not state.get("stock_requested") and not state.get("inventory_cache",{}).get("pending")
             and 0<=time.time()-state.get("inventory_cache",{}).get("synced",0)<STOCK_INTERVAL)
     if cfg["inventory"] and connected(cfg) and shows and not recent:
@@ -1203,6 +1207,17 @@ def execute(params, context, state):
         history_blocks={(shows.get(k,{}).get("alias",k),n,d) for k,n,d in db.execute("SELECT sid,ep,disk FROM dedup WHERE sid IS NOT NULL")}
         done, blocked = series.submitted(db,shows)
         by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
+        if cfg.get("_batch_ids") and len(feeds)>1 and not cfg.get("_resume_stage") and not control.blocked(context):
+            batch=[]
+            for url in feeds:
+                src=state["sources"].get(uid(url),{})
+                sid=src.get("sid")
+                x=shows.get(sid)
+                if not x or not src.get("mid") or src.get("map_date") or x.get("stop") or x.get("unfollowed"):continue
+                waiting={ep for k,ep in blocked|cfg["_inflight"] if k==sid}
+                if cfg["inventory"] and stock_plan(x,cfg,done.get(sid,set()),waiting)==set():continue
+                batch.append((src,x))
+            if len(batch)>1:cfg["_prefetched"]=prefetch_sites(batch,state,cfg,min(deadline-3,time.monotonic()+6))
         for n, feed in enumerate(feeds, 1):
             if control.blocked(context):break
             custom = state.get("rules",{}).get(uid(feed),{})
@@ -1637,7 +1652,9 @@ def execute(params, context, state):
                 # 能从排队记录确定网盘时，冷却期间连预览也省去。
                 known_provider=target_id if target_id in DRIVES else shares[0] if len(shares)==1 else None
                 if known_provider:
-                    try:guard.check(context,known_provider,submit=True)
+                    try:
+                        # 仅原生心跳允许衔接本批下一次写入，页面仍交还控制权。
+                        guard.submit_slot(context,known_provider,deadline if accepted and context.get("_heartbeat") else 0)
                     except guard.Paused as exc:
                         deferred=exc
                         break
@@ -1662,7 +1679,7 @@ def execute(params, context, state):
                     sid,_,_,ep=parsed
                     sid=shows.get(sid,{}).get("alias",sid)
                     sent,holds=by_disk.get(provider,({},set()))
-                    if (provider,sid,ep) in attempted or (ep in sent.get(sid,set()) and not upgraded) or (sid,ep) in holds:
+                    if (provider=="115" and (sid,ep) in cfg["_inflight"]) or (provider,sid,ep) in attempted or (ep in sent.get(sid,set()) and not upgraded) or (sid,ep) in holds:
                         with db:
                             db.execute("UPDATE jobs SET status='absent',link='' WHERE id=?", (jid,))
                         log(title,"提交结果待核对" if (sid,ep) in holds else "同一网盘本集已受理")
@@ -2102,9 +2119,36 @@ def site_action(payload,state,params,context):
     return result
 
 
+def site_key(site,show):
+    return (animehub.search_url(site,show),show.get("name"),show.get("original"),show.get("official"))
+
+
+def prefetch_sites(batch,state,cfg,deadline):
+    # 只并行公开检索。写库、筛选、首轮基线与网盘操作仍按订阅顺序执行。
+    from threading import BoundedSemaphore
+    jobs={}
+    slots={}
+    sites=hub_sites(state)
+    for source,show in batch:
+        only=state.get("rules",{}).get(uid(source["url"]),{}).get("sites",[])
+        for host,site in sites.items():
+            if not site["enabled"] or site.get("resume_at",0)>time.time() or (only and host not in only):continue
+            slots.setdefault(host,BoundedSemaphore(2))
+            jobs.setdefault(site_key(site,show),(site,show))
+    def load(key):
+        site,show=jobs[key]
+        with slots[site["host"]]:
+            if time.monotonic()+0.5>=deadline:return key,None
+            row=site_results({site["host"]:site},show,dict(cfg),deadline)[0]
+            return key,row
+    return {key:row for key,row in animehub.parallel(load,list(jobs),workers=4) if row is not None}
+
+
 def site_results(sites,show,cfg,deadline,only=""):
     proxy=checked_proxy(cfg)
     def search(site):
+        cached=cfg.get("_prefetched",{}).get(site_key(site,show))
+        if cached is not None:return cached
         host=site["host"]
         dates,sizes={},{}
         try:
@@ -2128,7 +2172,7 @@ def site_results(sites,show,cfg,deadline,only=""):
         except follow.ERRORS:
             return host,None,{},{}
     jobs=[s for s in sites.values() if s["enabled"] and (not only or s["host"]==only)]
-    return animehub.parallel(search,jobs)
+    return [search(jobs[0])] if len(jobs)==1 else animehub.parallel(search,jobs)
 
 
 def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
@@ -2480,7 +2524,10 @@ def drive_client(params,context,file_delay=None):
     # 仅在本轮首次写文件时读取整理配置。浏览目录和轮询下载不增加请求。
     def read_delay():
         return follow.organize_settings(media_get(params,2))[1]
-    try:return guard.Client(context,cloud(params),file_delay if file_delay is not None else read_delay)
+    try:
+        client=guard.Client(context,cloud(params),file_delay if file_delay is not None else read_delay)
+        if not context.get("_heartbeat"):client.page_until=_batch_deadline.get()
+        return client
     except Rejected as exc:
         raise guard.pause(context,"115",getattr(exc,"retry_after",None),code="429") from None
 
@@ -2607,6 +2654,22 @@ def run(params,context):
     return measured(_run,context,params)
 
 
+def hand_back(signal,state,params,context):
+    # 只有常规自动转存允许交回原生调度，绝不把选集、指定范围或预览扩大为整季。
+    plan=signal.get("plan") or {}
+    if not signal.get("auto") or not plan.get("send") or any(
+            plan.get(k) for k in ("season","episodes","stockOnly","forceSearch")):return False
+    cfg=effective(params,context,state)
+    if not cfg.get("active") or not connected(cfg):return False
+    valid={uid(url) for url in combined(cfg,state)}
+    done=set(signal.get("completed",[]))
+    rest=[key for key in plan["ids"] if key in valid and key not in done]
+    state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+rest))
+    if rest:state["last_work"]="recovered"
+    save_state(state,context)
+    return True
+
+
 def _run(params,context):
     with control.exclusive(context):
         context=dict(context,_heartbeat=True)
@@ -2621,11 +2684,23 @@ def _run(params,context):
             state.update(last_interval=interval(params),last_tick=int((time.time()+28800)//(interval(params)*3600)))
             save_state(state,context)
             return dict(accepted=0,ui=[dict(type="text",text="本轮已停止")])
-        if control.blocked(context) or (signal["mode"]=="running" and time.time()-signal.get("at",0)<60):
+        if signal["mode"]=="running" and signal.get("auto"):
+            signal=control.status(context,"lost",signal.get("run"))
+        if signal.get("interrupted") and signal.get("auto"):
+            state=load_state(context)
+            if hand_back(signal,state,params,context):
+                signal=control.status(context,"reclaim",signal["run"])
+            else:
+                # 保留限定范围的计划供手动继续，仅维护已经提交的任务。
+                cfg=effective(params,context,state)
+                if connected(cfg) and not any(x["provider"]=="115" for x in guard.pauses(context)):
+                    try:
+                        task_check(dict(context,_maintenance=True),state,cfg)
+                        save_state(state,context)
+                    except guard.Paused:pass
+                return dict(accepted=0,ui=[dict(type="text",text="原计划等待手动继续，已提交任务独立核对")])
+        if signal["mode"]!="idle" or control.blocked(context):
             return dict(accepted=0,ui=[dict(type="text",text="已暂停或侧栏检查中")])
-        if signal["mode"]=="running":
-            control.status(context,"lost",signal.get("run"))
-            return dict(accepted=0,ui=[dict(type="text",text="侧栏任务中断，请继续或停止")])
         return run_cycle(params,context)
 
 
@@ -2840,9 +2915,10 @@ def run_cycle(params,context):
                 if not state["sources"].get(key,{}).get("mid"):break
                 batch.append(key)
         context=dict(context,_processed=[])
-        token=_batch_deadline.set(time.monotonic()+12)
+        budget=32 if context.get("_heartbeat") else 12
+        token=_batch_deadline.set(time.monotonic()+budget)
         try:
-            result=full_run(dict(params,_budget=12,_batch_feed=current,_batch_ids=batch),context)
+            result=full_run(dict(params,_budget=budget,_batch_feed=current,_batch_ids=batch),context)
         finally:
             _batch_deadline.reset(token)
         latest=load_state(context)
@@ -3116,15 +3192,17 @@ def task_check(context,state,params,force=False,advance=True):
     pending=[t for t in ledger.values() if t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE and (force or t.get("retry_after",0)<=now)]
     due=any(t["phase"] in reconcile.ARCHIVE and (force or t.get("next_check",0)<=now) for t in ledger.values())
     reconcile.sync_jobs(context,ledger)
-    if advance and pending and not due and all(t["phase"] in staging.DOWNLOAD for t in pending):
+    if advance and pending and not due and all(t["phase"] in staging.DOWNLOAD and not (t.get("confirmedHash")==t.get("hash") and 0<=now-t.get("confirmedAt",0)<1800) for t in pending):
         next_poll=guard.poll_due(context)
         if next_poll:
             if force:raise guard.Paused("115 下载列表",next_poll,spacing=True)
             return False
     if not due and not (pending and advance):
         return False
-    deadline=time.monotonic()+(7 if force else 6)
+    native=context.get("_heartbeat") and not force
+    deadline=time.monotonic()+(35 if native else 7 if force else 6)
     c=drive_client(params,context)
+    if native:c.work_until=deadline
     # 两类任务同时积压时轮换优先级，避免慢下载一直占满核对时间。
     first=due and advance and pending and not force and state.get("check_first",False)
     if due and pending and advance and not force:state["check_first"]=not first
@@ -3169,9 +3247,15 @@ def safe_action(action,payload,context,state,params):
                 raise ValueError("请选择 1 至 500 项")
             known=reconcile.tasks(context,ids)
             targets={k for k in ids if known.get(k,{}).get("phase") in reconcile.ARCHIVE}
+            downloads={k for k in ids if known.get(k,{}).get("phase") in staging.DOWNLOAD}
             checked=[]
+            deadline=time.monotonic()+8
+            if targets or downloads:client=drive_client(params,context)
             if targets:
-                reconcile.check(drive_client(params,context),context,media_get(params,3),time.monotonic()+8,True,targets,checked)
+                reconcile.check(client,context,media_get(params,3),deadline,True,targets,checked)
+            if downloads:
+                staging.poll(client,context,deadline,force=True,inspect_ids=downloads,checked_ids=checked)
+                targets.update(downloads)
             return dict({} if payload.get("brief") else dashboard(params,state,context),checked=len(checked),checkedIds=checked,skippedIds=sorted(set(ids)-targets))
         elif action=="task_check":
             task_check(context,state,params,True,payload.get("advance") is True)
@@ -3226,6 +3310,8 @@ def _handle(action,payload,context):
         if op=="finish" and plan:
             with control.exclusive(context):
                 before=control.status(context)
+                if payload.get("detached") is True and before.get("run")==plan and before["mode"]=="running":
+                    hand_back(before,load_state(context),context["params"],context)
                 final=control.status(context,op,plan)
                 job=before.get("plan") or {}
                 completed=set(before.get("completed",[]))
@@ -4207,15 +4293,28 @@ def resource_index(state,params,context,only=None):
 
 def wall(state,params,context,known=None):
     path=Path(context["data_dir"])/"mikan.sqlite3"
+    queued={}
     done,held,disks={},set(),{}
     if path.exists():
         with closing(sqlite3.connect(path)) as db:
-            (done,held),disks=series.by_provider(db,state.get("series",{}),DRIVES)
+            book=state.get("series",{})
+            (done,held),disks=series.by_provider(db,book,DRIVES)
+            cfg=dict(defaults(),**params)
+            selected=cfg.get("_targets") or [state.get("auto_disk") if cfg.get("_auto") else cfg["target"]]
+            filters=scope_filters(cfg)
+            scopes={scope_id(url,*filters,disk,cfg["shares"]) for url in combined(cfg,state)
+                    for disk in (state.get("rules",{}).get(uid(url),{}).get("targets") or selected)}
+            for title,scope in db.execute("SELECT title,scope FROM jobs WHERE status='queue' AND link!=''"):
+                if scope not in scopes:continue
+                parsed=series.parse(title)
+                if parsed:
+                    key=book.get(parsed[0],{}).get("alias",parsed[0])
+                    queued.setdefault(key,set()).add(parsed[3])
     index=resource_index(state,params,context)
     if known is None:known=reconcile.tasks(context)
     verified=reconcile.index(context,state.get("series",{}),known)
     issues={}
-    ongoing={reconcile.position(t,state.get("series",{})) for t in known.values() if t["phase"] not in reconcile.TERMINAL}
+    _,ongoing=reconcile.reservations(known,state.get("series",{}))
     for t in known.values():
         sid,ep=reconcile.position(t,state.get("series",{}))
         if t["phase"] in reconcile.FAILED and (sid,ep) in ongoing:
@@ -4305,6 +4404,8 @@ def wall(state,params,context,known=None):
         progress["unconfirmed"]=sorted(set(progress["sent"])-set(progress["confirmed"])-set(progress["downloaded"])-set(progress["processing"]))
         progress["pending_check"]=[ep for sid,ep in held if sid==k]
         waiting=set(progress["processing"])|set(progress["downloaded"])|progress_saved|set(progress["sent"])|set(progress["pending_check"])
+        progress["queuedEpisodes"]=sorted(queued.get(k,set())-waiting-set(progress["confirmed"]))
+        waiting.update(progress["queuedEpisodes"])
         progress["gaps"]=sorted(set(progress["gaps"])-waiting)
         progress["by_disk"]={disk:sorted(idx[k]) for disk,idx in disks.items() if idx.get(k)}
         selected=params.get("_targets") or [params.get("target")]
@@ -4323,7 +4424,7 @@ def wall(state,params,context,known=None):
             progress["gaps"]=sorted(follow.missing(show)-waiting-set(show.get("ignored",[]))-set(progress["confirmed"]))
             for disk in progress["disk_gaps"]:
                 progress["disk_gaps"][disk]=list(progress["gaps"])
-        busy=set(progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"])
+        busy=set(progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"]+progress["queuedEpisodes"])
         progress["gaps"]=[n for n in progress["gaps"] if n not in busy and not future_episode(show,n) and allowed_episode(show,n)]
         rows=index.get(k,{})
         found={v["ep"] for v in rows.values()} if rows else visible.get(k,set())
