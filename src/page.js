@@ -2001,6 +2001,7 @@ async function manageSites(){
      }finally{running=false;coverage.disabled=false;coverage.textContent='测订阅覆盖率'}
     })
    }
+   if(site.lastOK||site.failures)note([site.lastOK&&('上次成功 '+relative(site.lastOK)),site.failures&&('连续失败 '+site.failures+' 次')].filter(Boolean).join(' · '),line);
    if(site.resume_at>Date.now()/1000)note('连续失败，后台暂缓至 '+when(site.resume_at)+'。可立即检测。',line);
    if(site!==data.items[0])btn(tools,'优先使用',e=>change('first',e.currentTarget,{host:site.host}));
    for(const [op,label] of [['test','重新检测'],['toggle',site.enabled?'暂停站点':'启用站点'],['remove','移除站点']]){

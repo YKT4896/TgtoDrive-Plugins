@@ -2168,7 +2168,7 @@ def site_action(payload,state,params,context):
             _,rows,_,_=site_results({host:sites[host]},show,dict(params),deadline)[0]
             if rows is None:return "error"
             direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
-            return "hit" if any((direct or match_title(title,show)) and any(v[0]=="磁力" for v in links.values()) for title,links,_ in rows) else "empty"
+            return "hit" if any(coverage_match(title,show,direct) and any(v[0]=="磁力" for v in links.values()) for title,links,_ in rows) else "empty"
         sample=shows[offset:offset+2]
         results=animehub.parallel(check,sample,2)
         return dict(total=len(shows),offset=offset+len(sample),hits=results.count("hit"),errors=results.count("error"),version=fingerprint)
@@ -2211,9 +2211,17 @@ def site_action(payload,state,params,context):
     return result
 
 
+def coverage_match(title,show,direct):
+    if not direct:return match_title(title,show)
+    part=series.parse(clean(title))
+    return bool(part and part[2]==show.get("season",1))
+
+
 def match_title(title,show):
     parsed=series.parse(clean(title))
     if not parsed or parsed[2]!=show.get("season",1):return False
+    years=re.findall(r"[（(](19[0-9]{2}|20[0-9]{2})[）)]",title)
+    if years and show.get("year") and str(show["year"]) not in years:return False
     names=[show["name"],show.get("official"),show.get("original"),*show.get("mikan_aliases",[])]
     for name in names:
         if not name:continue
@@ -2304,7 +2312,7 @@ def site_results(sites,show,cfg,deadline,only=""):
                         url=alt
                         _,more=search_entries(cfg,url,fetch,dates,sizes)
                         rows.extend(more)
-                        if any(match_title(t,show) for t,_,_ in more):break
+                        if any(match_title(t,show) and any(v[0]=="磁力" for v in links.values()) for t,links,_ in more):break
                     except follow.ERRORS+(OSError,):pass
             return host,rows,dates,sizes
         except follow.ERRORS+(OSError,):
@@ -2324,9 +2332,11 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
     for host,rows,_,_ in results:
         site=sites[host]
         if rows is not None:
+            site["lastOK"]=now
             site.pop("failures",None)
             site.pop("resume_at",None)
         elif cfg.get("_batch_feed"):
+            site["lastError"]=now
             site["failures"]=min(7,site.get("failures",0)+1)
             if site["failures"]>=3:
                 site["resume_at"]=now+min(21600,900*2**(site["failures"]-3))
@@ -2338,7 +2348,7 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             url=source["custom_rss"]
             _,rows=search_entries(cfg,url,lambda:request(url,checked_proxy(cfg),timeout=min(3,left)),ds,sz)
             results.append(("单番 RSS",rows,ds,sz))
-        except follow.ERRORS:results.append(("单番 RSS",None,{},{}))
+        except follow.ERRORS+(OSError,):results.append(("单番 RSS",None,{},{}))
     items=[]
     seen=set()
     failures=[]
@@ -2534,7 +2544,7 @@ def extra_candidates(cfg,show,items,dates,sizes,log,deadline):
                 items.append((t,fresh,identity))
                 dates.setdefault(t,extra_dates.get(t,""))
                 sizes.setdefault(t,extra_sizes.get(t,0))
-        except follow.ERRORS:
+        except follow.ERRORS+(OSError,):
             log(title,f"附加站点 {index} 无法读取，请核对搜索模板或网络")
 
 

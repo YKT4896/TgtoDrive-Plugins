@@ -8,7 +8,7 @@ import unicodedata
 EP = re.compile(r"(?i)(?:(?<![a-z0-9])S(\d{1,2})[ ._-]*E|第\s*|(?:^|[\s._-])(?:EP?|-\s*)|\[\s*)(\d{1,4})(?:v\d+)?(?=\s*[\]集话話期]|[\s._]|$)")
 SEASON = re.compile(r"(?i)(?:第([一二三四五六七八九十\d]+)季|\b(?:season\s*|S)(\d{1,2})\b)")
 QUALITY = re.compile(r"(?i)(2160|1080|720|480)[pi]?|4k|uhd")
-PACK = re.compile(r"(?i)合集|全集|全\s*\d+\s*[集話话]|(?<![s\d])\d{1,3}\s*[-~至]\s*(?:E|EP)?\d{1,3}(?!\d|p)|\b(?:batch|OVA|OAD|PV|SP|trailer)\b|预告|特典|第?\d+\.\d+[集话話]")
+PACK = re.compile(r"(?i)合集|全集|全\s*\d+\s*[集話话]|(?<![s\d])\d{1,3}\s*[-~至]\s*(?:E|EP)?\d{1,3}(?!\d|p)|\b(?:batch|OVA|OAD|PV|SP|trailer)\b|预告|預告|特典|劇場版|剧场版|(?<![a-z])(?:NCOP|NCED|OAD|OVA|SP|PV)(?:[ ._-]*\d+)?(?![a-z])|S\d{1,2}E\d{1,3}(?:[-~+]?E\d{1,3}|[-~+]\d{1,3}(?!\d|p))|第?\d+\.\d+[集话話]")
 GROUP = re.compile(r"^\s*\[([^\]]{1,60})\]\s*")
 
 

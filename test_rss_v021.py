@@ -116,4 +116,12 @@ class Changes(unittest.TestCase):
         self.assertFalse(self.disk.moves)
 
 
+    def test_extra(self):
+        for title in ("星海 S01E03E04","星海 S01E03-E04","星海 S01E03+04","星海 [NCOP1] - 01","星海 劇場版 - 01","星海 SP02 - 03","星海 第12.5集"):
+            self.assertFalse(p.series.parse(title),title)
+        self.assertTrue(p.series.parse("SPY FAMILY S01E01 1080P"))
+        self.assertFalse(p.coverage_match("星海 S02E01",dict(season=1),True))
+        self.assertFalse(p.match_title("星海 (1999) - 01",dict(name="星海",year=2026)))
+
+
 if __name__=="__main__":unittest.main()
