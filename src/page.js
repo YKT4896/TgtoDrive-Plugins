@@ -301,6 +301,11 @@ function discoverShows(initial=''){
  const year=new Date().getFullYear();
  const quarter=choice(seasons,'季度',[['','本季'],...Array.from({length:year-2013},(_,n)=>['秋','夏','春','冬'].map(s=>[String(year+1-n)+s,year+1-n+' 年 · '+s+'季'])).flat()]);
  quarter.onchange=()=>{field.value='';load('')};
+ const startMode=choice(seasons,'订阅起点',[['new','仅追后续更新'],['fill','追新并提示手动补齐'],['custom','指定起始集']]);
+ const startAt=input('从第几集开始',1,'number',seasons);
+ startAt.min=1;startAt.max=999;startAt.parentElement.hidden=true;
+ startMode.onchange=()=>{startAt.parentElement.hidden=startMode.value!=='custom'};
+ note('默认以首次核实的库存和已播进度建立起点。已开启自动补番时仍按补番设置执行。',body);
  const days=el(body,'div','','tools discoverDays');
  const info=el(body,'p','','muted');info.setAttribute('role','status');
  const results=el(body,'div');
@@ -336,7 +341,7 @@ function discoverShows(initial=''){
      if(!state.siteCount){manageSites();return}
      adding=true;quarter.disabled=search.disabled=back.disabled=tile.disabled=true;tag.textContent='保存中…';
      try{
-      const r=await invoke('follow_show',{mid:x.mid,quick:true,mode:state.mode});
+      const r=await invoke('follow_show',{mid:x.mid,quick:true,mode:state.mode,startAt:startMode.value==='custom'?+startAt.value:null,manualFill:startMode.value==='fill'});
       if(!r){tag.textContent='重试追番';tile.disabled=false;return}
       x.status='已追番';tag.textContent=x.status;tile.setAttribute('aria-label',x.status+' '+x.name);
       if(r.view)render(r.view);
@@ -1247,6 +1252,15 @@ function editSeason(x){
  if(x.verified&&x.stock_reason!=='缺号字段待核实')metrics.push([(x.gaps||[]).length,'实际待补']);
  metrics.push([inFlight.size,'处理中或待核实'],[uncertain?'—':available.length,'可补集']);
  for(const [v,t] of metrics){const a=el(stats,'div');el(a,'b',String(v));el(a,'span',t)}
+ if(x.stockAlarm){
+  note('库存数量异常下降，已暂停本番自动保存。请先到 TTD 核对媒体库。',info);
+  btn(info,'接受当前库存',e=>{
+   const b=e.currentTarget;
+   if(!b.dataset.ask){b.dataset.ask='1';b.textContent='已核实，确认接受库存';return}
+   update('workspace',{op:'accept_stock',id:x.id,confirmed:true},e)
+  })
+ }
+ if(x.followSince)note('订阅于 '+when(x.followSince)+' · '+(x.stock_start==null?'等待建立起点':'从第 '+(x.stock_start+1)+' 集追新'),info);
  const progress=el(info,'progress');if(x.stockRequired&&!x.verified){progress.hidden=!owned.length;note('尚未核实 Emby 库存，自动补旧集已暂缓。',info)}progress.max=total||1;progress.value=owned.length;progress.setAttribute('aria-label','已拥有集数');
  if(x.stockRequired)note(inventoryLine(x),info);
  const stocked=x.library||[],first=stocked[0],last=stocked[stocked.length-1];
@@ -2169,6 +2183,7 @@ function render(s){
  if(logs==='wall'&&s.orphanCount)btn(overview,'清理无来源番剧 · '+s.orphanCount,()=>deleteShows({kind:'orphans'}));
  if(s.counts&&logs==='wall'&&s.totalShows){
 
+  if(s.counts.stockAlarms)el(overview,'span',s.counts.stockAlarms+' 部库存骤降，自动保存已暂停，请到番剧详情核对','warn');
   const phases=s.tasks?.counts||{};
   const sum=names=>names.reduce((n,k)=>n+(phases[k]||0),0);
   if(s.counts.needed!=null)el(overview,'span',(s.counts.uncertain?'已核实待补 '+s.counts.needed+' 集 · '+s.counts.uncertain+' 部库存待核对':'实际待补 '+s.counts.needed+' 集')+' · 115 下载/排队 '+sum(['下载中','网盘排队中','已提交待查询'])+' · 待改名/移交 '+sum(['已下载','待改名','待移交'])+' · 整理中 '+sum(['已移交','等待整理'])+' · 等待库存 '+sum(['已整理，待核实']),'muted');

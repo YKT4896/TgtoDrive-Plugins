@@ -607,6 +607,7 @@ def internal_gaps(show,cfg):
 
 
 def auto_fill(show,cfg,ep=None):
+    if show.get("stockAlarm"):return False
     if cfg.get("_policy") in ("view","new") or (cfg.get("_policy")=="fill" and not cfg.get("inventory",True)):return False
     if show.get("fill_override",cfg.get("auto_fill",False)):return True
     if show.get("fill_override") is False:return False
@@ -688,7 +689,7 @@ def upgrade_due(show,cfg,ep):
 
 
 def allow_upgrade(show,cfg,ep,sent):
-    return (not cfg.get("_noUpgrade") and show.get("upgrade",cfg.get("upgrade",False)) and ep in sent and upgrade_due(show,cfg,ep)
+    return (not show.get("stockAlarm") and not cfg.get("_noUpgrade") and show.get("upgrade",cfg.get("upgrade",False)) and ep in sent and upgrade_due(show,cfg,ep)
             and ep not in show.get("owned",[]) and not any(show.get(k) for k in ("stop","unfollowed","stock_block"))
             and not future_episode(show,ep))
 
@@ -954,6 +955,19 @@ def compare_inventory(get,state,cache,now,deadline):
     plan.update(note="已请求官方已播对照",due=now+300,polls=0)
 
 
+def inventory_guard(x):
+    if not follow.verified(x):return
+    key=[follow.identity(x),x.get("stock_server")]
+    count=len(x.get("inventory",[]))
+    old=x.get("stockFloor",{})
+    previous=old.get("count",0) if old.get("key")==key else 0
+    if (previous>=3 and count==0) or (previous>=10 and count*10<=previous*3):
+        x["stockAlarm"]=True
+    else:
+        x.pop("stockAlarm",None)
+        x["stockFloor"]=dict(key=key,count=count)
+
+
 def check_inventory(get,state,deadline,force=False,priority=()):
     cache=state.setdefault("inventory_cache",{})
     book=state.get("series",{})
@@ -968,6 +982,7 @@ def check_inventory(get,state,deadline,force=False,priority=()):
             for x in book.values():
                 row=cache.get("hits",{}).get(str(x.get("tmdb")),{})
                 if row.get("requested") or row.get("running"):x.pop("stock_generation",None)
+    for x in book.values():inventory_guard(x)
     result=follow.inventory(get,[book[k] for k in ordered],deadline,state.get("library",""),cache,force)
     now=time.time()
     if poll and not cache.get("pending"):
@@ -986,8 +1001,9 @@ def check_inventory(get,state,deadline,force=False,priority=()):
     else:
         state["stock_due"]=now+STOCK_INTERVAL
     for x in book.values():
+        inventory_guard(x)
         if x.get("stock_new") and follow.verified(x) and not cache.get("pending"):
-            x["stock_start"]=stock_start(x)
+            x["stock_start"]=x.get("startAt",stock_start(x)+1)-1
             x.pop("stock_new")
     state["stock_checked"]=now
     state.pop("stock_requested",None)
@@ -1007,7 +1023,7 @@ def stock_plan(show,cfg,sent,waiting):
     targets.update(ep for ep in sent & have if allow_upgrade(show,cfg,ep,sent))
     official=official_aired(show)
     if official and max(show.get("latest",0),show.get("aired",0))<=max(official):
-        cutoff=max([show.get("stock_start",0),*have])
+        cutoff=show.get("stock_start",max(have,default=0)) if show.get("followSince") else max([show.get("stock_start",0),*have])
         if cfg.get("_policy")!="view" and not show.get("stock_block"):
             targets.update(n for n in official-have-excluded-sent if n>cutoff)
         return {n for n in targets-excluded if allowed_episode(show,n)}
@@ -1300,7 +1316,7 @@ def execute(params, context, state):
                         if any(allow_upgrade(x,cfg,ep,done.get(key_sid,set())) for ep in x.get("inventory",[])):
                             checked_upgrades.add(key_sid)
                     items=list(bind_series(items,independent,shows))
-                    if x.pop("stock_new",False) and cfg["inventory"]:
+                    if x.pop("stock_new",False):
                         x["stock_start"]=max([stock_start(x),*[part[3] for title,_,_ in items if (part:=series.parse(clean(title)))]])
                     if not active and "initial" not in independent:
                         independent["initial"]=[k for _,_,k in items]
@@ -1468,6 +1484,9 @@ def execute(params, context, state):
                             continue
                         forced=str(ep) in show.get("retry_episodes",{})
                         repair = sid in wanted or auto_fill(show,cfg,ep) or forced
+                        if show.get("startAt") and ep<show["startAt"] and not (sid in wanted or forced or picks.get(sid,{}).get(str(ep))):
+                            log(title,"早于指定追番起点")
+                            continue
                         if independent.get("mid") and active and not (forced or sid in wanted or backfill or upgrading or picks.get(sid,{}).get(str(ep))):
                             if (plan is not None and ep not in plan) or (not repair and ep<=show.get("stock_start",0)):
                                 log(title,"不在本次库存补缺或追新范围")
@@ -1499,6 +1518,7 @@ def execute(params, context, state):
                             if key in site_baseline:first=True
                             if episode and ep>independent.get("deferred_start",999) and not future_episode(show,ep):
                                 first=False
+                            if episode and show.get("startAt") and ep>=show["startAt"] and not future_episode(show,ep):first=False
                             dest = ",".join(sorted(shares)) if kind == "分享" else disk
                             enabled = dest not in ("", "none") and not (kind == "ED2K" and dest == "123")
                             jid = key + ":" + ("share" if kind == "分享" else dest)
@@ -1658,9 +1678,13 @@ def execute(params, context, state):
                     part=series.parse(title)
                     owner=shows.get(part[0],{}).get("alias",part[0]) if part else ""
                     series_info=shows.get(owner,{})
+                    if series_info.get("stockAlarm") or (part and series_info.get("startAt",1)>part[3]):
+                        log(title,"库存异常或早于追番起始集，已暂缓")
+                        continue
                     history=category!="new" or (part and part[3]<=series_info.get("stock_start",0))
                     origin="upgrade" if upgraded else "fill" if history else "new"
-                    if origin=="fill" and (not part or not auto_fill(series_info,cfg,part[3])):
+                    if origin=="fill" and (not part or not auto_fill(series_info,cfg,part[3]) or
+                            (cfg["inventory"] and (not follow.verified(series_info) or part[3] not in follow.missing(series_info)))):
                         log(title,"旧集等待手动补番")
                         continue
                     if active_count+accepted>=limits.get("active",5) or not permit_auto(db,auto,origin,owner,limits):
@@ -2462,7 +2486,14 @@ def follow_show(payload,state,params,context):
     if card.get("air"):show["air"]=card["air"]
     if card["aliases"] or card.get("original"):show["mikan_aliases"]=list(dict.fromkeys([*card["aliases"],card.get("original","")]))
     show["independent"]=True
-    show["stock_new"]=True
+    start=payload.get("startAt")
+    if start is not None and (type(start)!=int or not 1<=start<=999):raise ValueError("起始集应为 1 至 999")
+    show.setdefault("followSince",time.time())
+    if start is not None:
+        show.update(startAt=start,stock_start=start-1)
+        show.pop("stock_new",None)
+    elif "stock_start" not in show:show["stock_new"]=True
+    if payload.get("manualFill") is True:show["suggestFill"]=True
     state["stock_requested"]=True
     state["sources"][fid]=dict(url=url,enabled=True,name=name,mid=mid,sid=sid,bgm=card.get("bgm",""))
     if card.get("bgm") and not mid.isdigit() and card.get("date"):
@@ -3282,7 +3313,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     stockReport=dict(known=len(known_counts),verified=sum(bool(x["verified"]) for x in items),complete=sum(bool(x["verified"] and x["complete"]) for x in items),
                      gaps=sum(known_counts),unknown=sum(not x["verified"] for x in items))
     tracking=[x for x in items if not x["stopped"] and not x.get("archived")]
-    counts=dict(needed=sum(len(x["gaps"]) for x in tracking),uncertain=sum(x["stockRequired"] and not x["verified"] for x in tracking),all=sum(not x.get("archived") for x in items),live=sum(not x["stopped"] and not x.get("ended") for x in items),
+    counts=dict(stockAlarms=sum(bool(x.get("stockAlarm")) for x in items),needed=sum(len(x["gaps"]) for x in tracking),uncertain=sum(x["stockRequired"] and not x["verified"] for x in tracking),all=sum(not x.get("archived") for x in items),live=sum(not x["stopped"] and not x.get("ended") for x in items),
                 gaps=sum(bool(x["available"]) and not x["stopped"] for x in items),
                 paused=sum(bool(x["stopped"] or x.get("ended")) for x in items),
                 issues=sum(bool(x.get("issues") or x.get("pending_check") or x.get("stale") or x.get("rangeHold") or x.get("ambiguous")) for x in items))
@@ -4300,6 +4331,12 @@ def workspace(payload,state,context,params):
         if order not in ("default","recent","name","air","gaps","issues","added") or mode not in ("all","live","gaps","issues","paused","archived","ended","missing","today"):
             raise ValueError("无效的显示方式")
         state["view"]=dict(sort=order,mode=mode,compact=payload.get("compact") is True)
+    elif op=="accept_stock":
+        x=state.get("series",{}).get(payload.get("id"),{})
+        if not x.get("stockAlarm") or not follow.verified(x) or payload.get("confirmed") is not True:
+            raise ValueError("请先重新核对库存")
+        x.pop("stockFloor",None)
+        inventory_guard(x)
     elif op=="policy":
         mode=payload.get("mode")
         if mode not in ("host","new","view","fill"):raise ValueError("请选择追更方式")

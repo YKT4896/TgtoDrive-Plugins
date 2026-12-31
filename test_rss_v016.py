@@ -612,23 +612,23 @@ class Verification(unittest.TestCase):
         self.assertEqual(x["next_air"],["2099-01-01",5])
         self.assertEqual(p.tracking_state(x),"已追平")
         self.assertFalse(series.progress(x,set())["stopped"])
-        self.assertEqual(p.stock_plan(x,{},set(),set()),set())
+        self.assertEqual(p.stock_plan(x,dict(fill_gaps=True,upgrade=True),set(),set()),set())
         x.update(upgrade_checked=time.time())
-        self.assertEqual(p.stock_plan(x,{}, {2},set()),set())
+        self.assertEqual(p.stock_plan(x,dict(fill_gaps=True,upgrade=True), {2},set()),set())
         x["upgrade_checked"]-=86401
-        self.assertEqual(p.stock_plan(x,{}, {2},set()),{2})
+        self.assertEqual(p.stock_plan(x,dict(fill_gaps=True,upgrade=True), {2},set()),{2})
         x.update(saved_quality={"2":2160})
-        self.assertEqual(p.stock_plan(x,{}, {2},set()),set())
+        self.assertEqual(p.stock_plan(x,dict(fill_gaps=True,upgrade=True), {2},set()),set())
         x["next_air"][0]="2020-01-01"
-        self.assertIsNone(p.stock_plan(x,{},set(),set()))
+        self.assertIsNone(p.stock_plan(x,dict(fill_gaps=True,upgrade=True),set(),set()))
         x.pop("next_air")
         x["inventory"]=list(range(1,13))
         self.assertEqual(p.tracking_state(x),"已收齐")
         x.update(stock_missing=[3],inventory=[n for n in x["inventory"] if n!=3])
         self.assertEqual(p.tracking_state(x),"待补集")
-        self.assertIn(3,p.stock_plan(x,{},set(),set()))
+        self.assertIn(3,p.stock_plan(x,dict(fill_gaps=True,upgrade=True),set(),set()))
         x["synced"]-=21601
-        self.assertIsNone(p.stock_plan(x,{},set(),set()))
+        self.assertIsNone(p.stock_plan(x,dict(fill_gaps=True,upgrade=True),set(),set()))
 
     def test_stock_calendar_uncertain(self):
         x=dict(bgm="42",latest=0,season=1)
@@ -644,7 +644,7 @@ class Verification(unittest.TestCase):
     def test_stock_plan_exclusions(self):
         self.stock()
         self.show.update(stock_reason="",stock_missing=[2,4,5],stock_start=5,total=6)
-        self.assertEqual(p.stock_plan(self.show,{},set(),set()),{2,6})
+        self.assertEqual(p.stock_plan(self.show,dict(fill_gaps=True),set(),set()),{2,6})
         self.assertEqual(p.stock_plan(self.show,{},set(),{2,6}),set())
         self.assertEqual(p.stock_plan(self.show,dict(auto_fill=True),set(),{6}),{2,4,5})
         self.assertEqual(p.stock_plan(self.show,dict(fill_gaps=False,upgrade=True),{1},set()),{1,6})

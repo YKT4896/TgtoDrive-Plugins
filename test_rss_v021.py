@@ -78,4 +78,20 @@ class Changes(unittest.TestCase):
             run.assert_called_once()
 
 
+    def test_inventory_guard(self):
+        now=time.time()
+        x=dict(name="星海",season=1,followSince=now,stock_start=10,stock_ok=True,inventory_time=now,
+               synced=now,inventory=[*range(1,12),13],stock_missing=[12],comparison_at=now,official_aired=list(range(1,14)))
+        x["stock_key"]=p.follow.identity(x)
+        p.inventory_guard(x)
+        self.assertEqual(p.stock_plan(x,{},set(),set()),{12})
+        x["inventory"]=[]
+        p.inventory_guard(x)
+        self.assertTrue(x["stockAlarm"])
+        self.assertFalse(p.auto_fill(x,dict(auto_fill=True),12))
+        x["inventory"]=list(range(1,13))
+        p.inventory_guard(x)
+        self.assertNotIn("stockAlarm",x)
+
+
 if __name__=="__main__":unittest.main()

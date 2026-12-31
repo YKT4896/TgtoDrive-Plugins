@@ -710,11 +710,11 @@ class Test(unittest.TestCase):
                 return self.srv.feed
             site.side_effect=fetch
             with patch.object(m,"media_get",return_value=get):
-                self.assertEqual(self.go(feeds="",inventory=True)["accepted"],2)
+                self.assertEqual(self.go(feeds="",inventory=True,fill_gaps=True)["accepted"],2)
                 self.assertEqual(seen[:2],["库存","资源站"])
                 self.assertEqual({v["link"][-1] for _,v in self.srv.calls},{"2","4"})
                 seen.clear()
-                self.assertEqual(self.go(feeds="",inventory=True)["accepted"],0)
+                self.assertEqual(self.go(feeds="",inventory=True,fill_gaps=True)["accepted"],0)
                 self.assertEqual(seen,[])
                 self.assertEqual(self.go(feeds="",inventory=True,auto_fill=True)["accepted"],3)
                 token=[2]
