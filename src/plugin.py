@@ -1241,7 +1241,7 @@ def execute(params, context, state):
                 waiting={ep for k,ep in blocked|cfg["_inflight"] if k==sid}
                 if cfg["inventory"] and stock_plan(x,cfg,done.get(sid,set()),waiting)==set():continue
                 batch.append((src,x))
-            if len(batch)>1:cfg["_prefetched"]=prefetch_sites(batch,state,cfg,min(deadline-3,time.monotonic()+6))
+            if len(batch)>1 and state.get("strategyMode")=="compare":cfg["_prefetched"]=prefetch_sites(batch,state,cfg,min(deadline-3,time.monotonic()+6))
         for n, feed in enumerate(feeds, 1):
             if control.blocked(context):break
             custom = state.get("rules",{}).get(uid(feed),{})
@@ -1312,6 +1312,11 @@ def execute(params, context, state):
                             x["mikan_aliases"]=list(dict.fromkeys(x.get("mikan_aliases",[])+card["aliases"]))
                             independent.pop("map_date")
                         else:independent["map_after"]=time.time()+86400
+                    cfg["_seek"]=set(chosen) if chosen else plan
+                    cfg["_sourceRule"]=rule
+                    cfg["_skipKeys"]={k.split(":")[0] for k in removed}|{k.split(":")[0] for k in failed_tasks}
+                    cfg["_browseAll"]=bool(backfill or picks.get(key_sid) or cfg.get("_force_search") or checked_upgrades or
+                                           (plan and plan & done.get(key_sid,set())))
                     items=read_independent(independent,shows[independent["sid"]],cfg,state,
                                            min(deadline,time.monotonic()+7),log,dates,sizes)
                     if single and independent.get("failed_sites"):context["_partial_sites"]=True
@@ -2315,6 +2320,9 @@ def site_action(payload,state,params,context):
                         seen.add(digest)
                         if len(items)<100:items.append(dict(title=clean(title),host=domain))
         return dict(items=items,count=len(seen),failed=failed)
+    elif op=="strategy":
+        if payload.get("value") not in ("ordered","compare"):raise ValueError("请选择检索方式")
+        state["strategyMode"]=payload["value"]
     elif op=="preset":
         if payload.get("value") not in ("","daily","quality","small","fast"):raise ValueError("请选择预设")
         state["preset"]=payload["value"]
@@ -2448,7 +2456,38 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
     # 连续失败的站点只在后台暂缓，手动检查始终可以立即试用。
     now=time.time()
     cooling={h for h,s in sites.items() if cfg.get("_batch_feed") and s.get("enabled") and s.get("resume_at",0)>now}
-    results=site_results({h:s for h,s in sites.items() if h not in cooling},show,cfg,deadline)
+    available={h:s for h,s in sites.items() if h not in cooling and s.get("enabled")}
+    ordered=state.get("strategyMode","ordered")=="ordered" and not cfg.get("_browseAll")
+    targets=set(cfg.get("_seek") or ())
+    remaining=set(targets)
+    rule=cfg.get("_sourceRule",cfg)
+    options=preference(rule,show)
+    include,exclude=scope_filters(dict(defaults(),**cfg))
+    def collect(result):
+        host,rows,_,mb=result
+        if not ordered or not rows:return
+        direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
+        for title,links,_ in rows:
+            part=series.parse(clean(title))
+            if not part or not coverage_match(title,show,direct):continue
+            text=title.casefold()
+            if any(word in text for word in exclude) or (include and not any(all(word in text for word in words) for words in include)):continue
+            if not series.allowed(title,rule) or not series.allowed(title,cfg):continue
+            rank,exact,_=follow.evaluate(title,options,mb.get(title,0))
+            if rank is None or (not exact and options.get("mode")=="wait"):continue
+            keys=[k for k,v in links.items() if v[0]=="磁力" and k not in cfg.get("_skipKeys",set())]
+            if not keys:continue
+            for key in keys:cfg.setdefault("_sourcePriority",{}).setdefault(key,len(results))
+            if not series.collection(title):remaining.discard(part[3])
+    if ordered:
+        results=[]
+        for h,site in available.items():
+            if targets and not remaining:break
+            if time.monotonic()+0.4>=deadline:break
+            result=site_results({h:site},show,cfg,deadline)[0]
+            results.append(result)
+            collect(result)
+    else:results=site_results(available,show,cfg,deadline)
     for host,rows,_,_ in results:
         site=sites[host]
         if rows is not None:
@@ -2460,15 +2499,22 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             site["failures"]=min(7,site.get("failures",0)+1)
             if site["failures"]>=3:
                 site["resume_at"]=now+min(21600,900*2**(site["failures"]-3))
-    if cfg.get("rss_enabled",True) and source.get("custom_rss"):
+    fallbacks=[]
+    if cfg.get("rss_enabled",True):
+        if source.get("custom_rss"):fallbacks.append(source["custom_rss"])
+        if targets and ordered:
+            fallbacks.extend(url for url in rss_sources(state,cfg).values() if not personal(url) and
+                             (url in manual(cfg) or state["sources"][uid(url)]["enabled"]))
+    for url in dict.fromkeys(fallbacks):
+        if ordered and targets and not remaining:break
+        if time.monotonic()+0.4>=deadline:break
         ds,sz={},{}
+        label="单番 RSS" if url==source.get("custom_rss") else "RSS "+uid(url)[:6]
         try:
-            left=deadline-time.monotonic()
-            if left<0.4:raise RuntimeError("单番 RSS 等待下次检查")
-            url=source["custom_rss"]
-            _,rows=search_entries(cfg,url,lambda:request(url,checked_proxy(cfg),timeout=min(3,left)),ds,sz)
-            results.append(("单番 RSS",rows,ds,sz))
-        except follow.ERRORS+(OSError,):results.append(("单番 RSS",None,{},{}))
+            _,rows=search_entries(cfg,url,lambda:request(url,checked_proxy(cfg),timeout=min(3,max(.2,deadline-time.monotonic()))),ds,sz)
+            results.append((label,rows,ds,sz))
+            collect(results[-1])
+        except follow.ERRORS+(OSError,):results.append((label,None,{},{}))
     items=[]
     seen=set()
     failures=[]
@@ -2493,13 +2539,13 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             items.append((title,fresh,identity))
             dates[title]=ds.get(title,"")
             sizes[title]=sz.get(title,0)
-    source["known_sites"]=sorted(known & (set(sites)|{uid(source.get("custom_rss",""))}))
+    source["known_sites"]=sorted(known & (set(sites)|{uid(source.get("custom_rss",""))}|{"RSS "+k[:6] for k in rss_sources(state,cfg)}))
     source["site_baseline"]=sorted(baseline)
     source["failed_sites"]=failures+sorted(cooling)
     if not source["failed_sites"]:
         source.pop("retry_at",None)
         source.pop("retry_count",None)
-    extra_candidates(cfg,show,items,dates,sizes,log,min(deadline,time.monotonic()+3))
+    if not ordered or not targets or remaining:extra_candidates(cfg,show,items,dates,sizes,log,min(deadline,time.monotonic()+3))
     if not items and len(failures)==len(results):
         if cooling and not results:raise RuntimeError("资源站连续失败，已安排稍后重试，也可手动检测")
         if not results:raise RuntimeError("本订阅没有启用可用来源，请核对资源站和订阅筛选")
@@ -4489,7 +4535,7 @@ def select_jobs(candidates,rules,shows,done,blocked,smart,log,db,cfg,picks,wante
             log(title,"等待优选 · "+options["hours"]+" 小时")
             continue
         row=(jid,title,kind,link,category,upgrade,"手选" if picked else why)
-        score=(jid not in cfg.get("_failed",{}),picked,resolution,-since if options.get("_fast") else 0,follow.group(title) in show.get("rss_groups",[]) and not options.get("groups"),rank)
+        score=(jid not in cfg.get("_failed",{}),picked,-cfg.get("_sourcePriority",{}).get(jid.split(":")[0],999),resolution,-since if options.get("_fast") else 0,follow.group(title) in show.get("rss_groups",[]) and not options.get("groups"),rank)
         if key not in best or score>best[key][0]:
             if key in best:
                 skip[best[key][1][0]]="同集另有优先版本"

@@ -2108,6 +2108,8 @@ async function manageSites(){
    }
    return {row,selected,bar}
   }
+  const strategy=choice(host,'检索方式',[['ordered','按站点顺序查找'],['compare','综合比较全部站点']],data.strategy||'ordered');
+  strategy.onchange=()=>change('strategy',strategy,{value:strategy.value});
   const sites=group('site',data.items),healthRows=new Map(),bad=new Set(data.items.filter(x=>x.health&&x.health!=='可用').map(x=>x.host));
   let testing=false,abort=false;
   const stop=btn(sites.bar,'停止测试',()=>{abort=true;stop.textContent='正在停止…'});stop.hidden=true;

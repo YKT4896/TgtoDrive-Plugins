@@ -284,4 +284,30 @@ class Changes(unittest.TestCase):
         with self.assertRaises(ValueError):change("site",["a.org"])
 
 
+    def test_ordered(self):
+        hosts=["a.org","b.org","c.org"]
+        state=dict(sites={k:dict(host=k,enabled=True) for k in hosts},sources={})
+        src=dict(url="demo",mid="42",sid="s",custom_rss="https://fallback.org/rss")
+        x=dict(name="星海",season=1)
+        cfg=dict(p.defaults(),_seek={2,4},mode="strict",quality="1080",subtitle="any",dual="any",voice="any",subtype="any",video_codec="any")
+        def fetch(sites,*args):
+            h=next(iter(sites))
+            num=2 if h=="a.org" else 4
+            title=f"星海 - {num:02} 1080P [简中]"
+            return [(h,[(title,{h:("磁力","magnet")},h)],{},{})]
+        def read():return p.read_independent(src,x,cfg,state,time.monotonic()+10,lambda *a:None,{},{})
+        with patch.object(p,"site_results",side_effect=fetch) as sites,patch.object(p,"request",side_effect=AssertionError):
+            self.assertEqual(len(read()),2)
+            self.assertEqual(sites.call_count,2)
+            cfg.update(_seek={6})
+            with patch.object(p,"request",return_value=b"<rss><channel/></rss>") as rss:
+                read()
+                rss.assert_called_once()
+                self.assertEqual(rss.call_args.args[0],src["custom_rss"])
+            state["strategyMode"]="compare"
+            src.pop("custom_rss")
+            read()
+            self.assertEqual(len(sites.call_args.args[0]),3)
+
+
 if __name__=="__main__":unittest.main()
