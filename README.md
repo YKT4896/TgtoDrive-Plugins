@@ -10,7 +10,7 @@
 
 | 分类 | 插件与教程 | 主要用途 | 版本与下载 |
 | --- | --- | --- | --- |
-| 影视整理 | [整理增强](plugins/media-rescue/) | 定时扫描 115 未识别目录，复用 TTD 的 TMDB 搜索，核对后改名并移回整理来源。 | [0.0.1 ZIP](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.1/media-rescue-v0.0.1.zip) |
+| 影视整理 | [整理增强](plugins/media-rescue/) | 检测 115 未识别影片，默认手动原地改名。可选移动回送，验证入库后开启自动处理。 | [0.0.2 ZIP](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.2/media-rescue-v0.0.2.zip) |
 
 ## 安装指南
 

@@ -4,9 +4,24 @@ import json
 import re
 import time
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from io import StringIO
 from urllib import error, parse, request
+
+
+def epoch(value):
+    text = str(value)
+    if text.isdecimal():
+        stamp = int(text)
+        return stamp // 1000 if stamp > 10**12 else stamp
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+        return int(dt.timestamp())
+    except (ValueError, OverflowError, OSError):
+        return 0
 
 
 class Stop(RuntimeError):
@@ -122,11 +137,14 @@ class TTD:
             for x in rows(data, "items", "folders", "directories", "list")
         ]
 
-    def ai_off(self):
+    def ai_off(self, force=False):
+        if not force and time.monotonic() < getattr(self, "ai_until", 0):
+            return
         v = self.call("ai-media-parser/config")
         v = v.get("config", v)
         if str(v.get("enabled", "")).lower() not in ("false", "0"):
-            raise Stop("未确认 TTD 影视 AI 已关闭，暂停回送。请检查原生设置。")
+            raise Stop("未确认 TTD 影视 AI 已关闭，暂停写入。请检查原生设置。")
+        self.ai_until = time.monotonic() + 5
 
     def limits(self):
         data = self.call("toolbox/tmdb/config")
@@ -149,6 +167,8 @@ class TTD:
             raise Stop("请求冷却中，请稍后再试。")
         if delay > 0:
             time.sleep(delay)
+        if path.endswith("recognize-test"):
+            self.ai_off(force=True)
         self.count += 1
         self.db.put("next", time.time() + self.gap)
         return self.call(path, query, body)
@@ -183,7 +203,7 @@ class TTD:
         self.db.put(cache, [time.time() + (30 if result else 1) * 86400, result[:20]])
         return result[:20]
 
-    def archived(self):
+    def archived(self, only=None):
         # Use only exact file IDs with an explicit successful outcome.
         data = self.call("organize-history", {"source": "115", "page": 1, "limit": 100})
         for row in rows(data, "items", "records", "list", "rows"):
@@ -194,22 +214,34 @@ class TTD:
                 "整理成功",
             ):
                 continue
-            rec = self.db.get("file:" + fid)
-            if not rec or rec.get("status") != "已回送":
+            rec = only if only is not None else self.db.get("file:" + fid)
+            if (
+                not rec
+                or rec["id"] != fid
+                or (only is None and rec.get("status") != "已回送")
+            ):
+                continue
+            if not rec.get("scope") or rec["scope"][0] != self.base:
                 continue
             if row.get("tmdb_id") and str(row["tmdb_id"]) != rec["item"]["id"]:
                 continue
             timestamp = str(row.get("timestamp") or row.get("created_at") or "")
-            if not timestamp.isdecimal():
+            t = epoch(timestamp)
+            hint = rec.get("hint", {})
+            if any(
+                row.get(k) is not None and str(row[k]) != str(hint.get(k))
+                for k in ("season", "episode")
+                if hint.get(k)
+            ):
                 continue
-            t = int(timestamp)
-            if t > 10**12:
-                t //= 1000
-            if rec["updated"] <= t <= time.time() + 60:
+            if (
+                rec.get("sent", rec.get("updated", time.time() + 61))
+                <= t
+                <= time.time() + 60
+            ):
                 yield rec
 
     def verify(self, name, item, season, episode):
-        self.ai_off()
         data = self.meta(
             "organize-history/recognize-test", body={"source": "115", "name": name}
         )
@@ -335,9 +367,7 @@ class Drive:
                         "folder": folder,
                         "parent": parent,
                         "size": str(x.get("s", "")),
-                        "stamp": int(x.get("t") or 0)
-                        if str(x.get("t")).isdigit()
-                        else 0,
+                        "stamp": epoch(x.get("t")) or epoch(x.get("te")),
                     }
                 )
             offset = len(files)

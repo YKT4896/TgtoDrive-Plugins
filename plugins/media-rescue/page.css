@@ -23,3 +23,26 @@ button:disabled{opacity:.5;cursor:default}
 @media(max-width:480px){button,input,select{font-size:14px;padding:8px}article{padding:12px}#stats div{flex-basis:40%}}
 
 #rescue [hidden]{display:none!important} select option{background:var(--ttd-bg);color:var(--ttd-text)}
+
+.quick{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.modes label{border:1px solid var(--line);border-radius:10px;padding:10px;cursor:pointer}
+.modes label:has(:checked){border-color:var(--accent);background:color-mix(in srgb,var(--accent) 9%,transparent);font-weight:600}
+input[type=radio]{accent-color:var(--accent);min-width:0;vertical-align:middle}
+#summary{margin:10px 0}
+#sampleResult:not(:empty){padding:10px;background:var(--ttd-bg);border-radius:8px}
+#stats strong{font-variant-numeric:tabular-nums}
+#rescue input[type=radio]{min-width:0}
+@media(max-width:480px){.modes label{padding:8px 3px;font-size:14px}.quick button{padding:8px}.quick .row{gap:6px}}
+
+.location,.comparison{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.location{margin-bottom:10px}
+.comparison{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.comparison b{font-weight:600}
+#examples{margin-bottom:12px}
+#status{color:var(--accent);font-weight:600}
+#confirm,details{padding:14px;border:1px solid var(--line);border-radius:12px;margin:10px 0}
+#plan{font-weight:600;color:inherit}
+summary{cursor:pointer}
+#detected:empty,#message:empty{display:none}
+@media(max-width:540px){.comparison{grid-template-columns:1fr;gap:4px}.location button{padding:7px}h3{font-size:16px}}

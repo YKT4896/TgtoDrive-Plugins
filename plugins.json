@@ -4,20 +4,20 @@
     {
       "id": "media-rescue",
       "name": "整理增强",
-      "version": "0.0.1",
-      "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。先在侧边栏选择目录并预览，确认后再开启回送。",
+      "version": "0.0.2",
+      "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。默认手动检测、原地改名。手动处理成功后可开启定时任务。",
       "author": "一颗糖",
       "category": "影视整理",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/media-rescue",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.1/media-rescue-v0.0.1.zip",
-      "sha256": "fde21c36336522661e78617aa2b29adebe47f9db13a9085a655fb81470779a2b",
-      "size": 22412,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.2/media-rescue-v0.0.2.zip",
+      "sha256": "7bf012e93504c78c61e21bd9798420bba13fcbdb7504424a44eef16ee6cc250b",
+      "size": 29098,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "仅支持 115。首次请预览。回送前需关闭原生 AI。尚未在真实网盘实测。"
+      "notice": "仅支持 115。默认手动、仅改名。写入需确认码，移动模式核实入库后可开启自动处理。真实网盘尚未实测。"
     }
   ]
 }

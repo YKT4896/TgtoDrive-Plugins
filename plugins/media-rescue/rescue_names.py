@@ -102,6 +102,11 @@ def parse(name, parents):
     title = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", title)
     title = re.sub("超高清$", "", title).rstrip()
     title = re.sub(r"(?<=[\u4e00-\u9fff])\s*II$", "2", title)
+    if episode:
+        seasons = {number(m) for text in [raw, *parents] for m in SEASON.finditer(text)}
+        ambiguous |= len(seasons) > 1 or 0 in seasons
+        # A trailing number can denote either a sequel or a season.
+        ambiguous |= not seasons and bool(re.search(r"[\u4e00-\u9fff][2-9]$", title))
     return {
         "title": title,
         "year": year,
@@ -127,10 +132,12 @@ def infer(files, parents):
     )
     if len(known) == 1 and sum(known.values()) >= 2:
         title, season = next(iter(known))
-        for h, single in zip(hints, siblings):
+        for h, single, entry in zip(hints, siblings, video):
             if single["episode"] and not single["title"]:
-                if (h["title"] and norm(h["title"]) != norm(title)) or (
-                    h["season"] > 1 and h["season"] != season
+                if (
+                    (SEASON.search(entry["name"]) and h["season"] != season)
+                    or (h["title"] and norm(h["title"]) != norm(title))
+                    or (h["season"] > 1 and h["season"] != season)
                 ):
                     h["ambiguous"] = True
                 else:
@@ -215,3 +222,22 @@ def bundle(file, new, files, subs):
             if m and not x["folder"]:
                 group.append(dict(x, new=PurePath(new).stem + m[1]))
     return group
+
+
+def related(video, new, entries, subs, previous):
+    """An earlier basename can identify late subtitles only if nobody else owns it."""
+    result = bundle(video, new, entries, subs)
+    if subs and previous and previous != video["name"]:
+        stem = PurePath(previous).stem.casefold()
+        if not any(
+            not x["folder"]
+            and PurePath(x["name"]).suffix.lower() in VIDEO
+            and PurePath(x["name"]).stem.casefold() == stem
+            for x in entries
+        ):
+            alias = dict(video, name=previous)
+            additional = bundle(alias, new, [*entries, alias], True)[1:]
+            result.extend(
+                x for x in additional if x["id"] not in {y["id"] for y in result}
+            )
+    return result

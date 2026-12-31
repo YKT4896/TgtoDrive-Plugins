@@ -1,13 +1,14 @@
-"""TgtoDrive 整理增强 0.0.1"""
+"""TgtoDrive 整理增强 0.0.2"""
 
 import json
+import secrets
 import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
 
 from rescue_api import TTD, Drive, Stop, cid, directories
-from rescue_names import bundle, infer, key, match, output
+from rescue_names import VIDEO, infer, key, match, output, parse, related
 
 
 class Store:
@@ -40,6 +41,10 @@ class Store:
 def inspect_dirs(api, config):
     env = directories(api.call("env"))
     source = config.get("source") or env["source"]
+    if config.get("in_place"):
+        if not source or cid(source) in env["archive"]:
+            raise Stop("请指定归档目录之外的监控目录。")
+        return source, None, env
     target = config.get("target") or (
         env["targets"][0] if len(env["targets"]) == 1 else ""
     )
@@ -57,6 +62,10 @@ def inspect_dirs(api, config):
 
 
 def check_paths(a, b, env):
+    if not b:
+        if set(env["archive"] + env["targets"]).intersection(a):
+            raise Stop("监控目录与原生扫描或归档目录重叠。")
+        return
     if a[-1] in b or b[-1] in a or set(env["archive"]).intersection(a + b):
         raise Stop("目录嵌套或位于归档目录内，已停止。")
     if env["targets"] and not set(env["targets"]).intersection(b):
@@ -70,36 +79,84 @@ def remember(db, record, status, **changes):
     db.put("file:" + record["id"], record)
 
 
+def fingerprint(entries):
+    return sorted([[x["id"], x["name"], x["size"], x["stamp"]] for x in entries])
+
+
+def mark_archive(db, rec):
+    remember(db, rec, "已入库")
+    if (
+        rec.get("manual_batch")
+        and rec["scope"] == db.get("checked_scope")
+        and rec["manual_batch"] == db.get("trial")
+    ):
+        db.put("proven", rec["scope"])
+
+
+def reconcile(api, db):
+    if db.get("cool", 0) > time.time():
+        raise Stop("接口冷却中，请稍后核实。")
+    if db.get("refresh_after", 0) > time.time():
+        return 0
+    db.put("refresh_after", time.time() + 10)
+    n = 0
+    for rec in api.archived():
+        mark_archive(db, rec)
+        n += 1
+    return n
+
+
+def confirm_fast_archive(db, api, task):
+    rec = task["record"]
+    if task.get("dispatched") and any(api.archived(rec)):
+        mark_archive(db, rec)
+        db.put("pending", None)
+        return True
+    return False
+
+
 def transfer(db, drive, api, env, task):
-    """Recover from partial rename or move by reading IDs, never replay blindly."""
+    """Persist intent, verify each rename, then move only the same files."""
     source, target, group = task["parent"], task["target"], task["group"]
     a, left = drive.folder(source)
-    b, right = drive.folder(target)
+    b, right = drive.folder(target) if target else ([], [])
     check_paths(a, b, env)
     if task["root"] not in a:
         raise Stop("原始文件夹已移出监控范围。")
     before = {x["id"]: x for x in left}
     after = {x["id"]: x for x in right}
+    ids = {x["id"] for x in group}
+    names = {x["new"].casefold() for x in group}
+    if len(names) != len(group) or any(
+        z["name"].casefold() in names and z["id"] not in ids for z in left + right
+    ):
+        return False
     rename, move = [], []
-    names = set()
     for x in group:
         fid, name = x["id"], x["new"]
-        if name.casefold() in names or any(
-            z["name"].casefold() == name.casefold() and z["id"] != fid
-            for z in left + right
+        if (
+            fid in after
+            and fid not in before
+            and after[fid]["name"] == name
+            and after[fid]["size"] == x["size"]
         ):
-            return False
-        names.add(name.casefold())
-        if fid in after and after[fid]["name"] == name and fid not in before:
             continue
         now = before.get(fid)
+        if not now:
+            if (
+                fid == task["record"]["id"]
+                and not ids.intersection(before)
+                and confirm_fast_archive(db, api, task)
+            ):
+                return True
+            raise Stop("文件位置未确认，请先核对整理历史和原目录。")
         if (
-            not now
-            or now["folder"]
+            now["folder"]
             or now["size"] != x["size"]
-            or now["name"] not in (name, x["name"])
+            or now["name"] not in (x["name"], name)
+            or (now["name"] != name and now["stamp"] != x["stamp"])
         ):
-            raise Stop("文件位置或内容有变化，请检查中断记录。")
+            raise Stop("文件已变化，已停止操作，请核对后重新检测。")
         if now["name"] != name:
             rename.append((fid, name))
         move.append(fid)
@@ -108,43 +165,91 @@ def transfer(db, drive, api, env, task):
         db.put("pending", task)
         if rename:
             drive.invoke("fs_rename", rename)
-            fresh, left = drive.folder(source)
-            if fresh != a:
-                raise Stop("源目录发生变化。")
-            seen = {x["id"]: x["name"] for x in left}
-            if any(seen.get(x["id"]) != x["new"] for x in group if x["id"] in move):
-                raise Stop("改名未全部生效，已保存进度。")
-            b, right = drive.folder(target)
-            check_paths(a, b, env)
-            if any(
-                z["name"].casefold() in names
-                and z["id"] not in {x["id"] for x in group}
-                for z in right
-            ):
-                raise Stop("回送目录发生冲突，请核对后重试。")
+        fresh, left = drive.folder(source)
+        seen = {x["id"]: x for x in left}
+        if fresh != a or any(
+            x["id"] not in seen
+            or seen[x["id"]]["folder"]
+            or seen[x["id"]]["name"] != x["new"]
+            or seen[x["id"]]["size"] != x["size"]
+            for x in group
+            if x["id"] in move
+        ):
+            raise Stop("改名后文件信息或路径发生变化，未继续移动。")
+        if not target:
+            rec = task["record"]
+            rec["sig"][3] = rec["new"]
+            remember(db, rec, "已原地改名")
+            db.put("pending", None)
+            return True
+        fresh, right = drive.folder(target)
+        check_paths(a, fresh, env)
+        if fresh != b or any(
+            z["name"].casefold() in names and z["id"] not in ids for z in right
+        ):
+            raise Stop("回送目录发生变化，请核对后重试。")
+        task["dispatched"] = True
+        task["record"].setdefault("sent", int(time.time()))
+        db.put("pending", task)
         drive.invoke("fs_move", move, target)
-        seen = {x["id"]: x["name"] for x in drive.folder(target)[1]}
-        if any(seen.get(x["id"]) != x["new"] for x in group):
-            raise Stop("移动结果尚未确认，已保存进度。")
+        seen = {x["id"]: x for x in drive.folder(target)[1]}
+        if any(
+            x["id"] not in seen
+            or seen[x["id"]]["name"] != x["new"]
+            or seen[x["id"]]["size"] != x["size"]
+            for x in group
+        ):
+            if (
+                task["record"]["id"] not in seen
+                and not ids.intersection(x["id"] for x in drive.folder(source)[1])
+                and confirm_fast_archive(db, api, task)
+            ):
+                return True
+            raise Stop("移动结果尚未确认，请检查入库结果，已保留进度。")
     remember(db, task["record"], "已回送")
     db.put("check_history_until", time.time() + 7 * 86400)
     db.put("pending", None)
     return True
 
 
-def run_task(params, db):
+def settings(db):
     cfg = db.get("cfg", {})
-    mode = db.get("queued")
+    if not cfg.get("manual_first"):
+        return {
+            "source": cfg.get("source", ""),
+            "target": cfg.get("target", ""),
+            "in_place": True,
+            "auto": False,
+        }
+    return cfg
+
+
+def run_task(params, db):
+    cfg = settings(db)
+    mode = db.get("manual_queue")
+    if mode == "apply":
+        request = db.get("approval", {})
+        if time.time() >= request.get("until", 0):
+            db.put("manual_queue", None)
+            return {"状态": "确认码过期，请重新提交。"}
+        if str(params.get("approval", "")).strip() != request["code"]:
+            return {"状态": "等待手动确认，未修改任何文件。"}
     hours = int(params.get("hours", "6"))
     if hours not in (1, 3, 6, 12, 24):
         raise Stop("扫描间隔无效。")
-    if not mode:
+    scheduled = not mode
+    if scheduled:
         if not cfg.get("auto") or time.time() < db.get("due", 0):
-            return {"状态": "未到扫描时间或未开启自动回送"}
+            return {"状态": "未到扫描时间或未开启自动处理"}
         mode = "apply"
     started = int(time.time())
-    db.put("queued", None)
+    if scheduled:
+        db.put("due", started + hours * 3600 - 60)
+    db.put("manual_queue", None)
     write = mode == "apply"
+    manual = mode == "check"
+    local = bool(cfg.get("in_place"))
+    completed = "已原地改名" if local else "已回送"
     if db.get("cool", 0) > time.time():
         raise Stop("请求仍在冷却中。")
     api = TTD(params, db)
@@ -154,26 +259,48 @@ def run_task(params, db):
         root,
         target,
         bool(params.get("subs", True)),
-        bool(params.get("trigger")),
+        bool(params.get("trigger")) and not local,
     ]
+    if write and target and (not env["targets"] or not env["archive"]):
+        raise Stop("无法确认 TTD 扫描来源和归档目录，仅允许预览，不会移动。")
     pending = db.get("pending")
+    if scheduled and pending:
+        if (
+            pending.get("dispatched")
+            and pending["record"]["scope"] == scope
+            and confirm_fast_archive(db, api, pending)
+        ):
+            return {"状态": "已核实上次移动成功入库"}
+        raise Stop("有未完成的操作，请手动核实。")
+    batch = db.get("batch") if write else secrets.token_hex(12)
+    if not write:
+        db.put("batch", batch)
     if pending and not write:
-        raise Stop("上次回送中断，请先恢复回送或在任务管理中停止恢复。")
+        raise Stop("上次操作中断，请先恢复任务或在任务管理中停止恢复。")
     if write:
-        if db.get("preview") != scope:
+        if scheduled and db.get("proven") != scope:
+            raise Stop("目录或设置有变化，请先手动检测并完成一次处理。")
+        if db.get("checked_scope") != scope:
             raise Stop("首次使用或目录、设置已变化，请重新预览。")
         api.ai_off()
     else:
-        db.put("preview", None)
+        if db.get("checked_scope") != scope:
+            db.put("trial", None)
+        if db.get("proven") != scope:
+            db.put("proven", None)
+            if cfg.get("auto"):
+                db.put("cfg", dict(cfg, auto=False))
+        db.put("checked_scope", None)
     drive = Drive(api)
     path, files = drive.folder(root)
-    dest, targets = drive.folder(target)
+    dest, targets = drive.folder(target) if target else ([], [])
     check_paths(path, dest, env)
     count = {"扫描": 0, "预览": 0, "待确认": 0, "已回送": 0, "跳过": 0}
-    if write and db.get("check_history_until", 0) > time.time():
+    if local:
+        count[completed] = 0
+    if write and not local and db.get("check_history_until", 0) > time.time():
         try:
-            for rec in api.archived():
-                remember(db, rec, "已入库")
+            reconcile(api, db)
         except Stop:
             if db.get("cool", 0) > time.time():
                 raise
@@ -185,13 +312,15 @@ def run_task(params, db):
             or not transfer(db, drive, api, env, pending)
         ):
             raise Stop("上次任务未完成，请核对原目录和同名冲突。")
-        count["已回送"] += 1
+        count[completed] += 1
         files = drive.folder(root)[1]
+    examples = []
     limits_loaded = False
     occupied = {x["name"].casefold() for x in targets}
     todo = [(root, [], files)]
     visited = set()
     attempts = 0
+    candidates = []
     while todo:
         parent, parts, entries = todo.pop()
         if parent in visited:
@@ -210,122 +339,194 @@ def run_task(params, db):
                 todo.append((x["id"], parts + [x["name"]], None))
         for f, h in infer(entries, parts):
             fid = f["id"]
-            count["扫描"] += 1
             old = db.get("file:" + fid, {})
             sig = [root, parent, parts, f["name"], f["size"]]
-            status = old.get("status")
             same = sig == old.get("sig")
-            if old.get("returned") or status in ("已回送", "已入库"):
-                if status in ("已回送", "已入库"):
-                    remember(
-                        db,
-                        old,
-                        "再次退回 · 已暂停",
-                        returned=True,
-                        sig=sig,
-                        name=f["name"],
-                        path="/".join(parts),
-                        hint=h,
-                        previous=old["new"],
-                        new="",
-                        reason="请手动指定不同的影片或季集",
-                    )
-                count["跳过"] += 1
-                continue
-            if same and (
-                status == "已忽略"
-                or (status == "待确认" and time.time() - old["updated"] < 86400)
-            ):
-                count["跳过"] += 1
-                continue
-            if (
-                attempts >= 100
-                or api.count >= 99
-                or (f["stamp"] and time.time() - f["stamp"] < 600)
-            ):
-                count["跳过"] += 1
-                continue
-            if (
-                same
-                and status == "已预览"
-                and not write
-                and old.get("scope") == scope
-                and time.time() - old["updated"] < 86400
-            ):
-                count["预览"] += 1
-                continue
-            if not limits_loaded:
-                api.limits()
-                limits_loaded = True
-            attempts += 1
-            record = {
-                "id": fid,
-                "sig": sig,
-                "name": f["name"],
-                "path": "/".join(parts),
-                "hint": h,
-                "scope": scope,
-            }
-            if same and old.get("manual"):
-                h = old["hint"]
-                record.update(hint=h, manual=True)
-                item = old["item"]
-            else:
-                item = match(api, db, h)
-            new = output(f["name"], h, item) if item else ""
-            record.update(new=new, item=item)
-            group = bundle(f, new, entries, params.get("subs", True)) if new else []
-            if not new:
-                reason = "缺少可靠匹配"
-            elif any(
-                x["new"].casefold() in occupied
-                or any(
-                    e["id"] != x["id"] and e["name"].casefold() == x["new"].casefold()
-                    for e in entries
+            candidates.append(
+                (
+                    old.get("updated", 0) if same else 0,
+                    f,
+                    h,
+                    parts,
+                    entries,
+                    old,
+                    sig,
+                    same,
                 )
-                for x in group
-            ):
-                reason = "目标同名"
-            elif any(x["stamp"] and time.time() - x["stamp"] < 600 for x in group):
+            )
+    # Prioritize never-seen files and then the oldest attempt, across directories.
+    occupied_local = {}
+    for _, f, h, parts, entries, old, sig, same in sorted(
+        candidates, key=lambda x: x[0]
+    ):
+        fid, parent = f["id"], f["parent"]
+        count["扫描"] += 1
+        status = old.get("status")
+        if local:
+            occupied = occupied_local.setdefault(parent, set())
+        if old.get("returned") or status in ("已回送", "已入库"):
+            if status in ("已回送", "已入库"):
+                if old.get("manual_batch") and old["manual_batch"] == db.get("trial"):
+                    db.put("proven", None)
+                    db.put("trial", None)
+                    db.put("cfg", dict(cfg, auto=False))
+                remember(
+                    db,
+                    old,
+                    "再次退回 · 已暂停",
+                    returned=True,
+                    batch=batch,
+                    scope=scope,
+                    members=fingerprint(
+                        related(f, f["name"], entries, params.get("subs", True), None)
+                    ),
+                    sig=sig,
+                    name=f["name"],
+                    path="/".join(parts),
+                    hint=h,
+                    previous=old["new"],
+                    new="",
+                    reason="请手动指定不同的影片或季集",
+                )
+            count["跳过"] += 1
+            continue
+        locked = write and not scheduled
+        if locked and (
+            not same
+            or not batch
+            or old.get("batch") != batch
+            or status not in ("已预览", "已指定")
+            or old.get("scope") != scope
+        ):
+            count["跳过"] += 1
+            continue
+        original = old.get("original", old.get("name")) if same else None
+        if same and local and status == "已原地改名":
+            late = related(f, f["name"], entries, params.get("subs", True), original)
+            if all(x["name"] == x["new"] for x in late):
                 count["跳过"] += 1
                 continue
-            elif write and not api.verify(new, item, h["season"], h["episode"]):
-                reason = "TTD 未确认片名或季集"
-            elif write:
-                task = {
-                    "parent": parent,
-                    "root": root,
-                    "target": target,
-                    "group": group,
-                    "record": record,
-                }
-                if transfer(db, drive, api, env, task):
-                    occupied.update(x["new"].casefold() for x in group)
-                    count["已回送"] += 1
-                    continue
-                reason = "同名冲突"
-            else:
-                remember(db, record, "已预览")
-                occupied.update(x["new"].casefold() for x in group)
-                count["预览"] += 1
-                continue
-            remember(db, record, "待确认", reason=reason)
+        if same and (
+            status == "已忽略"
+            or (
+                not manual
+                and status == "待确认"
+                and time.time() - old["updated"] < 86400
+            )
+        ):
+            count["跳过"] += 1
+            continue
+        if (
+            attempts >= 100
+            or api.count >= 99
+            or (not manual and f["stamp"] and time.time() - f["stamp"] < 600)
+        ):
+            count["跳过"] += 1
+            continue
+        if not limits_loaded:
+            api.limits()
+            limits_loaded = True
+        attempts += 1
+        record = {
+            "id": fid,
+            "batch": batch if not scheduled else None,
+            "original": original or f["name"],
+            "sig": sig,
+            "name": f["name"],
+            "path": "/".join(parts),
+            "hint": h,
+            "scope": scope,
+        }
+        if locked:
+            h = old["hint"]
+            item = old["item"]
+            record.update(hint=h, manual=old.get("manual", False))
+        elif same and old.get("manual"):
+            h = old["hint"]
+            record.update(hint=h, manual=True)
+            item = old["item"]
+        else:
+            item = match(api, db, h)
+        new = output(f["name"], h, item) if item else ""
+        record.update(new=new, item=item)
+        group = related(f, new, entries, params.get("subs", True), original)
+        record["members"] = fingerprint(group)
+        if locked and (
+            new != old.get("new") or record["members"] != old.get("members")
+        ):
+            remember(db, record, "待确认", reason="文件或字幕已变化，请重新检测")
             count["待确认"] += 1
+            continue
+        if not new:
+            reason = "季集或名称存在歧义" if h["ambiguous"] else "缺少可靠匹配"
+        elif len({x["new"].casefold() for x in group}) != len(group):
+            reason = "字幕名称冲突"
+        elif any(
+            x["new"].casefold() in occupied
+            or any(
+                e["id"] != x["id"] and e["name"].casefold() == x["new"].casefold()
+                for e in entries
+            )
+            for x in group
+        ):
+            reason = "目标同名"
+        elif (
+            not manual
+            and any(x["stamp"] and time.time() - x["stamp"] < 600 for x in group)
+            or local
+            and all(x["name"] == x["new"] for x in group)
+        ):
+            count["跳过"] += 1
+            continue
+        elif write and not api.verify(new, item, h["season"], h["episode"]):
+            reason = "TTD 未确认片名或季集"
+        elif write:
+            if locked:
+                record["manual_batch"] = batch
+                if not local:
+                    db.put("trial", batch)
+            task = {
+                "parent": parent,
+                "root": root,
+                "target": target,
+                "group": group,
+                "record": record,
+            }
+            if transfer(db, drive, api, env, task):
+                occupied.update(x["new"].casefold() for x in group)
+                count[completed] += 1
+                continue
+            reason = "同名冲突"
+        else:
+            if len(examples) < 5:
+                examples.append(
+                    {"old": "/".join([*parts, f["name"]])[-600:], "new": new}
+                )
+            remember(db, record, "已预览")
+            occupied.update(x["new"].casefold() for x in group)
+            count["预览"] += 1
+            continue
+        remember(db, record, "待确认", reason=reason)
+        count["待确认"] += 1
     if not write:
-        db.put("preview", scope)
-    if count["已回送"] and params.get("trigger"):
-        api.ai_off()
+        db.put("checked_scope", scope)
+    if not local and count["已回送"] and params.get("trigger"):
+        api.ai_off(force=True)
         result = api.call(
             "organize-history/run", body={"source": "115", "confirmed": True}
         )
         if isinstance(result, dict) and result.get("started") is False:
             raise Stop("文件已回送，TTD 未启动整理，请核对原生任务。")
-    db.put("due", started + hours * 3600 - 60)
+    if write and local and not scheduled and count[completed] > 0:
+        db.put("proven", scope)
+    if not manual or not db.get("due"):
+        db.put("due", started + hours * 3600 - 60)
     db.put(
         "last",
         {
             "time": int(time.time()),
             "counts": count,
+            "examples": examples,
             "mode": mode,
             "source": root,
             "target": target,
@@ -345,13 +546,40 @@ def run(params, context):
 
 
 def action_call(action, p, params, db):
-    cfg = db.get("cfg", {})
+    cfg = settings(db)
+    if action == "history":
+        api = TTD(params, db, True)
+        if db.get("cool", 0) > time.time():
+            raise Stop("请求冷却中，请稍后检查。")
+        task = db.get("pending")
+        if (
+            task
+            and task.get("dispatched")
+            and task["record"]["scope"][0] == api.base
+            and confirm_fast_archive(db, api, task)
+        ):
+            return {"count": 1}
+        return {"count": reconcile(api, db)}
     if action == "state":
         page = max(0, int(p.get("page", 0)))
         waiting = p.get("waiting")
         data = []
         total = 0
+        has_selection = False
+        scope = db.get("checked_scope")
+        batch = db.get("batch")
+        awaiting = 0
+        eligible = 0
         for r in db.records():
+            if r.get("status") == "已回送" and r.get("scope") == scope:
+                awaiting += 1
+            if (
+                r["status"] in ("已指定", "已预览")
+                and r.get("scope") == scope
+                and r.get("batch") == batch
+            ):
+                has_selection = True
+                eligible += 1
             if waiting and r["status"] not in ("待确认", "再次退回 · 已暂停"):
                 continue
             if page * 20 <= total < (page + 1) * 20:
@@ -373,11 +601,25 @@ def action_call(action, p, params, db):
             total += 1
         return {
             "config": cfg,
+            "has_selection": has_selection,
+            "awaiting": awaiting,
+            "eligible": eligible,
+            "ready": bool(
+                db.get("checked_scope")
+                and db.get("proven") == db.get("checked_scope")
+                and not db.get("pending")
+            ),
             "last": db.get("last"),
             "due": db.get("due"),
             "pending": bool(db.get("pending")),
-            "queued": db.get("queued"),
-            "preview": bool(db.get("preview")),
+            "queued": db.get("manual_queue"),
+            "needs_history": bool(
+                awaiting or (db.get("pending") or {}).get("dispatched")
+            ),
+            "code": db.get("approval", {}).get("code")
+            if db.get("manual_queue") == "apply"
+            else None,
+            "preview": bool(db.get("checked_scope")),
             "records": data,
             "total": total,
             "hours": params.get("hours", "6"),
@@ -388,44 +630,68 @@ def action_call(action, p, params, db):
         if task:
             remember(db, task["record"], "中断 · 已暂停", returned=True)
             db.put("pending", None)
-            db.put("queued", None)
+            db.put("manual_queue", None)
             db.put("cfg", dict(cfg, auto=False))
-            db.put("preview", None)
+            db.put("checked_scope", None)
+            db.put("trial", None)
+            db.put("proven", None)
         return {"ok": True}
     if action == "save":
+        if p.get("in_place", cfg.get("in_place", False)) is True:
+            p = dict(p, target=cfg.get("target", ""))
         new = {k: cid(p[k]) if p.get(k) else "" for k in ("source", "target")}
-        if new["source"] and new["source"] == new["target"]:
+        new["in_place"] = p.get("in_place", cfg.get("in_place", False)) is True
+        if not new["in_place"] and new["source"] and new["source"] == new["target"]:
             raise Stop("请选择不同目录。")
-        if any(new[k] != cfg.get(k, "") for k in new):
+        if any(new[k] != cfg.get(k, False if k == "in_place" else "") for k in new):
             if p.get("auto") is True:
-                raise Stop("更换目录时请先关闭自动回送，保存并重新预览。")
+                raise Stop("切换模式或目录时请先关闭自动处理，保存并重新检测。")
             if db.get("pending"):
                 raise Stop("请先恢复任务或停止恢复。")
-            db.put("preview", None)
-            db.put("queued", None)
+            db.put("checked_scope", None)
+            db.put("trial", None)
+            db.put("proven", None)
+            db.put("manual_queue", None)
+        new["manual_first"] = True
         new["auto"] = p.get("auto") is True
         if not new["auto"] and cfg.get("auto"):
-            db.put("queued", None)
-        if new["auto"] and not db.get("preview"):
-            raise Stop("请先保存目录并完成预览，再开启自动回送。")
+            db.put("manual_queue", None)
+        if new["auto"] and (
+            not db.get("checked_scope")
+            or db.get("proven") != db.get("checked_scope")
+            or db.get("pending")
+        ):
+            raise Stop("请先完成手动处理，移动模式还需核实入库。")
         db.put("cfg", new)
         return {"ok": True}
     if action == "queue":
         mode = p.get("mode")
-        if mode == "preview" and db.get("pending"):
+        if mode in ("preview", "check") and db.get("pending"):
             raise Stop("请先完成中断恢复或停止恢复。")
         if mode == "cancel":
-            db.put("queued", None)
+            db.put("manual_queue", None)
             return {"ok": True}
         if (
-            mode not in ("preview", "apply")
+            mode not in ("preview", "check", "apply")
             or mode == "apply"
-            and not db.get("preview")
+            and not db.get("checked_scope")
         ):
             raise Stop("请先完成预览。")
-        db.put("queued", mode)
+        if mode == "apply":
+            code = str(1000 + secrets.randbelow(9000))
+            while code in (
+                str(params.get("approval", "")).strip(),
+                db.get("approval", {}).get("code"),
+            ):
+                code = str(1000 + secrets.randbelow(9000))
+            db.put("approval", {"code": code, "until": time.time() + 600})
+            db.put("manual_queue", mode)
+            return {"ok": True, "code": code}
+        db.put("manual_queue", mode)
         return {"ok": True}
     if action in ("ignore", "choose", "reset"):
+        if db.get("manual_queue") == "apply":
+            raise Stop("请先取消已提交的任务。")
         r = db.get("file:" + cid(p.get("id")))
         if (
             not r
@@ -500,6 +766,33 @@ def action_call(action, p, params, db):
             )
         return {"ok": True}
     api = TTD(params, db, True)
+    if action == "sample":
+        raw = str(p.get("name", "")).strip().replace("\\", "/")
+        if not raw or len(raw) > 512 or Path(raw).suffix.lower() not in VIDEO:
+            raise Stop("请填写带扩展名的影片文件名，可包含上级目录。")
+        *parents, name = raw.split("/")
+        h = parse(name, parents)
+        api.limits()
+        item = match(api, db, h)
+        return {
+            "title": h["title"],
+            "new": output(name, h, item) if item else "",
+            "tmdb": item["id"] if item else "",
+        }
+    if action == "resolve":
+        folder = cid(p.get("id"))
+        data = api.call(
+            "directory-selector/resolve", {"provider": "115", "folder_id": folder}
+        )
+        info = data.get("folder", data)
+        actual = info.get("folder_id") or info.get("cid") or info.get("id")
+        if actual is not None and str(actual) != folder:
+            raise Stop("返回的文件夹与选择不符。")
+        for field in ("path", "full_path", "folder_path", "name", "folder_name"):
+            value = info.get(field)
+            if isinstance(value, str) and value.strip():
+                return {"name": value.strip()[:512]}
+        return {"name": ""}
     if action == "detect":
         return directories(api.call("env"))
     if action == "folders":

@@ -1,9 +1,10 @@
 {
-  "schema_version": 1, "id": "media-rescue", "version": "0.0.1",
-  "name": "整理增强", "author": "一颗糖", "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。先在侧边栏选择目录并预览，确认后再开启回送。",
+  "schema_version": 1, "id": "media-rescue", "version": "0.0.2",
+  "name": "整理增强", "author": "一颗糖", "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。默认手动检测、原地改名。手动处理成功后可开启定时任务。",
   "entry": "plugin.py", "timeout": 1800,
   "heartbeat": {"cron":"17 * * * *"},
   "inputs": [
+    {"name":"approval","label":"手动执行确认码","type":"text","help":"仅手动改名或移动时填侧边栏显示的 4 位码，再点运行。检测和自动处理无需填写。"},
     {"name":"token","label":"TTD OpenAPI Token","type":"password","help":"仅在本机设置。管理员可读取明文设置，勿分享。"},
     {"name":"base","label":"TTD 服务地址","type":"text","default":"http://127.0.0.1:12366"},
     {"name":"hours","label":"扫描间隔","type":"select","default":"6","options":[
@@ -13,5 +14,5 @@
   ],
   "sidebar":[{"id":"rescue","label":"整理增强","icon":"🎬","order":1,
     "page_html":"page.html","page_css":"page.css","page_js":"page.js",
-    "actions":["state","folders","detect","save","queue","search","choose","ignore","reset","abandon"]}]
+    "actions":["state","folders","detect","save","queue","search","choose","ignore","reset","abandon","sample","resolve","history"]}]
 }
