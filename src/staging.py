@@ -562,6 +562,27 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
 DOWNLOAD={"下载中","提交待核对","下载待核对"}
 
 
+def observe_download(c,t,status,pct):
+    # 115 仍报告活动时只读，目录里的文件不能当作完成回执。
+    now=time.time()
+    if t.get("downloadStatus")!=status or (pct is not None and pct!=t.get("progress")):
+        t["progressAt"]=now
+        t.pop("probeNote",None)
+        t.pop("probeAt",None)
+    t["downloadStatus"]=status
+    if pct is not None:t["progress"]=pct
+    if now-t.get("progressAt",0)<1800 or now-t.get("probeAt",0)<1800:return
+    t["probeAt"]=now
+    if status==0:
+        t["probeNote"]="115 仍在排队，等待网盘调度"
+        return
+    meta={}
+    sizes={k:meta.get(k,("",))[0] for k,n,f in contents(c,t["cid"],meta) if f and Path(n).suffix.lower() in VIDEO}
+    if sizes and t.get("probeSizes") and sizes!=t["probeSizes"]:t["progressAt"]=now
+    t["probeSizes"]=sizes
+    t["probeNote"]="目录已有视频，115 仍报下载中，暂不移交" if sizes else "目录未见正片，等待下载"
+
+
 def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspect_ids=None,checked_ids=None):
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
@@ -576,11 +597,18 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspec
         def ready(t):
             return (t["phase"] in download and t.get("confirmedHash")==t["hash"]
                     and 0<=now-t.get("confirmedAt",0)<1800)
+        # 每三分钟保留一次等待最久的任务优先权，其他轮先处理已就绪文件。
         tasks.sort(key=lambda t:0 if t["phase"] not in download else 1 if ready(t) else 2)
+        if not inspecting and len(tasks)>1 and int(now//60)%3==0:
+            oldest=min(tasks,key=lambda t:t.get("lastChecked") or t.get("submittedAt",0))
+            if now-(oldest.get("lastChecked") or oldest.get("submittedAt",now))>=300 and not (
+                    oldest["phase"] in download and not ready(oldest) and isinstance(c,guard.Client) and guard.poll_due(context)):
+                tasks.insert(0,tasks.pop(tasks.index(oldest)))
         completed={}
         needed={t["hash"] for t in tasks if t["phase"] in download and not ready(t)}
         loaded=unavailable=False
         locations={}
+        progress={}
         for t in tasks:
             if time.monotonic()>=deadline or (not inspecting and control.blocked(context)):
                 break
@@ -602,6 +630,9 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspec
                             if digest not in needed:continue
                             dest=str(row.get("wp_path_id") or "")
                             if dest:locations.setdefault(digest,set()).add(dest)
+                            pct=str(row.get("percentDone","")).strip()
+                            if re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,6})?",pct) and float(pct)<=100:
+                                progress[digest]=float(pct)
                             value=str(row.get("status","")).strip()
                             status=int(value) if re.fullmatch(r"-?[0-9]{1,3}",value) else None
                             completed[digest]=status if completed.get(digest,status)==status else None
@@ -634,9 +665,9 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspec
                 if t["phase"] in download and completed.get(t["hash"]) in (0,1):
                     t.pop("observation",None)
                     t["phase"]="下载中"
-                    t["downloadStatus"]=completed[t["hash"]]
+                    observe_download(c,t,completed[t["hash"]],progress.get(t["hash"]))
                 else:
-                    t.pop("downloadStatus",None)
+                    for field in ("downloadStatus","progress","progressAt","probeNote","probeAt","probeSizes"):t.pop(field,None)
                     evidence={t["hash"]:2} if ready(t) else completed
                     legacy=context.get("_heartbeat") and "submittedAt" not in t and not t.get("legacyChecked") and t["phase"] in download
                     advance(c,db,t,evidence,verify,lambda:control.blocked(context),

@@ -2,7 +2,7 @@ const {chromium}=require('playwright'),assert=require('assert'),fs=require('fs')
 (async()=>{
 const b=await chromium.launch({channel:'chrome',headless:true});
 try{
-for(const width of (process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI||process.env.RSS_PROGRESS_UI?[360,1280]:[360,1280,1680,2100])){
+for(const width of (process.env.RSS_UPDATE_UI||process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI||process.env.RSS_PROGRESS_UI?[360,1280]:[360,1280,1680,2100])){
 const page=await b.newPage({viewport:{width,height:780}});
 page.setDefaultTimeout(3500);
 const errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -105,6 +105,35 @@ assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
 await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
+if(process.env.RSS_UPDATE_UI){
+ await page.evaluate(()=>{
+  const base=window.TTD.call;
+  window.TTD.call=async(a,p)=>{
+   if(a==='task_list')return {count:1,issues:0,rows:[{id:'demo',title:'星海',phase:'待改名',stalled:true}]};
+   if(a==='task_change'){
+    if(!p.confirmed)return {token:'preview',count:1,stopped:1,protected:0};
+    window.action=p;return {deleted:1,tasks:{counts:{}}}
+   }
+   if(a==='sites')return p.op==='coverage'?{total:3,offset:p.offset?3:2,hits:1,errors:p.offset?1:0,version:'v'}:{items:[{host:'example.org',enabled:true,hits:2,errors:0,sampleCount:9,checked:'now'}]};
+   return base(a,p)
+  }
+ });
+ await page.locator('#tasks').click();
+ await page.getByText('任务操作',{exact:true}).click();
+ await click('删除并保留防重');
+ await click('确认删除记录');assert(!await page.evaluate(()=>window.action));
+ await page.getByLabel(/停止跟踪 1 条/).check();await click('确认删除记录');
+ await page.waitForFunction(()=>window.action?.mode==='keep'&&action.stopTracking&&!action.allowRetry);
+ await page.getByText('任务操作',{exact:true}).click();
+ await click('删除此项并允许重新下载');
+ await page.getByLabel(/停止跟踪 1 条/).check();await page.getByLabel(/已核实网盘及下载队列/).check();await click('确认删除记录');
+ await page.waitForFunction(()=>action.mode==='release'&&action.allowRetry);
+ await page.locator('#sites').click();
+ await page.getByText(/试搜命中 2/).waitFor();await click('测订阅覆盖率');
+ await page.getByText(/命中 2 部 · 未命中 0 部 · 失败 1 部/).waitFor();
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ assert.deepStrictEqual(errors,[]);console.log('update UI',width);await page.close();continue
+}
 if(process.env.RSS_PROGRESS_UI){
  await page.evaluate(()=>{
   Object.assign(window.demo,{connected:true,inventoryEnabled:false,siteCount:1,cards:[{id:'test',name:'星海',enabled:true,recent:[]}]});

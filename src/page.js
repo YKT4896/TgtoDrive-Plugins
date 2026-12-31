@@ -505,7 +505,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  if(query)btn(controls,'清空搜索',()=>{search.value='';resetSearch()});
  btn(controls,group?'取消分组':'按番剧分组',()=>tasksPanel(0,issues,sid,episodes,chosen,query,!group,'',disk));
  const tabs=el(body,'div','','tools taskTabs');
- const groups=[[false,'全部任务'],[true,'需核对 '+list.issues],['queue','待提交'],['working','下载中'],['rename','已下载待改名'],['handoff','待移交'],['organize','整理中'],['sync','等待库存同步'],['library','已入库'],['verify','已提交待核实'],['done','已完成'],['failed','下载失败或缺失'],['organize_failed','整理失败'],['stalled','超过一天未推进'],['orphan','失去关联'],['hidden','已隐藏']];
+ const groups=[[false,'全部任务'],[true,'需核对 '+list.issues],['queue','待提交'],['working','下载中'],['rename','已下载待改名'],['handoff','待移交'],['organize','整理中'],['sync','等待库存同步'],['library','已入库'],['verify','已提交待核实'],['done','已完成'],['failed','下载失败或缺失'],['organize_failed','整理失败'],['stalled','阶段等待过久'],['retained','已保留防重'],['orphan','失去关联'],['hidden','已隐藏']];
  const filterTasks=k=>tasksPanel(0,k,sid,episodes,new Map(),query,group,'',disk);
  if(matchMedia('(max-width:640px)').matches){
   const menu=el(tabs,'select');menu.setAttribute('aria-label','任务分类');
@@ -534,9 +534,10 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  let ask='',anchor=-1,working=false,cancel=false;
  const fail=r=>['下载失败','文件缺失'].includes(r.phase);
  const eligible=(r,op)=>{
+  if(issues==='retained')return false;
   if(op==='check')return r.checkable;
   if(r.orphan&&!['hide','unhide'].includes(op))return false;
-  if(op==='hide')return r.done&&!r.hidden;
+  if(op==='hide')return !r.hidden;
   if(op==='unhide')return r.hidden;
   if(op==='retry'||op==='alternate')return fail(r);
   if(op==='missing')return ['已受理','已移交','已整理，待核实','整理失败','待核对','移交待核对','提交待核对'].includes(r.phase);
@@ -546,7 +547,8 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  function reflect(){
   ask='';msg.textContent='';tools.hidden=false;stop.hidden=!working;
   count.textContent='已选 '+chosen.size+' / '+list.count;
-  remove.hidden=working||!chosen.size;
+  remove.hidden=working||!chosen.size||issues==='retained';
+  release.hidden=working||!chosen.size;
   for(const [r,b] of checks){b.checked=chosen.has(r.id);b.disabled=working}
   for(const [op,b] of buttons)b.hidden=working||![...chosen.values()].some(r=>eligible(r,op));
   for(const parent of [tabs,controls,actions,selector,nav])for(const b of parent.querySelectorAll('button,input,select'))b.disabled=working
@@ -580,7 +582,9 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  btn(selector,'只选失败',()=>select(fail));
  if(issues==='done')btn(selector,'只选完成超过 30 天',()=>select(r=>r.events?.length&&Date.now()/1000-r.events.at(-1)[0]>=30*86400));
  btn(selector,'核对全部可查记录',async()=>{await select(r=>r.checkable);if(!cancel&&chosen.size&&!msg.textContent&&body.contains(tools))run('check','核对所选')});
- const remove=btn(tools,'删除所选',async()=>{
+ const remove=btn(tools,'删除所选',()=>deletion('keep'),'danger');
+ const release=btn(tools,issues==='retained'?'解除所选防重':'删除并允许重新下载',()=>deletion('release'),'danger');
+ async function deletion(mode){
   if(working||!chosen.size)return;
   cancel=false;
   working=true;reflect();
@@ -589,7 +593,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   for(let i=0;i<ids.length;i+=500){
    if(cancel||!present()||!body.contains(tools)){reset();return}
    const part=ids.slice(i,i+500);
-   const plan=await invoke('task_change',{op:'delete',ids:part});
+   const plan=await invoke('task_change',{op:'delete',mode,ids:part});
    if(!plan){reset();return}
    plans.push({...plan,ids:part})
   }
@@ -597,28 +601,31 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   stop.hidden=true;
   const total=k=>plans.reduce((n,x)=>n+x[k],0);
   const box=el(tools,'div','','deletePlan');
-  el(box,'strong','将删除 '+total('count')+' 条记录 · 保护 '+total('protected')+' 条在途任务');
-  note('删除记录不会忽略剧集、删除网盘文件或撤回已提交任务。库存确认缺集且没有在途任务时，可能再次转存。',box);
-  const ack=total('stopped')?input('停止跟踪 '+total('stopped')+' 条异常任务，后续请手动核对暂存文件',false,'checkbox',box):null;
+  el(box,'strong',issues==='retained'?'将解除 '+total('count')+' 条防重标记':'将删除 '+total('count')+' 条记录 · 保护 '+total('protected')+' 条在途任务');
+  note('不删除网盘文件，不撤回网盘下载。'+(mode==='keep'?'保留防重，即使库存确认缺集也不会自动重下。可在「已保留防重」中解除。':'解除这些记录的防重，库存确认缺集且符合规则时可能重新下载。'),box);
+  const retry=mode==='release'?input('已核实网盘及下载队列，允许重新下载',false,'checkbox',box):null;
+  box.scrollIntoView({block:'nearest'});
+  const ack=total('stopped')?input('停止跟踪 '+total('stopped')+' 条任务，后续请手动核对网盘文件',false,'checkbox',box):null;
   const actions=el(box,'div','','tools');
   btn(actions,'取消',()=>{box.remove();reset()});
   if(!total('count'))return;
-  btn(actions,'确认删除记录',async()=>{
-   if(ack&&!ack.checked){msg.textContent='请先确认停止跟踪异常任务';return}
+  btn(actions,issues==='retained'?'确认解除防重':'确认删除记录',async()=>{
+   if(retry&&!retry.checked){msg.textContent='请先确认允许重新下载';return}
+   if(ack&&!ack.checked){msg.textContent='请先确认停止跟踪所选任务';return}
    box.remove();stop.hidden=false;let done=0,error='';
    for(const plan of plans){
     if(cancel||!present()||!body.contains(tools))break;
     if(!plan.count)continue;
-    const r=await invoke('task_change',{op:'delete',ids:plan.ids,token:plan.token,confirmed:true,stopTracking:!!ack?.checked});
+    const r=await invoke('task_change',{op:'delete',mode,allowRetry:!!retry?.checked,ids:plan.ids,token:plan.token,confirmed:true,stopTracking:!!ack?.checked});
     if(!r){error=$(sid?'panelError':'error').textContent||'操作中断，请刷新核对';break}
     done+=r.deleted;state.tasks=r.tasks
    }
-   const text='已删除 '+done+' 条，保留 '+(ids.length-done)+' 条。'+error;
+   const text=(issues==='retained'?'已解除防重 ':'已删除 ')+done+' 条，保留 '+(ids.length-done)+' 条。'+error;
    TTD.notify(text,error?'warning':'success');
    if(done){const updated=await invoke('status',{mode:state.mode,page:state.page,query:state.query});if(updated)render(updated)}
    if(present()&&body.contains(tools))again(0,new Map(),text)
   },'danger')
- },'danger');
+ }
  async function run(op,title){
   if(working)return;
   const risky=['missing','retry','alternate'].includes(op);
@@ -656,7 +663,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   TTD.notify(result,reason||failed||cancel?'warning':'success');
   if(present()&&body.contains(tools))again(offset,chosen,result)
  }
- for(const [op,title] of [['check','核对所选'],['retry','重试原资源'],['alternate','换源补集'],['missing','标记文件已不存在'],['ignore','忽略此集'],['restore','恢复追更'],['hide','隐藏完成记录'],['unhide','恢复显示']])
+ for(const [op,title] of [['check','核对所选'],['retry','重试原资源'],['alternate','换源补集'],['missing','标记文件已不存在'],['ignore','忽略此集'],['restore','恢复追更'],['hide','隐藏记录'],['unhide','恢复显示']])
   buttons.push([op,btn(tools,title,()=>run(op,title))]);
  let last=null,section;
  for(const row of list.rows){
@@ -680,6 +687,17 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   el(label,'span',row.title);if(row.orphan)el(box,'small','失去关联 · 可清理记录','warn');
   if(row.drive)el(box,'small',drive(row.drive)+(row.events?.length?' · 最近变化 '+relative(row.events.at(-1)[0]):''));
   mark(el(box,'small',(row.ignored?'已忽略 · ':'')+row.phase+(row.note?' · '+row.note:''),row.issue?'warn':'muted'),row.issue?'red':/入库/.test(row.phase)?'green':/整理|移交/.test(row.phase)?'purple':/下载|改名/.test(row.phase)?'blue':'gray');
+  if(row.waitingSeconds)el(box,'small','本阶段无新进展 '+(row.waitingSeconds<60?'不足 1 分钟':Math.floor(row.waitingSeconds/60)+' 分钟'));
+  if(row.stalled)el(box,'small',row.issue?'等待过久，请核对当前阶段':'等待过久，后台将按计划复核','warn');
+  if(row.probeNote)el(box,'small',row.probeNote);
+  const menu=el(box,'details');el(menu,'summary','任务操作');
+  const one=el(menu,'div','','tools');
+  const single=fn=>{if(working)return;chosen.clear();chosen.set(row.id,row);reflect();fn()};
+  if(issues!=='retained'){
+   btn(one,row.hidden?'恢复此项':'隐藏此项',()=>single(()=>run(row.hidden?'unhide':'hide',row.hidden?'恢复显示':'隐藏记录')));
+   btn(one,'删除并保留防重',()=>single(()=>deletion('keep')),'danger')
+  }
+  btn(one,issues==='retained'?'解除本条防重':'删除此项并允许重新下载',()=>single(()=>deletion('release')),'danger');
   if(row.lastChecked)el(box,'small','最近核对 '+relative(row.lastChecked)+(row.evidence?' · '+row.evidence:''));
   if(row.observedName)el(box,'small',row.observedName+(row.fileBytes?' · '+(row.fileBytes/1048576).toFixed(1)+' MiB':''));
   if(row.nextCheck>Date.now()/1000&&row.issue)el(box,'small',state.control?.auto===false?'自动检查已暂停':'预计重试 '+when(row.nextCheck));
@@ -1916,8 +1934,29 @@ async function manageSites(){
   for(const site of data.items){
    const line=el(host,'div','','taskRow');
    el(line,'strong',site.host==='mikanani.me'?'蜜柑计划 · '+site.host:site.host);
-   note([site.enabled?'启用中':'已暂停',site.checked&&('检测到 '+site.count+' 条 · '+site.checked),site.ms!=null&&site.ms+' ms'].filter(Boolean).join(' · '),line);
+   note([site.enabled?'启用中':'已暂停',site.checked&&(site.hits==null?'旧版抽样 '+site.count+' 条 · '+site.checked:'试搜命中 '+site.hits+'/3 · 去重磁链 '+site.sampleCount+' 条 · 请求失败 '+site.errors+' 次 · '+site.checked),site.ms!=null&&site.ms+' ms'].filter(Boolean).join(' · '),line);
    const tools=el(line,'div','','tools');
+   if(site.enabled){
+    const output=note('试搜芙莉莲、Frieren、柯南，仅为抽样。测覆盖率将向本站发送在追片名，仅检查同季磁链。',line);
+    let running=false;
+    const coverage=btn(tools,'测订阅覆盖率',async()=>{
+     if(running){running=false;coverage.disabled=true;return}
+     running=true;coverage.textContent='停止检测';
+     let offset=0,hits=0,errors=0,version;
+     try{
+      do{
+       output.textContent='正在检测，已查 '+offset+' 部';
+       const report=await invoke('sites',{op:'coverage',host:site.host,offset,version});
+       if(!report||report.offset==null){output.textContent='检测中断，请重试';break}
+       hits+=report.hits;errors+=report.errors;version=report.version;
+       if(report.offset<=offset&&report.total>offset){output.textContent='检测未推进，请重试';break}
+       offset=report.offset;
+       output.textContent=(offset<report.total?'已查 '+offset+'/'+report.total+' 部 · ':'订阅覆盖 '+hits+'/'+report.total+' · ')+'命中 '+hits+' 部 · 未命中 '+(offset-hits-errors)+' 部 · 失败 '+errors+' 部';
+       if(offset>=report.total)break
+      }while(running&&body.contains(line))
+     }finally{running=false;coverage.disabled=false;coverage.textContent='测订阅覆盖率'}
+    })
+   }
    if(site.resume_at>Date.now()/1000)note('连续失败，后台暂缓至 '+when(site.resume_at)+'。可立即检测。',line);
    if(site!==data.items[0])btn(tools,'优先使用',e=>change('first',e.currentTarget,{host:site.host}));
    for(const [op,label] of [['test','重新检测'],['toggle',site.enabled?'暂停站点':'启用站点'],['remove','移除站点']]){
@@ -2096,6 +2135,9 @@ function render(s){
  if(logs==='wall'&&s.orphanCount)btn(overview,'清理无来源番剧 · '+s.orphanCount,()=>deleteShows({kind:'orphans'}));
  if(s.counts&&logs==='wall'&&s.totalShows){
 
+  const phases=s.tasks?.counts||{};
+  const sum=names=>names.reduce((n,k)=>n+(phases[k]||0),0);
+  if(s.counts.needed!=null)el(overview,'span',(s.counts.uncertain?'已核实待补 '+s.counts.needed+' 集 · '+s.counts.uncertain+' 部库存待核对':'实际待补 '+s.counts.needed+' 集')+' · 115 下载/排队 '+sum(['下载中','网盘排队中','已提交待查询'])+' · 待改名/移交 '+sum(['已下载','待改名','待移交'])+' · 整理中 '+sum(['已移交','等待整理'])+' · 等待库存 '+sum(['已整理，待核实']),'muted');
   if(s.todayCount)btn(overview,'今日发现更新 '+s.todayCount+' 集',()=>wallPage(0,'today'));
   if(s.counts.gaps)btn(overview,s.counts.gaps+' 部可补集',()=>wallPage(0,'gaps'));
   if(s.counts.issues)btn(overview,s.counts.issues+' 部需要处理',()=>wallPage(0,'issues'));

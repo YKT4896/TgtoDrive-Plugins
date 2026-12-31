@@ -144,10 +144,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.19", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.20", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.19 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.20 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -1128,6 +1128,9 @@ def execute(params, context, state):
     ledger=reconcile.tasks(context)
     failed_tasks={jid:t for jid,t in ledger.items() if t["phase"] in reconcile.FAILED}
     cfg["_inflight"],cfg["_waiting"]=reconcile.reservations(ledger,shows)
+    cfg["_retained"]=reconcile.stopped(context,shows)
+    cfg["_waiting"].update(cfg["_retained"])
+    cfg["_inflight"].update(cfg["_retained"])
     cfg["_failed"]=failed_tasks
     failed_eps={reconcile.position(t,shows) for t in failed_tasks.values()}
     strategies,file_delay=follow.organize_settings(media_get(cfg,3)) if active else ({},2)
@@ -1204,6 +1207,7 @@ def execute(params, context, state):
         busy=reconcile.recover_deleted(db,shows,ledger,eligible_gap) if recover else set()
         removed={k for k, in db.execute("SELECT id FROM dedup")}
         legacy={k for k, in db.execute("SELECT id FROM dedup WHERE sid IS NULL")} if recover else set()
+        legacy.difference_update(reconcile.locks(db))
         history_blocks={(shows.get(k,{}).get("alias",k),n,d) for k,n,d in db.execute("SELECT sid,ep,disk FROM dedup WHERE sid IS NOT NULL")}
         done, blocked = series.submitted(db,shows)
         by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
@@ -1499,6 +1503,9 @@ def execute(params, context, state):
                                 db.execute("DELETE FROM dedup WHERE id=?",(jid,))
                                 legacy.remove(jid)
                                 removed.discard(jid)
+                            if episode in cfg["_retained"]:
+                                log(title,"已停止跟踪，保留本集防重")
+                                continue
                             if jid in removed:
                                 log(title,"历史去重 · 已删除记录，等待库存确认缺集")
                                 continue
@@ -1674,12 +1681,15 @@ def execute(params, context, state):
                     if not single: state["continue_queue"]=True
                     break
                 provider=task[1]["provider"]
-                parsed=series.parse(title) if cfg["smart"] or category in ("fill","manual","pick") else None
+                smart=cfg["smart"] or category in ("fill","manual","pick")
+                parsed=series.parse(title) if cfg["_retained"] or smart else None
+                if parsed and not smart and (shows.get(parsed[0],{}).get("alias",parsed[0]),parsed[3]) not in cfg["_retained"]:
+                    parsed=None
                 if parsed:
                     sid,_,_,ep=parsed
                     sid=shows.get(sid,{}).get("alias",sid)
                     sent,holds=by_disk.get(provider,({},set()))
-                    if (provider=="115" and (sid,ep) in cfg["_inflight"]) or (provider,sid,ep) in attempted or (ep in sent.get(sid,set()) and not upgraded) or (sid,ep) in holds:
+                    if (sid,ep) in cfg["_retained"] or (provider=="115" and (sid,ep) in cfg["_inflight"]) or (provider,sid,ep) in attempted or (ep in sent.get(sid,set()) and not upgraded) or (sid,ep) in holds:
                         with db:
                             db.execute("UPDATE jobs SET status='absent',link='' WHERE id=?", (jid,))
                         log(title,"提交结果待核对" if (sid,ep) in holds else "同一网盘本集已受理")
@@ -2069,17 +2079,50 @@ def site_action(payload,state,params,context):
             paths=[sites[host]["path"]]
         proxy=checked_proxy(params)
         deadline=time.monotonic()+9
+        samples={}
         def get(url):
+            if url in samples:return samples[url]
             left=deadline-time.monotonic()
             if left<0.4:raise RuntimeError("检测超时")
             if host==animehub.MIKAN:
                 raw=public_mikan("/RSS/Classic",dict(params,_site_deadline=deadline))
             else:raw=request(url,proxy,timeout=min(left,2.5))
-            return list(entries(raw,True))
+            samples[url]=list(entries(raw,True))
+            return samples[url]
         start=time.monotonic()
         path,count=animehub.probe(host,paths,get)
-        sites[host]=dict(host=host,path=path,enabled=sites.get(host,{}).get("enabled",True),
+        # 复用识别时的响应，按磁链去重。蜜柑另外验证片名检索。
+        digests=set()
+        hits=errors=0
+        for word in ("芙莉莲","Frieren","柯南"):
+            try:
+                if host==animehub.MIKAN:
+                    left=deadline-time.monotonic()
+                    if left<0.5:raise RuntimeError("检测超时")
+                    raw=public_mikan("/RSS/Search?searchstr="+quote(word),dict(params,_site_deadline=deadline))
+                    rows=entries(raw,True)
+                else:rows=get("https://"+host+path.replace("{keyword}",quote(word)))
+                found={k for _,links,_ in rows for k,v in links.items() if v[0]=="磁力"}
+                hits+=bool(found)
+                digests.update(found)
+            except follow.ERRORS+(OSError,):errors+=1
+        sites[host]=dict(host=host,path=path,hits=hits,errors=errors,sampleCount=len(digests),enabled=sites.get(host,{}).get("enabled",True),
                          checked=stamp(),count=count,ms=round((time.monotonic()-start)*1000))
+    elif op=="coverage":
+        if host not in sites or not sites[host].get("enabled"):raise ValueError("请先启用站点")
+        shows=[x for x in state.get("series",{}).values() if x.get("name") and not any(x.get(k) for k in ("stop","alias","unfollowed","archived","source_off"))]
+        offset=max(0,int(payload.get("offset",0)))
+        fingerprint=uid(json.dumps([(x["name"],x.get("season")) for x in shows]))
+        if offset and fingerprint!=payload.get("version"):raise ValueError("订阅已变化，请重新检测")
+        deadline=time.monotonic()+7
+        def check(show):
+            _,rows,_,_=site_results({host:sites[host]},show,dict(params),deadline)[0]
+            if rows is None:return "error"
+            direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
+            return "hit" if any((direct or match_title(title,show)) and any(v[0]=="磁力" for v in links.values()) for title,links,_ in rows) else "empty"
+        sample=shows[offset:offset+2]
+        results=animehub.parallel(check,sample,2)
+        return dict(total=len(shows),offset=offset+len(sample),hits=results.count("hit"),errors=results.count("error"),version=fingerprint)
     elif op=="first":sites={host:sites[host],**sites}
     elif op=="toggle":
         sites[host]["enabled"]=not sites[host]["enabled"]
@@ -2119,8 +2162,34 @@ def site_action(payload,state,params,context):
     return result
 
 
+def match_title(title,show):
+    parsed=series.parse(clean(title))
+    if not parsed or parsed[2]!=show.get("season",1):return False
+    names=[show["name"],show.get("official"),show.get("original"),*show.get("mikan_aliases",[])]
+    for name in names:
+        if not name:continue
+        part=series.parse(name+" - 01")
+        if part and part[2]==parsed[2] and series.norm(part[1])==series.norm(parsed[1]):return True
+    return False
+
+
+def next_feed(raw,url):
+    # 只接受同一搜索路径、同一查询条件的相邻数字页，拒绝跨站和额外参数。
+    from urllib.parse import urljoin
+    base=urlsplit(url)
+    for node in ET.fromstring(raw).iter():
+        if node.tag.split("}")[-1]!="link" or node.get("rel")!="next" or not node.get("href"):continue
+        dest=urlsplit(urljoin(url,node.get("href")))
+        if (dest.scheme,dest.netloc,dest.path)!=(base.scheme,base.netloc,base.path):continue
+        a,b=[parse_qs(u.query,keep_blank_values=True) for u in (base,dest)]
+        for key in ("page","p"):
+            old=a.get(key,["1"])
+            if len(old)==1 and re.fullmatch("[0-9]{1,5}",old[0]) and b==dict(a,**{key:[str(int(old[0])+1)]}):
+                return dest.geturl()
+
+
 def site_key(site,show):
-    return (animehub.search_url(site,show),show.get("name"),show.get("original"),show.get("official"))
+    return (animehub.search_url(site,show),show.get("name"),show.get("original"),show.get("official"),tuple(show.get("mikan_aliases",[])),show.get("season"))
 
 
 def prefetch_sites(batch,state,cfg,deadline):
@@ -2159,17 +2228,37 @@ def site_results(sites,show,cfg,deadline,only=""):
                 if host==animehub.MIKAN:
                     return public_mikan(url.removeprefix(mikan.ROOT),dict(cfg,_site_deadline=deadline))
                 return request(url,proxy,timeout=min(left,3))
-            _,rows=search_entries(cfg,url,fetch,dates,sizes)
-            if "page=rss" in site["path"] and show.get("original") and show["original"]!=show["name"]:
-                left=deadline-time.monotonic()
-                if left>0.5:
+            raw,rows=search_entries(cfg,url,fetch,dates,sizes)
+            direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
+            if not direct and host!=animehub.MIKAN:
+                for _ in range(2):
+                    left=deadline-time.monotonic()
+                    if left<0.6:break
                     try:
-                        alt=animehub.search_url(site,dict(show,original=""))
-                        _,more=search_entries(cfg,alt,lambda:request(alt,proxy,timeout=min(left,2)),dates,sizes)
+                        url=next_feed(raw,url)
+                        if not url:break
+                        raw,more=search_entries(cfg,url,lambda:request(url,proxy,timeout=min(left,3)),dates,sizes)
                         rows.extend(more)
-                    except follow.ERRORS:pass
+                    except follow.ERRORS+(OSError,ET.ParseError):break
+            dual="page=rss" in site["path"] and show.get("original") and show["original"]!=show["name"]
+            if not direct and (dual or not any(match_title(t,show) and any(v[0]=="磁力" for v in links.values()) for t,links,_ in rows)):
+                # 无同季命中时最多再试两个已有译名或原名。
+                tried={animehub.search_url(site,show)}
+                for word in [show.get("name"),show.get("original"),*show.get("mikan_aliases",[])]:
+                    if not word:continue
+                    alt=animehub.search_url(site,dict(name=word))
+                    if alt in tried:continue
+                    left=deadline-time.monotonic()
+                    if len(tried)>=3 or left<0.6:break
+                    tried.add(alt)
+                    try:
+                        url=alt
+                        _,more=search_entries(cfg,url,fetch,dates,sizes)
+                        rows.extend(more)
+                        if any(match_title(t,show) for t,_,_ in more):break
+                    except follow.ERRORS+(OSError,):pass
             return host,rows,dates,sizes
-        except follow.ERRORS:
+        except follow.ERRORS+(OSError,):
             return host,None,{},{}
     jobs=[s for s in sites.values() if s["enabled"] and (not only or s["host"]==only)]
     return [search(jobs[0])] if len(jobs)==1 else animehub.parallel(search,jobs)
@@ -2201,10 +2290,6 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
             _,rows=search_entries(cfg,url,lambda:request(url,checked_proxy(cfg),timeout=min(3,left)),ds,sz)
             results.append(("单番 RSS",rows,ds,sz))
         except follow.ERRORS:results.append(("单番 RSS",None,{},{}))
-    names=set()
-    for name in [show["name"],show.get("official",""),*show.get("mikan_aliases",[])]:
-        part=series.parse(name+" - 01")
-        if part and part[2]==show["season"]:names.add(series.norm(part[1]))
     items=[]
     seen=set()
     failures=[]
@@ -2221,10 +2306,7 @@ def read_independent(source,show,cfg,state,deadline,log,dates,sizes):
         known.add(site_id)
         direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
         for title,links,identity in rows:
-            if not direct:
-                parsed=series.parse(clean(title))
-                if not parsed or parsed[2]!=show["season"] or series.norm(parsed[1]) not in names:
-                    continue
+            if not direct and not match_title(title,show):continue
             fresh={k:v for k,v in links.items() if k not in seen and (direct or v[0]=="磁力")}
             if not fresh:continue
             seen.update(fresh)
@@ -2800,6 +2882,21 @@ def check_due(completed,show,hours):
     return when
 
 
+def waiting_stock(context,state,now):
+    # 每小时最多优先复核一批已整理的季，不触发 TTD 全库重扫。
+    if now-state.get("handoff_stock_at",0)<3600:return []
+    shows=state.get("series",{})
+    matches=[]
+    for task in reconcile.tasks(context,phase="已入库").values():
+        if not task.get("events"):continue
+        sid,ep=reconcile.position(task,shows)
+        x=shows.get(sid)
+        if not x or x.get("stop") or x.get("unfollowed"):continue
+        if now-task["events"][-1][0]<3600 or (follow.verified(x) and ep in x.get("inventory",[])):continue
+        matches.append(sid)
+    return sorted(set(matches),key=lambda sid:(shows[sid].get("inventory_time",0),sid))[:5]
+
+
 def run_cycle(params,context):
     if params.get("_only") or params.get("diagnose"):
         return full_run(params,context)
@@ -2861,9 +2958,20 @@ def run_cycle(params,context):
     queue=list(dict.fromkeys(queue+due))
     scan=not all_paused and (queue or (fresh and not feeds) or state.get("continue_queue"))
     maintenance=state.get("last_work")!="handoff" or not scan
-    if (not scan or not feeds) and p.get("inventory",True) and connected(p) and state.get("series") and (state.get("stock_requested") or now>=state.get("stock_due",0) or now>=state.get("comparison",{}).get("due",float("inf"))):
+    inventory=p.get("inventory",True) and connected(p) and state.get("series")
+    priority=[]
+    if inventory and now-state.get("handoff_probe_at",0)>=300 and not state.get("inventory_cache",{}).get("pending") and (Path(context["data_dir"])/"handoff.sqlite3").exists():
+        priority=waiting_stock(context,state,now)
+        if not priority:state["handoff_probe_at"]=now
+    stock_due=priority or state.get("stock_requested") or now>=state.get("stock_due",0) or now>=state.get("comparison",{}).get("due",float("inf"))
+    # 持续有订阅与移交时也给库存留出轮次，库存失败不能连续挤占其他工作。
+    stock_turn=(state.get("last_work")!="inventory" or now-state.get("stock_checked",0)>=300) and (not scan or not feeds or
+        (state.get("last_work")=="scan" and now-state.get("stock_checked",0)>=300))
+    if inventory and stock_due and stock_turn:
         before={k:follow.missing(x) for k,x in state["series"].items()}
-        state["stock"]=check_inventory(media_get(p,3),state,time.monotonic()+5)
+        for sid in priority:state["series"][sid].pop("stock_generation",None)
+        if priority:state["handoff_stock_at"]=now
+        state["stock"]=check_inventory(media_get(p,3),state,time.monotonic()+5,priority=priority)
         state["last_work"]="inventory"
         with closing(catalog(context)) as db:
             refs=linked_feeds(state,p,db)
@@ -3102,7 +3210,8 @@ def dashboard(params, state, context, page=0, query="", mode=None):
                   if "summaryMissing" in x or (x["verified"] and x.get("stock_reason")!="缺号字段待核实")]
     stockReport=dict(known=len(known_counts),verified=sum(bool(x["verified"]) for x in items),complete=sum(bool(x["verified"] and x["complete"]) for x in items),
                      gaps=sum(known_counts),unknown=sum(not x["verified"] for x in items))
-    counts=dict(all=sum(not x.get("archived") for x in items),live=sum(not x["stopped"] and not x.get("ended") for x in items),
+    tracking=[x for x in items if not x["stopped"] and not x.get("archived")]
+    counts=dict(needed=sum(len(x["gaps"]) for x in tracking),uncertain=sum(x["stockRequired"] and not x["verified"] for x in tracking),all=sum(not x.get("archived") for x in items),live=sum(not x["stopped"] and not x.get("ended") for x in items),
                 gaps=sum(bool(x["available"]) and not x["stopped"] for x in items),
                 paused=sum(bool(x["stopped"] or x.get("ended")) for x in items),
                 issues=sum(bool(x.get("issues") or x.get("pending_check") or x.get("stale") or x.get("rangeHold") or x.get("ambiguous")) for x in items))
@@ -4312,6 +4421,7 @@ def wall(state,params,context,known=None):
                     queued.setdefault(key,set()).add(parsed[3])
     index=resource_index(state,params,context)
     if known is None:known=reconcile.tasks(context)
+    retained=reconcile.stopped(context,state.get("series",{}))
     verified=reconcile.index(context,state.get("series",{}),known)
     issues={}
     _,ongoing=reconcile.reservations(known,state.get("series",{}))
@@ -4424,7 +4534,10 @@ def wall(state,params,context,known=None):
             progress["gaps"]=sorted(follow.missing(show)-waiting-set(show.get("ignored",[]))-set(progress["confirmed"]))
             for disk in progress["disk_gaps"]:
                 progress["disk_gaps"][disk]=list(progress["gaps"])
-        busy=set(progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"]+progress["queuedEpisodes"])
+        progress["retainedEpisodes"]=sorted(n for sid,n in retained if sid==k)
+        for disk,gaps in progress["disk_gaps"].items():
+            progress["disk_gaps"][disk]=[n for n in gaps if n not in progress["retainedEpisodes"]]
+        busy=set(progress["retainedEpisodes"]+progress["processing"]+progress["downloaded"]+progress["pending_check"]+progress["organized"]+progress["queuedEpisodes"])
         progress["gaps"]=[n for n in progress["gaps"] if n not in busy and not future_episode(show,n) and allowed_episode(show,n)]
         rows=index.get(k,{})
         found={v["ep"] for v in rows.values()} if rows else visible.get(k,set())

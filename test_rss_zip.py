@@ -147,7 +147,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.19")
+        self.assertEqual(manifest["version"],"0.1.20")
         self.assertEqual(manifest["heartbeat"]["cron"],"* * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):
@@ -516,7 +516,7 @@ class Test(unittest.TestCase):
             return self.srv.feed if "Frieren" in url or "keyword=" in url and not "%E8%8A%99" in url else b"<rss><channel/></rss>"
         with patch.object(m,"request",side_effect=request),patch.object(m,"public_mikan",return_value=self.srv.feed):
             self.act("sites",op="add",url="example.org/rss.xml?keyword=foo")
-            self.assertEqual(len(hits),2)
+            self.assertEqual(len(hits),3)
             self.assertEqual(self.act("sites",op="search",query="星海")["count"],1)
             self.assertEqual(self.act("scan",id=self.key)["cards"][0]["count"],1)
             self.assertEqual(self.act("sites",op="test",host="example.org")["items"][1]["count"],1)

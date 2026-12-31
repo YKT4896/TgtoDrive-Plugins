@@ -161,7 +161,7 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
     return changed
 
 
-def tasks(context,ids=None):
+def tasks(context,ids=None,phase=None):
     if not (Path(context["data_dir"])/"handoff.sqlite3").exists():
         return {}
     with closing(staging.database(context)) as db:
@@ -169,6 +169,8 @@ def tasks(context,ids=None):
             if not ids:return {}
             marks=",".join("?" for _ in ids)
             rows=db.execute(f"SELECT id,body FROM handoff WHERE id IN ({marks})",tuple(ids))
+        elif phase:
+            rows=db.execute("SELECT id,body FROM handoff WHERE phase=?",(phase,))
         else:
             rows=db.execute("SELECT id,body FROM handoff ORDER BY updated DESC")
         return {key:json.loads(body) for key,body in rows}
@@ -236,6 +238,12 @@ def display_phase(t,shows):
     return t["phase"]
 
 
+def elapsed(task):
+    events=task.get("events",[])
+    since=max(events[-1][0] if events else 0,task.get("progressAt") or 0)
+    return max(0,int(time.time()-since)) if since else 0
+
+
 def overview(known,shows):
     counts={}
     rows=[]
@@ -244,8 +252,11 @@ def overview(known,shows):
         phase=display_phase(t,shows)
         if phase in FAILED and position(t,shows) in active:phase="已换源"
         counts[phase]=counts.get(phase,0)+1
-        if phase not in ("已归档","已换源","已忽略") and t.get("note") and len(rows)<10:
-            rows.append([t["stem"],phase,t["note"],t.get("sid",""),t["ep"]])
+        note=t.get("note")
+        if phase not in TERMINAL|{"已入库"} and elapsed(t)>=21600:
+            note="超过 6 小时未推进，请核对"+(" · "+note if note else "")
+        if phase not in ("已归档","已换源","已忽略") and note and len(rows)<10:
+            rows.append([t["stem"],phase,note,t.get("sid",""),t["ep"]])
     return dict(counts=counts,rows=rows)
 
 
@@ -265,14 +276,19 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         ignored=ep in shows.get(sid,{}).get("ignored",[])
         rows.append(dict(id=t["id"],title=t["stem"],original=list(t.get("original",{}).values())[:5],phase=phase,note=t.get("note",""),
                          files=list(t.get("names",{}).values())[:5],events=t.get("events",[]),checkable=t["phase"] in ARCHIVE|staging.DOWNLOAD,ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
-                         lastChecked=t.get("lastChecked"),observedName=t.get("observedName"),fileBytes=t.get("fileBytes"),
+                         progressAt=t.get("progressAt"),probeNote=t.get("probeNote"),lastChecked=t.get("lastChecked"),observedName=t.get("observedName"),fileBytes=t.get("fileBytes"),
                          evidence=t.get("verifiedBy"),nextCheck=t.get("next_check" if t["phase"] in ARCHIVE else "retry_after",0) if t["phase"] not in TERMINAL else 0,
                          issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
+    if category=="retained":rows=[]
     if jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone():
                 providers=dict(db.execute("SELECT id,provider FROM job_targets"))
-            for jid,title,status in db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold','failed','queue') ORDER BY rowid DESC"):
+            if category=="retained":
+                rows=[dict(id=key,sid=shows.get(k,{}).get("alias",k),ep=ep,title=title,phase="已停止跟踪",issue=False,ignored=False)
+                      for key,(k,ep,title) in locks(db).items()]
+            jobs=db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold','failed','queue') ORDER BY rowid DESC") if category!="retained" and db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() else ()
+            for jid,title,status in jobs:
                 if jid in known:
                     continue
                 p=series.parse(title)
@@ -284,6 +300,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
                     phase="库存已确认"
                 rows.append(dict(id=jid,title=title,phase=phase,sid=sid,ep=ep,ignored=ep in inv.get("ignored",[]),
                         issue=status in ("hold","failed"),note="TTD 直转，无法跟踪具体文件" if phase=="已受理" else ""))
+    if category=="retained":category=None
     for r in rows:
         r["drive"]="115" if r["id"] in known else providers.get(r["id"],r["id"].split(":")[-1])
         if r["drive"] not in ("115","123","guangya"):r["drive"]=""
@@ -295,11 +312,13 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     hidden=set(state.get("hidden_jobs",[]))
     for r in rows:
         r["done"]=not r["issue"] and r["phase"] in ("已入库","库存已确认","已换源","已归档")
-        r["hidden"]=r["done"] and r["id"] in hidden
+        r["hidden"]=r["id"] in hidden and r["phase"]!="已停止跟踪"
         r["orphan"]=r["sid"] not in shows
         r["name"]=shows.get(r["sid"],{}).get("name","")
-        events=r.get("events",[])
-        r["stalled"]=bool(events and not r["done"] and time.time()-events[-1][0]>86400)
+        limit=600 if r["phase"] in ("已下载","待改名","改名待核对","待移交","移交待核对") else 3600 if r["phase"]=="已整理，待核实" else 1800
+        age=r["waitingSeconds"]=0 if r["done"] else elapsed(r)
+        r["stalled"]=age>=limit
+        if age>=21600:r["issue"]=True
     rows=[r for r in rows if r["hidden"]==(category=="hidden")]
     rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
     phases={"queue":{"待提交"},"rename":{"已下载","待改名","改名待核对"},"handoff":{"待移交","移交待核对"},
@@ -335,17 +354,29 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     return dict(rows=rows[offset:offset+limit],count=len(rows),issues=bad,offset=offset)
 
 
+def locks(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='stopped_jobs'").fetchone():return {}
+    return {key:(sid,ep,title) for key,sid,ep,title in db.execute("SELECT * FROM stopped_jobs")}
+
+
+def stopped(context,shows):
+    if not jobs_path(context).exists():return set()
+    with closing(sqlite3.connect(jobs_path(context))) as db:
+        return {(shows.get(k,{}).get("alias",k),ep) for k,ep,_ in locks(db).values() if k and ep}
+
+
 def recover_deleted(db,shows,ledger,eligible):
     """旧版清理记录只在同期库存明确缺集、没有其他任务时解除。"""
     busy={position(t,shows) for t in ledger.values() if t["phase"] not in TERMINAL}
     for title, in db.execute("SELECT title FROM jobs WHERE status IN ('hold','done','queue')"):
         part=series.parse(title)
         if part:busy.add((shows.get(part[0],{}).get("alias",part[0]),part[3]))
+    retained=locks(db)
     recovered=[]
     gaps={}
     for jid,sid,ep in db.execute("SELECT id,sid,ep FROM dedup WHERE sid IS NOT NULL"):
         sid=shows.get(sid,{}).get("alias",sid)
-        if not sid or sid not in shows or (sid,ep) in busy:continue
+        if jid in retained or not sid or sid not in shows or (sid,ep) in busy:continue
         x=shows[sid]
         if sid not in gaps:
             gaps[sid]=follow.missing(x)-set(x.get("ignored",[]))-set(x.get("owned",[]))
@@ -357,14 +388,16 @@ def recover_deleted(db,shows,ledger,eligible):
 
 
 def delete_records(context,state,payload):
-    """本地双库同一事务，保留去重标识。未完成的移交须明确停止跟踪。"""
+    """双库事务。旧页面按原保护策略，新页面将删除选择绑定到确认令牌。"""
     import hashlib
     ids=payload.get("ids")
     if not isinstance(ids,list) or not 1<=len(ids)<=500 or any(not isinstance(i,str) or not i for i in ids):
         raise ValueError("请选择 1 至 500 条任务")
     ids=list(dict.fromkeys(ids))
     ledger=Path(context["data_dir"])/"handoff.sqlite3"
-    if not jobs_path(context).exists():raise ValueError("任务已变化，请刷新")
+    mode=payload.get("mode","legacy")
+    if mode not in ("legacy","keep","release"):raise ValueError("未知删除模式")
+    if not ledger.exists() and not jobs_path(context).exists():raise ValueError("任务已变化，请刷新")
     with closing(sqlite3.connect(jobs_path(context),timeout=2)) as db,db:
         if ledger.exists():db.execute("ATTACH DATABASE ? AS stage",(str(ledger),))
         db.execute("BEGIN IMMEDIATE")
@@ -373,22 +406,30 @@ def delete_records(context,state,payload):
         plan=[]
         protected=0
         stopped=0
+        retained=locks(db)
         for key in ids:
             job=db.execute("SELECT status,title,ticket FROM jobs WHERE id=?",(key,)).fetchone() if "jobs" in tables else None
             row=db.execute("SELECT phase,updated,body FROM stage.handoff WHERE id=?",(key,)).fetchone() if staged else None
+            if not job and not row and key in retained and mode=="release":
+                plan.append((key,None,None))
+                continue
             if not job and not row:raise ValueError("任务已变化，请刷新后重选")
-            if row and (row[0] not in TERMINAL|ARCHIVE or row[0]=="移交待核对"):
+            if mode!="legacy":
+                if (row and row[0] not in TERMINAL) or (job and job[0] in ("done","hold")):stopped+=1
+            elif row and (row[0] not in TERMINAL|ARCHIVE or row[0]=="移交待核对"):
                 # 下载尚未结束时不能丢掉文件跟踪。异常移交允许显式解除。
                 if row[0] not in ("待移交","移交待核对","改名待核对","待改名") or not json.loads(row[2]).get("note"):
                     protected+=1
                     continue
                 stopped+=1
             plan.append((key,job,row))
-        token=hashlib.sha256(json.dumps([ids,plan,protected]).encode()).hexdigest()
+        token=hashlib.sha256(json.dumps([ids,plan,protected,mode,[retained.get(k) for k in ids]]).encode()).hexdigest()
         if payload.get("confirmed") is not True:
             return dict(token=token,count=len(plan),protected=protected,stopped=stopped)
         if token!=payload.get("token"):raise ValueError("任务状态已变化，请重新预览")
-        if stopped and payload.get("stopTracking") is not True:raise ValueError("请确认停止跟踪异常移交")
+        if stopped and payload.get("stopTracking") is not True:raise ValueError("请确认停止跟踪所选任务")
+        if mode=="release" and payload.get("allowRetry") is not True:raise ValueError("请先核实网盘并确认允许重新下载")
+        db.execute("CREATE TABLE IF NOT EXISTS stopped_jobs(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,title TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS dedup(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,disk TEXT)")
         shows=state.get("series",{})
         for key,job,row in plan:
@@ -401,8 +442,12 @@ def delete_records(context,state,payload):
             if "job_targets" in tables:
                 dest=db.execute("SELECT provider FROM job_targets WHERE id=?",(key,)).fetchone()
                 if dest:disk=dest[0]
-            # 未提交或明确失败的记录没有在途风险，删除后可重新选源。
-            if (not job or job[0] in ("done","hold")) and task.get("phase") not in FAILED:
+            # 新页面明确决定保留或解除。旧页面仅保留已受理且未失败的标记。
+            if mode=="release":
+                db.execute("DELETE FROM stopped_jobs WHERE id=?",(key,))
+            if mode=="keep":
+                db.execute("INSERT OR REPLACE INTO stopped_jobs VALUES(?,?,?,?)",(key,sid,ep,task.get("stem") or (job[1] if job else key)))
+            if mode=="keep" or (mode=="legacy" and (not job or job[0] in ("done","hold")) and task.get("phase") not in FAILED):
                 db.execute("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)",(key,sid,ep,disk))
             else:
                 db.execute("DELETE FROM dedup WHERE id=?",(key,))
@@ -417,11 +462,11 @@ def delete_records(context,state,payload):
 def manage(context,state,ids,op,confirmed,partial=False,wake=None):
     if op in ("hide","unhide"):
         if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
-            raise ValueError("请选择已完成的记录")
+            raise ValueError("请选择任务记录")
         hidden=set(state.get("hidden_jobs",[]))
         if op=="hide":
-            allowed=page(context,state,category="done",all_ids=True)
-            if set(ids)-allowed:raise ValueError("完成状态已变化，请刷新")
+            allowed=page(context,state,all_ids=True)
+            if set(ids)-allowed:raise ValueError("任务状态已变化，请刷新")
             hidden.update(ids)
         else:hidden.difference_update(ids)
         state["hidden_jobs"]=sorted(hidden)

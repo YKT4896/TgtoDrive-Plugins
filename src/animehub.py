@@ -228,13 +228,13 @@ def site_input(value):
 
 def probe(host, paths, get):
     def attempt(path):
-        for word in ("芙莉莲","Frieren") if host!=MIKAN else ("",):
+        for word in ("芙莉莲","Frieren","柯南") if host!=MIKAN else ("",):
             try:
                 rows = get("https://"+host+path.replace("{keyword}",quote(word)))
                 count = sum(any(k=="磁力" for k,_ in links.values()) for _,links,_ in rows)
                 if count:
                     return path,count
-            except ERRORS:
+            except ERRORS+(OSError,):
                 break
         return None
     for group in (paths[:1],paths[1:]):
