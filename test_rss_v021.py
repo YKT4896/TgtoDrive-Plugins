@@ -270,4 +270,18 @@ class Changes(unittest.TestCase):
             self.assertEqual([x[0] for x in db.execute("SELECT status FROM jobs")],["absent","absent","hold"])
 
 
+    def test_sources_batch(self):
+        sites={k:dict(host=k,enabled=True) for k in ["a.org","b.org"]}
+        urls=["https://a.org/rss","https://b.org/rss"]
+        state=p.load_state(self.ctx)
+        state.update(sites=sites,sources={p.uid(x):dict(url=x,enabled=True) for x in urls})
+        def change(scope,ids,action="order"):
+            return p.site_action(dict(op="batch",scope=scope,ids=ids,action=action),state,{},self.ctx)
+        self.assertEqual(change("site",list(reversed(sites)))["items"][0]["host"],"b.org")
+        change("rss",list(map(p.uid,reversed(urls))))
+        self.assertEqual(p.combined({},state),urls[::-1])
+        self.assertFalse(change("site",["a.org","b.org"],"disable")["items"][0]["enabled"])
+        with self.assertRaises(ValueError):change("site",["a.org"])
+
+
 if __name__=="__main__":unittest.main()

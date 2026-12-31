@@ -2076,7 +2076,8 @@ def ready_source(state,source,params):
 def combined(params, state):
     urls = manual(params) if params.get("rss_enabled",True) else []
     urls.extend(s["url"] for s in state["sources"].values() if s["enabled"] and ready_source(state,s,params))
-    return list(dict.fromkeys(urls))
+    order={k:i for i,k in enumerate(state.get("rssOrder",[]))}
+    return sorted(dict.fromkeys(urls),key=lambda url:-1 if state["sources"].get(uid(url),{}).get("mid") else order.get(uid(url),1000))
 
 
 def search_resources(query, params, context):
@@ -2176,16 +2177,50 @@ def hub_sites(state):
     return {k:v for k,v in state.get("sites",{}).items() if k!=animehub.MIKAN or v.get("checked") or v.get("explicit") or not v.get("enabled")}
 
 
+def rss_sources(state,params):
+    urls={uid(url):url for url in manual(params)}
+    for k,x in state["sources"].items():
+        if not x.get("mid"):urls.setdefault(k,x["url"])
+    return {k:urls[k] for k in dict.fromkeys(state.get("rssOrder",[])+list(urls)) if k in urls}
+
+
 def site_action(payload,state,params,context):
     sites=hub_sites(state)
     op=payload.get("op","list")
     host=payload.get("host","")
     if op in ("toggle","remove","test","first") and host not in sites:
         raise ValueError("站点已变更")
-    if op in ("add","test"):
+    rss=rss_sources(state,params)
+    if op=="batch":
+        scope=payload.get("scope")
+        mapping=sites if scope=="site" else rss
+        ids=payload.get("ids")
+        if scope not in ("site","rss") or not isinstance(ids,list) or not ids or any(not isinstance(k,str) or k not in mapping for k in ids) or len(set(ids))!=len(ids):
+            raise ValueError("请选择有效来源")
+        action=payload.get("action")
+        if action=="order":
+            if set(ids)!=set(mapping):raise ValueError("列表已变化，请刷新")
+            if scope=="site":sites={k:sites[k] for k in ids}
+            else:state["rssOrder"]=ids
+        elif action in ("enable","disable","remove"):
+            if scope=="rss" and any(rss[k] in manual(params) for k in ids):raise ValueError("本体配置的 RSS 请在插件设置修改")
+            if action=="remove" and payload.get("confirmed") is not True:raise ValueError("请确认移除")
+            if action=="remove" and scope=="rss":
+                with closing(catalog(context)) as db,db:
+                    for k in ids:drop_feed(state,db,k)
+            else:
+                for k in ids:
+                    if action=="remove":del sites[k]
+                    else:
+                        x=(sites if scope=="site" else state["sources"])[k]
+                        x["enabled"]=action=="enable"
+                        if scope=="site":x["explicit"]=True
+        else:raise ValueError("未知操作")
+    elif op in ("add","test"):
         host,paths=animehub.site_input(payload.get("url","") if op=="add" else host)
-        if host not in sites and len(sites)>=8:
-            raise ValueError("最多启用 8 个搜索站点")
+        if op=="add" and payload.get("unique") and host in sites:return dict(duplicate=True)
+        if host not in sites and len(sites)>=30:
+            raise ValueError("最多保存 30 个搜索站点")
         if op=="test":
             paths=[sites[host]["path"]]
         proxy=checked_proxy(params)
@@ -2267,8 +2302,11 @@ def site_action(payload,state,params,context):
     if op!="list":
         state["sites"]=sites
         save_state(state,context)
-    result=dict(items=list(sites.values()),preset=state.get("preset",""))
-    if payload.get("refresh") and op in ("add","toggle","remove","first","preset"):
+    rss=rss_sources(state,params)
+    result=dict(items=list(sites.values()),preset=state.get("preset",""),strategy=state.get("strategyMode","ordered"),
+                rss=[dict(id=k,name=(urlsplit(url).hostname or "RSS")+" · "+k[:5],locked=url in manual(params),
+                          enabled=url in manual(params) or state["sources"][k]["enabled"]) for k,url in rss.items()])
+    if payload.get("refresh") and op in ("batch","add","toggle","remove","first","preset"):
         result["view"]=dashboard(effective(context["params"],context,state),state,context,int(payload.get("page",0)),str(payload.get("wallQuery",""))[:100],payload.get("mode","all"))
     return result
 

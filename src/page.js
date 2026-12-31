@@ -2030,24 +2030,87 @@ $('sort').onchange=()=>viewSettings(false);
 $('density').onclick=()=>viewSettings(true);
 $('undo').onclick=e=>update('workspace',{op:'undo'},e);
 async function manageSites(){
- showPanel('资源站');
+ showPanel('资源管理');
  const host=el(body,'div');
  const data=await invoke('sites',{op:'list'});
  if(!data||!body.contains(host))return;
  function draw(data){
   host.replaceChildren();
-  note('只需粘贴官网或站内链接。识别时会试搜公开片名，追番时会把片名发给已启用的站点。个人 RSS 请走备用入口。',host);
-  const url=input('资源站官网','','text',host);
-  url.placeholder='例如 https://mikanani.me';
+  const imports=el(host,'details');el(imports,'summary','批量导入');
+  const mode=choice(imports,'来源类型',[['auto','自动识别'],['site','资源站'],['rss','备用 RSS']]);
+  const urls=el(imports,'textarea');urls.rows=5;urls.placeholder='每行一个官网或 RSS 地址';urls.setAttribute('aria-label','批量地址');
+  note('只导入可信地址。自动识别常见 RSS 路径，其他订阅请指定类型。',imports);
+  const report=el(imports,'p');let stopped=false;
+  const cancel=btn(imports,'停止导入',()=>{stopped=true});cancel.hidden=true;
+  const submit=btn(imports,'开始导入',async()=>{
+   const lines=[...new Set(urls.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean))];
+   if(!lines.length||lines.length>50){report.textContent='每次请输入 1 至 50 条地址';return}
+   stopped=false;submit.disabled=true;cancel.hidden=false;
+   let ok=0,skip=0,i=0;const failed=[],errors=[];
+   for(const url of lines){
+    if(stopped||!body.contains(host)||!panel.open)break;
+    report.textContent='正在导入 '+(++i)+' / '+lines.length;
+    const rss=mode.value==='rss'||mode.value==='auto'&&/(?:[/.](?:rss|atom|feed|xml)(?:[/?#.]|$)|[?&]page=rss)/i.test(url);
+    try{
+     let r;
+     if(rss){
+      const info=await requestAction('preview',{url});
+      if(info?.key&&!stopped&&body.contains(host)&&panel.open)r=await requestAction('add',{url,key:info.key,name:info.name||'备用 RSS'});
+      else throw Error(info?.problem||'未添加')
+     }else r=await requestAction('sites',{op:'add',url,unique:true});
+     if(!r||r.problem)throw Error(r?.problem||'未添加');
+     if(r.duplicate)skip++;else ok++
+    }catch(err){
+     if(/已经添加/.test(err.message)){skip++;continue}
+     failed.push(url);errors.push('第 '+i+' 行 · '+(/超时/.test(err.message)?'超时':'无法识别或连接，请核对类型及地址'))
+    }
+   }
+   if(!body.contains(host))return;
+   urls.value=failed.concat(lines.slice(i)).join('\n');report.textContent='成功 '+ok+' · 重复 '+skip+' · 失败 '+failed.length+' · 未处理 '+(lines.length-i)+' '+errors.join(' / ');
+   submit.disabled=false;cancel.hidden=true;submit.textContent=urls.value?'重试剩余项':'开始导入';
+   if(ok){$('refresh').click();const latest=await invoke('sites',{op:'list'});if(latest&&body.contains(host)){draw(latest);host.firstChild.replaceWith(imports)}}
+  },'primary');
+  btn(imports,'导出站点顺序',()=>{const field=el(imports,'textarea');field.readOnly=true;field.value=data.items.map(x=>'https://'+x.host).join('\n');field.select()});
   async function change(op,b,params={}){
    const result=await invoke('sites',{op,...params,refresh:true,mode:state.mode,page:state.page,wallQuery:state.query},b);
    if(result?.view)render(result.view)
    if(result&&body.contains(host)){draw(result);TTD.notify(op==='test'?'站点可用':'已更新','success')}
   }
-  btn(host,'识别并添加',e=>change('add',e.currentTarget,{url:url.value.trim()}),'primary');
+  function group(scope,items){
+   const box=el(host,'section'),ids=items.map(x=>x.id||x.host),selected=new Set();
+   el(box,'h3',(scope==='site'?'资源站':'备用 RSS')+' · '+ids.length);
+   const bar=el(box,'div','','tools');
+   const checks=[];
+   btn(bar,'全选',()=>{const on=checks.some(x=>!x.checked);for(const x of checks){x.checked=on;x.onchange()}});
+   for(const [action,text] of [['enable','启用'],['disable','停用'],['remove','移除']]){
+    const b=btn(bar,text,()=>{
+     if(!selected.size)return;
+     if(action==='remove'&&b.dataset.ask!==JSON.stringify([...selected])){b.dataset.ask=JSON.stringify([...selected]);b.textContent='确认移除 '+selected.size+' 项';return}
+     change('batch',b,{action,scope,ids:[...selected],confirmed:true})
+    })
+   }
+   let from;
+   function move(i,to){
+    if(i==null||to<0||to>=ids.length||i===to)return;
+    const order=ids.slice();order.splice(to,0,...order.splice(i,1));change('batch',null,{scope,action:'order',ids:order})
+   }
+   function row(item){
+    const id=item.id||item.host,i=ids.indexOf(id),line=el(box,'div','','taskRow'),tools=el(line,'div','','tools');
+    const check=el(tools,'input');check.type='checkbox';check.setAttribute('aria-label','选择 '+(item.name||id));check.disabled=!!item.locked;
+    if(!item.locked)checks.push(check);
+    check.onchange=()=>check.checked?selected.add(id):selected.delete(id);
+    el(tools,'strong',(i+1)+' · '+(item.name||id));
+    line.draggable=true;line.ondragstart=()=>from=i;line.ondragend=()=>from=null;line.ondragover=e=>e.preventDefault();line.ondrop=e=>{e.preventDefault();move(from,i)};
+    if(i){btn(tools,'置顶',()=>move(i,0));btn(tools,'上移',()=>move(i,i-1))}
+    if(i<ids.length-1)btn(tools,'下移',()=>move(i,i+1));
+    if(scope==='rss')note((item.enabled?'启用':'停用')+(item.locked?' · 本体设置管理':''),line);
+    return line
+   }
+   return {row,selected,bar}
+  }
+  const sites=group('site',data.items);
   for(const site of data.items){
-   const line=el(host,'div','','taskRow');
-   el(line,'strong',site.host==='mikanani.me'?'蜜柑计划 · '+site.host:site.host);
+   const line=sites.row(site);
    note([site.enabled?'启用中':'已暂停',site.checked&&(site.hits==null?'旧版抽样 '+site.count+' 条 · '+site.checked:'试搜命中 '+site.hits+'/3 · 去重磁链 '+site.sampleCount+' 条 · 请求失败 '+site.errors+' 次 · '+site.checked),site.ms!=null&&site.ms+' ms'].filter(Boolean).join(' · '),line);
    const tools=el(line,'div','','tools');
    if(site.enabled){
@@ -2081,6 +2144,8 @@ async function manageSites(){
     })
    }
   }
+  const feeds=group('rss',data.rss||[]);for(const item of data.rss||[])feeds.row(item);
+  btn(feeds.bar,'添加备用 RSS',()=>$('backupFeed').click());
   const active=data.items.filter(x=>x.enabled);
   if(!active.length)note(data.items.length?'所有资源站已暂停，追番名单保留。':'尚未添加资源站，输入官网即可开始。',host);
   const select=choice(host,'搜索范围',[['','全部启用站点'],...active.map(x=>[x.host,x.host])]);
