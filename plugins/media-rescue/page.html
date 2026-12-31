@@ -1,0 +1,22 @@
+<main id="rescue">
+<header><div><small>115 网盘 · 影视整理</small><h2>整理增强</h2></div><button id="settings">连接与设置</button></header>
+<nav><button data-tab="home">任务管理</button><button data-tab="waiting">待确认</button><button data-tab="all">处理记录</button></nav>
+<p id="message" role="status"></p>
+<section id="home"><button hidden id="abandon">停止恢复并暂停自动回送</button>
+<div id="stats"></div>
+<article>
+<header><h3>回送目录</h3><button id="detect">读取 TTD 配置</button></header>
+<p id="detected">留空跟随 TTD 设置。多个扫描来源时，请选择一个回送目录。</p>
+<label for="source">监控目录</label><div class="row"><input id="source" placeholder="跟随未识别目录，或输入 CID" inputmode="numeric"><button id="pickSource">选择目录</button></div>
+<label for="target">回送目录</label><div class="row"><input id="target" placeholder="跟随唯一扫描来源，或输入 CID" inputmode="numeric"><button id="pickTarget">选择目录</button></div>
+<div id="targets" class="row"></div><div id="picker" hidden></div>
+<p>请确认回送目录属于原生扫描来源。手动填写时请使用 115 目录 ID。</p>
+<header><label><input type="checkbox" id="auto"> 自动改名并回送</label><button id="save">保存目录与开关</button></header>
+</article>
+<article><h3 id="plan">本次任务</h3><p id="summary"></p>
+<p>先保存目录。提交后在弹窗中点「运行」，也可等待下一次每小时第 17 分钟自动执行。新提交会替换待执行任务。</p>
+<div class="row"><button id="preview" class="primary">提交预览</button><button id="apply">提交一次回送</button><button id="cancel">取消排队</button></div></article>
+</section>
+<section id="history" hidden><header><h3 id="total"></h3><button id="refresh">刷新</button></header><div id="records"></div>
+<div class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></section>
+</main>

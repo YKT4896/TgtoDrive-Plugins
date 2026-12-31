@@ -1,0 +1,25 @@
+#rescue{max-width:880px;margin:auto;padding:clamp(12px,3vw,32px);font:15px/1.6 system-ui;color:var(--ttd-text);--line:var(--ttd-border,#8885);--accent:var(--ttd-primary,#3572df);overflow-wrap:anywhere}
+#rescue *{box-sizing:border-box}
+header,.row,nav,#stats{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{justify-content:space-between}
+h2,h3,p{margin:4px 0 12px}
+small,p{color:var(--ttd-sub);font-size:14px}
+nav{border-bottom:1px solid var(--line);margin:12px 0 20px;gap:2px}
+nav button{border:0;border-radius:0;border-bottom:3px solid transparent}
+nav button[aria-current=true]{color:var(--accent);border-color:currentColor;font-weight:bold}
+article,#picker,#stats div{padding:16px;border:1px solid var(--line);border-radius:14px;margin:12px 0}
+#stats div{flex:1 1 80px;margin:0}
+strong{display:block;font-size:24px}
+button,input,select{background:var(--ttd-bg);color:inherit;border:1px solid var(--line);border-radius:9px;padding:9px 12px;font:inherit;max-width:100%}
+input:not([type=checkbox]){flex:1;min-width:100px}
+input[type=checkbox]{accent-color:var(--accent)}
+button{cursor:pointer}
+button:hover,button:focus-visible{border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+.primary{background:var(--accent);color:white}
+.row{margin:6px 0 14px}
+#message:not(:empty){border-left:3px solid var(--accent);padding:6px 12px}
+#picker button{margin:3px}
+@media(max-width:480px){button,input,select{font-size:14px;padding:8px}article{padding:12px}#stats div{flex-basis:40%}}
+
+#rescue [hidden]{display:none!important} select option{background:var(--ttd-bg);color:var(--ttd-text)}
