@@ -1,4 +1,4 @@
-"""TgtoDrive 影视补识别 0.0.1"""
+"""TgtoDrive 整理增强 0.0.1"""
 
 import json
 import sqlite3
