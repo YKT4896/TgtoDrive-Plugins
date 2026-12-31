@@ -1,0 +1,668 @@
+{
+  "schema_version": 1,
+  "id": "mikan-rss",
+  "version": "0.1.21",
+  "name": "番剧追更",
+  "timeout": 280,
+  "description": "按季度和播出日订阅番剧，添加资源站官网即可试搜。按偏好选源、核对 TTD 库存并转存，兼容旧 RSS。",
+  "heartbeat": {
+    "cron": "* * * * *"
+  },
+  "sidebar": {
+    "label": "番剧追更",
+    "icon": "📡",
+    "page_html": "page.html",
+    "page_css": "page.css",
+    "page_js": "page.js",
+    "actions": [
+      "delete_shows", "sites", "browse", "show_info", "episode_number", "follow_show", "source_batch", "control", "libraries", "verify_stock", "calendar",
+      "account_off",
+      "status",
+      "preview",
+      "add",
+      "toggle",
+      "remove",
+      "probe",
+      "providers",
+      "connect",
+      "disconnect",
+      "scan",
+      "discover",
+      "submit_scan",
+      "rules",
+      "season",
+      "lookup",
+      "match",
+      "log",
+      "repair",
+      "retry_job",
+      "alias",
+      "wall_page",
+      "posters",
+      "unknown",
+      "batch",
+      "versions",
+      "pick",
+      "proxy_test",
+      "history_check",
+      "stage_on",
+      "stage_off",
+      "stage_default",
+      "stage_poll",
+      "folders",
+      "import_show",
+      "task_list",
+      "workspace",
+      "task_change",
+      "task_check",
+      "stage_verify",
+      "episodes"
+    ],
+    "image_origins": [
+      "https://mikanani.me", "https://lain.bgm.tv"
+    ]
+  },
+  "media_sources": [
+    {
+      "id": "rss",
+      "label": "RSS 订阅",
+      "search": true
+    }
+  ],
+  "inputs": [
+    {
+      "name": "token",
+      "label": "OpenAPI 令牌",
+      "type": "password",
+      "default": "",
+      "help": "从 TTD「实用工具 → OpenAPI」复制，已有连接可留空。管理员可读取，请勿分享。"
+    },
+    {
+      "name": "show_magnets",
+      "label": "在影视探索中显示订阅磁链",
+      "type": "switch",
+      "default": false,
+      "help": "可选。开启并保存后，下次检查会缓存匹配的磁链，供本体按片名搜索。关闭不影响自动转存。"
+    },
+    {
+      "name": "extra_sites",
+      "label": "附加资源站（选填）",
+      "type": "textarea",
+      "default": "",
+      "placeholder": "https://example.org/rss.xml?keyword={keyword}",
+      "help": "每行一个 HTTPS 搜索 RSS，最多两个。启用后会将所追片名发送给这些站点，只合并同名同季的磁链。"
+    },
+    {
+      "name": "rss_enabled",
+      "label": "启用备用 RSS 订阅",
+      "type": "switch",
+      "default": true,
+      "help": "只检查自行填写的 RSS。关闭后保留订阅，不影响资源站。"
+    },
+    {
+      "name": "feeds",
+      "label": "备用 RSS 订阅地址",
+      "type": "textarea",
+      "placeholder": "选填，填写单条 RSS 或 Atom 地址",
+      "help": "在侧栏「订阅番剧」追番即可留空。升级后可清空旧个人订阅地址以停止读取。"
+    },
+    {
+      "name": "include",
+      "label": "标题包含",
+      "type": "textarea",
+      "placeholder": "喵萌奶茶屋+1080P+简日\nLoliHouse+1080P",
+      "help": "同一行用 + 连接必须同时出现的词，多行满足任意一行即可。留空不限。蜜柑首页会监控全站最新，正式运行必须填片名。"
+    },
+    {
+      "name": "exclude",
+      "label": "排除任一关键词",
+      "type": "text",
+      "placeholder": "合集,繁日,720p"
+    },
+    {
+      "name": "shares",
+      "type": "multiselect",
+      "label": "同时接收这些网盘的分享链接",
+      "default": [],
+      "options": [
+        {
+          "label": "115",
+          "value": "115"
+        },
+        {
+          "label": "123",
+          "value": "123"
+        },
+        {
+          "label": "光鸭",
+          "value": "guangya"
+        }
+      ]
+    },
+    {
+      "name": "active",
+      "type": "switch",
+      "label": "自动转存",
+      "default": true,
+      "help": "默认每 6 小时追新，可调整检查间隔。关闭后定时只检查，仍可手动转存一次。"
+    },
+    {
+      "name": "proxy",
+      "label": "订阅代理（通常留空）",
+      "type": "text",
+      "default": "",
+      "help": "留空优先使用 TTD 全局代理，蜜柑还可使用容器环境代理。手动填写容器可达的 http://主机:端口，不带账号密码。保存后到设置 → 记录与诊断 → 测试本体连接。"
+    },
+    {
+      "name": "api_port",
+      "label": "TgtoDrive 内部端口（通常留空）",
+      "type": "text",
+      "placeholder": "12366",
+      "help": "仅在本体连接失败且改过内部端口时填写。使用插件内令牌时，默认连接本机 127.0.0.1:12366。"
+    },
+    {
+      "name": "fill_gaps",
+      "label": "自动补齐缺集",
+      "default": false,
+      "type": "switch",
+      "help": "仅补 TTD 已核实的同季已有集数之间的缺口。没有库存、仅有数量或库存过期时不补。"
+    },
+    {
+      "name": "auto_fill",
+      "label": "补全所有已播集",
+      "default": false,
+      "type": "switch",
+      "help": "默认关闭。开启后也会补首尾缺失的已播集，可能产生大量任务。手动关闭库存核对后按本地记录估算。"
+    },
+    {
+      "name": "upgrade",
+      "label": "自动升级更优版本",
+      "default": false,
+      "type": "switch",
+      "help": "例如同网盘同集从 1080P 升至 4K。只比较插件可确认的版本，最终替换由 TTD 整理策略决定，插件不删除原文件。"
+    },
+    {
+      "name": "auto_stop",
+      "label": "收齐后自动停追",
+      "default": true,
+      "type": "switch",
+      "help": "仅在总集数明确、库存或手动拥有的集数已齐时停追。"
+    },
+    {
+      "name": "quality",
+      "label": "分辨率",
+      "default": "1080",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD，缺省优先 1080P"
+        },
+        {
+          "value": "auto",
+          "label": "最高画质"
+        },
+        {
+          "value": "2160",
+          "label": "4K"
+        },
+        {
+          "value": "1440",
+          "label": "1440P"
+        },
+        {
+          "value": "1080",
+          "label": "1080P"
+        },
+        {
+          "value": "720",
+          "label": "720P"
+        }
+      ]
+    },
+    {
+      "name": "subtitle",
+      "label": "字幕语言",
+      "default": "sc",
+      "type": "select",
+      "options": [
+        {
+          "value": "sc",
+          "label": "简体优先"
+        },
+        {
+          "value": "tc",
+          "label": "繁体优先"
+        },
+        {
+          "value": "both",
+          "label": "简繁双版本优先"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "dual",
+      "label": "双语偏好",
+      "default": "sj",
+      "type": "select",
+      "options": [
+        {
+          "value": "sj",
+          "label": "简日"
+        },
+        {
+          "value": "tj",
+          "label": "繁日"
+        },
+        {
+          "value": "single",
+          "label": "单语"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ],
+      "help": "与字幕语言冲突时，以字幕语言为准。"
+    },
+    {
+      "name": "subtype",
+      "label": "字幕形式",
+      "default": "hard",
+      "type": "select",
+      "options": [
+        {
+          "value": "hard",
+          "label": "内嵌"
+        },
+        {
+          "value": "soft",
+          "label": "内封"
+        },
+        {
+          "value": "external",
+          "label": "外挂"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "voice",
+      "label": "音轨",
+      "default": "original",
+      "type": "select",
+      "options": [
+        {
+          "value": "original",
+          "label": "原声优先"
+        },
+        {
+          "value": "jp",
+          "label": "日语"
+        },
+        {
+          "value": "cn",
+          "label": "国语"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "groups",
+      "label": "优先字幕组",
+      "default": "",
+      "type": "text",
+      "help": "留空沿用订阅。多个字幕组按优先顺序用逗号分隔。"
+    },
+    {
+      "name": "group_only",
+      "label": "只接受指定的字幕组",
+      "default": false,
+      "type": "switch",
+      "help": "填写优先字幕组后生效。"
+    },
+    {
+      "name": "mode",
+      "label": "选择模式",
+      "default": "smart",
+      "type": "select",
+      "options": [
+        {
+          "value": "smart",
+          "label": "智能优先"
+        },
+        {
+          "value": "strict",
+          "label": "严格匹配"
+        },
+        {
+          "value": "wait",
+          "label": "等待优选"
+        }
+      ],
+      "help": "严格模式仅接受符合明确选择的规格，未知规格也会跳过。等待模式超时后允许备选。"
+    },
+    {
+      "name": "hours",
+      "label": "等待时间",
+      "default": "24",
+      "type": "select",
+      "options": [
+        {
+          "value": "6",
+          "label": "6 小时"
+        },
+        {
+          "value": "12",
+          "label": "12 小时"
+        },
+        {
+          "value": "24",
+          "label": "24 小时"
+        },
+        {
+          "value": "48",
+          "label": "48 小时"
+        }
+      ]
+    },
+    {
+      "name": "video_codec",
+      "label": "编码",
+      "default": "H265",
+      "type": "select",
+      "options": [
+        {
+          "value": "ttd",
+          "label": "跟随 TTD"
+        },
+        {
+          "value": "H265",
+          "label": "H265"
+        },
+        {
+          "value": "H264",
+          "label": "H264"
+        },
+        {
+          "value": "AV1",
+          "label": "AV1"
+        },
+        {
+          "value": "any",
+          "label": "不限"
+        }
+      ]
+    },
+    {
+      "name": "blacklist",
+      "label": "字幕组黑名单",
+      "default": "",
+      "type": "text",
+      "help": "逗号分隔。命中后不再自动转存。"
+    },
+    {
+      "name": "min_mb",
+      "label": "最小体积（MiB）",
+      "default": "",
+      "type": "text",
+      "help": "留空不限。设置上下限后，体积未知的条目跳过。"
+    },
+    {
+      "name": "max_mb",
+      "label": "最大体积（MiB）",
+      "default": "",
+      "type": "text"
+    },
+    {
+      "name": "skip_raw",
+      "label": "排除明确标记的生肉和无字幕资源",
+      "default": true,
+      "type": "switch"
+    },
+    {
+      "name": "preflight",
+      "label": "移交前严格核对本地文件名",
+      "type": "switch",
+      "default": false,
+      "help": "仅用于 115 自动改名。本地核对片名和季集，无法确认时保留暂存文件，不调用在线识别。"
+    },
+    {
+      "name": "inventory",
+      "label": "核对 TTD 已同步的 Emby 库存",
+      "default": true,
+      "type": "switch",
+      "help": "TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并保存同步。回到插件「设置 → 库存管理 → 核对库存」。未核实库存时暂缓自动补旧集。关闭后按插件记录判断，可能重复下载。"
+    },
+    {
+      "name": "search_fill",
+      "label": "补番时扩展检索免费磁链",
+      "default": false,
+      "type": "switch",
+      "help": "仅对已有库存作品编号的季集，向 TTD 已启用的其他资源插件检索。只接受同名同季同集公开磁链，不解锁、不扣分。"
+    },
+    {
+      "name": "interval",
+      "type": "select",
+      "label": "自动检查间隔",
+      "default": "6",
+      "options": [
+        {
+          "label": "每 1 小时",
+          "value": "1"
+        },
+        {
+          "label": "每 3 小时",
+          "value": "3"
+        },
+        {
+          "label": "每 6 小时",
+          "value": "6"
+        },
+        {
+          "label": "每 12 小时",
+          "value": "12"
+        },
+        {
+          "label": "每 24 小时",
+          "value": "24"
+        }
+      ]
+    }
+  ],
+  "ui": {
+    "width": "wide",
+    "components": [
+      {
+        "type": "tabs",
+        "children": [
+          {
+            "type": "group",
+            "label": "基础设置",
+            "children": [
+              {
+                "type": "text",
+                "text": "先到「管理资源站」添加官网，再去「订阅番剧」追番。需要转存时填写 TTD 的 OpenAPI 令牌。只有一个可用网盘时自动选中，保存后可在追更墙核对位置。"
+              },
+              {
+                "type": "field",
+                "name": "token"
+              },
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "active"
+                  },
+                  {
+                    "type": "field",
+                    "name": "fill_gaps"
+                  },
+                  {
+                    "type": "field",
+                    "name": "auto_fill"
+                  }
+                ]
+              },
+              {
+                "type": "field",
+                "name": "interval"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "追番偏好",
+            "children": [
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "quality"
+                  },
+                  {
+                    "type": "field",
+                    "name": "subtitle"
+                  },
+                  {
+                    "type": "field",
+                    "name": "groups"
+                  },
+                  {
+                    "type": "field",
+                    "name": "video_codec"
+                  },
+                  {
+                    "type": "field",
+                    "name": "mode"
+                  },
+                  {
+                    "type": "field",
+                    "name": "upgrade"
+                  }
+                ]
+              },
+              {
+                "type": "heading",
+                "text": "字幕和音轨"
+              },
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "dual"
+                  },
+                  {
+                    "type": "field",
+                    "name": "subtype"
+                  },
+                  {
+                    "type": "field",
+                    "name": "voice"
+                  },
+                  {
+                    "type": "field",
+                    "name": "group_only"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "高级设置",
+            "children": [
+              {"type": "field", "name": "rss_enabled"},
+              {"type": "field", "name": "feeds"},
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "field",
+                    "name": "include"
+                  },
+                  {
+                    "type": "field",
+                    "name": "exclude"
+                  },
+                  {
+                    "type": "field",
+                    "name": "min_mb"
+                  },
+                  {
+                    "type": "field",
+                    "name": "max_mb"
+                  },
+                  {
+                    "type": "field",
+                    "name": "blacklist"
+                  },
+                  {
+                    "type": "field",
+                    "name": "hours"
+                  },
+                  {
+                    "type": "field",
+                    "name": "auto_stop"
+                  },
+                  {"type": "field", "name": "preflight"},
+                  {
+                    "type": "field",
+                    "name": "inventory"
+                  },
+                  {
+                    "type": "field",
+                    "name": "search_fill"
+                  },
+                  {
+                    "type": "field",
+                    "name": "skip_raw"
+                  },
+                  {
+                    "type": "field",
+                    "name": "show_magnets"
+                  }
+                ]
+              },
+              {
+                "type": "field",
+                "name": "shares"
+              },
+              {
+                "type": "field",
+                "name": "extra_sites"
+              },
+              {
+                "type": "field",
+                "name": "api_port"
+              },
+              {
+                "type": "field",
+                "name": "proxy"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "entry": "plugin.py",
+  "author": "一颗糖"
+}
