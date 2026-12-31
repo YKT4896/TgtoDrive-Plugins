@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.sqlite*
+.env*
+.venv/
+.cache/
+dist/
+data/
+settings.json
+*.zip

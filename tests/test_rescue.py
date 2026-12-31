@@ -1,0 +1,366 @@
+import inspect
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import plugin
+from rescue_api import TTD, Drive, Stop, directories
+from rescue_names import bundle, infer, parse
+
+
+def file(fid, name, parent="33", folder=False):
+    return {
+        "id": fid,
+        "name": name,
+        "parent": parent,
+        "folder": folder,
+        "stamp": 0,
+        "size": "77",
+    }
+
+
+class Disk:
+    def __init__(self):
+        self.paths = {"11": ["0", "11"], "22": ["0", "22"], "33": ["0", "11", "33"]}
+        self.data = [
+            file("33", "庆余年第二季", "11", True),
+            file("41", "01.mkv"),
+            file("42", "01.zh-CN.srt"),
+            file("43", "02.mkv"),
+        ]
+        self.writes = []
+        self.fail = False
+
+    def folder(self, cid):
+        return self.paths[cid], [x.copy() for x in self.data if x["parent"] == cid]
+
+    def invoke(self, method, ids, target=None):
+        self.writes.append(method)
+        if method == "fs_rename":
+            for x in self.data:
+                x["name"] = dict(ids).get(x["id"], x["name"])
+        elif method == "fs_move":
+            if self.fail:
+                raise Stop("timeout")
+            for x in self.data:
+                if x["id"] in ids:
+                    x["parent"] = target
+        else:
+            raise AssertionError(method)
+
+
+class Rescue(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir="tests")
+        self.addCleanup(temp.cleanup)
+        self.params = {"token": "TEST_TOKEN"}
+        self.ctx = {"data_dir": temp.name, "page_id": "rescue", "params": self.params}
+        self.drive = Disk()
+        self.ai = False
+        self.id = 9
+        self.calls = []
+        self.env = {
+            "115 影视整理": {
+                "未识别目录": "11",
+                "启用未识别目录": 1,
+                "扫描来源目录": "22",
+                "归档目录": "99",
+            }
+        }
+        self.start(patch.object(plugin, "Drive", return_value=self.drive))
+        self.start(patch.object(TTD, "call", side_effect=self.request))
+        self.start(patch("time.sleep"))
+
+    def start(self, p):
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def request(self, path, query=None, body=None):
+        self.calls.append(path)
+        if path == "env":
+            return self.env
+        if path == "ai-media-parser/config":
+            return {"config": {"enabled": self.ai}}
+        if path == "toolbox/tmdb/config":
+            return {"request_interval_ms": 3000}
+        if path == "tmdb-regex-rules/search-tmdb":
+            return {
+                "results": [
+                    {"title": "庆余年", "year": 2019, "id": 9, "media_type": "tv"}
+                ]
+            }
+        if path == "organize-history/recognize-test":
+            return {
+                "result": {
+                    "tmdb_id": self.id,
+                    "media_type": "TV",
+                    "season": 2,
+                    "episode": int(body["name"][-6:-4]),
+                }
+            }
+        if path == "organize-history":
+            return [
+                {
+                    "file_id": "41",
+                    "status": "success",
+                    "timestamp": int(time.time()),
+                    "tmdb_id": 9,
+                },
+                {"file_id": "43", "status": "success", "timestamp": 1},
+            ]
+        if path == "organize-history/run":
+            return {"started": True}
+        raise AssertionError(path)
+
+    def action(self, action, **kw):
+        return plugin.handle_page_action(action, kw, self.ctx)
+
+    def execute(self, mode="preview"):
+        self.action("queue", mode=mode)
+        return plugin.run(self.params, self.ctx)
+
+    def test_manifest(self):
+        m = json.loads(Path("plugin.json").read_text(encoding="utf8"))
+        self.assertEqual(m["version"], "0.0.1")
+        self.assertEqual(m["heartbeat"]["cron"], "17 * * * *")
+        self.assertEqual(str(inspect.signature(plugin.run)), "(params, context)")
+        self.assertFalse(inspect.iscoroutinefunction(plugin.run))
+        for f in ("page_html", "page_js", "page_css"):
+            self.assertTrue(Path(m["sidebar"][0][f]).is_file())
+        self.assertLess(len(json.dumps(self.action("state"))), 1000000)
+
+    def test_cancel_and_default(self):
+        self.action("queue", mode="preview")
+        self.action("queue", mode="cancel")
+        self.assertIn("状态", plugin.run({}, self.ctx))
+        self.assertFalse(self.calls)
+        with self.assertRaises(Stop):
+            self.action("queue", mode="apply")
+        with self.assertRaises(Stop):
+            self.action("save", source="0")
+
+    def test_preview_apply(self):
+        self.assertEqual(self.execute()["预览"], 2)
+        self.assertEqual(self.execute()["预览"], 2)
+        self.assertEqual(self.drive.writes, [])
+        self.assertEqual(self.execute("apply")["已回送"], 2)
+        self.assertEqual(self.calls.count("tmdb-regex-rules/search-tmdb"), 1)
+        self.assertNotIn("organize-history/run", self.calls)
+        self.assertNotIn("ai-media-parser/recognize", self.calls)
+        self.assertEqual(self.drive.data[2]["name"], "庆余年 (2019) S02E01.zh-CN.srt")
+        self.assertEqual(len(self.drive.folder("22")[1]), 3)
+        self.assertNotIn("TEST_TOKEN", json.dumps(self.action("state")))
+        for p in Path(self.ctx["data_dir"]).glob("*"):
+            self.assertNotIn(b"TEST_TOKEN", p.read_bytes())
+
+    def test_schedule(self):
+        self.params.update(trigger=True, subs=False)
+        self.execute()
+        self.action("save", auto=True)
+        n = len(self.calls)
+        self.assertIn("状态", plugin.run(self.params, self.ctx))
+        self.assertEqual(len(self.calls), n)
+        with patch("time.time", return_value=time.time() + 21600):
+            self.assertEqual(plugin.run(self.params, self.ctx)["已回送"], 2)
+        self.assertEqual(self.calls.count("organize-history/run"), 1)
+        self.assertEqual(self.drive.data[2]["parent"], "33")
+
+    def test_empty(self):
+        self.drive.data = []
+        self.assertEqual(self.execute()["扫描"], 0)
+        self.assertEqual(self.calls, ["env"])
+
+    def test_native_mismatch(self):
+        self.execute()
+        self.id = 10
+        self.assertEqual(self.execute("apply")["待确认"], 2)
+        self.assertFalse(self.drive.writes)
+        self.assertEqual(self.execute("apply")["跳过"], 2)
+
+    def test_block_ai(self):
+        self.execute()
+        for ai in (True, "1", None):
+            self.ai = ai
+            with self.assertRaises(Stop):
+                self.execute("apply")
+        self.assertNotIn("organize-history/recognize-test", self.calls)
+        self.assertFalse(self.drive.writes)
+
+    def test_directory_guard(self):
+        self.execute()
+        self.drive.paths["22"] = ["0", "11", "22"]
+        with self.assertRaises(Stop):
+            self.execute("apply")
+        self.drive.paths["22"] = ["0", "22"]
+        self.env["115 影视整理"]["扫描来源目录"] = "44"
+        with self.assertRaises(Stop):
+            self.execute("apply")
+        self.assertFalse(self.drive.writes)
+
+    def test_conflict(self):
+        self.drive.data.append(file("55", "庆余年 (2019) S02E01.mkv", "22"))
+        self.assertEqual(self.execute()["待确认"], 1)
+        self.assertEqual(self.execute("apply")["已回送"], 1)
+        self.assertEqual(self.drive.data[1]["name"], "01.mkv")
+
+    def test_interruption(self):
+        self.execute()
+        self.drive.fail = True
+        with self.assertRaises(Stop):
+            self.execute("apply")
+        self.assertTrue(self.action("state")["pending"])
+        with self.assertRaises(Stop):
+            self.execute()
+        self.drive.fail = False
+        self.assertEqual(self.execute("apply")["已回送"], 2)
+        self.assertEqual(self.drive.writes.count("fs_rename"), 2)
+        self.assertFalse(self.action("state")["pending"])
+
+    def test_abandon(self):
+        self.execute()
+        self.drive.fail = True
+        with self.assertRaises(Stop):
+            self.execute("apply")
+        self.action("abandon")
+        self.assertFalse(self.action("state")["preview"])
+        self.assertEqual(self.execute()["跳过"], 1)
+
+    def test_history(self):
+        self.execute()
+        self.execute("apply")
+        self.execute("apply")
+        states = {x["id"]: x["status"] for x in self.action("state")["records"]}
+        self.assertEqual(states, {"41": "已入库", "43": "已回送"})
+
+    def test_return(self):
+        self.execute()
+        self.execute("apply")
+        self.drive.data[1]["parent"] = "33"
+        self.assertEqual(self.execute("apply")["跳过"], 1)
+        self.assertEqual(self.drive.writes.count("fs_move"), 2)
+
+    def test_reassign_returned(self):
+        self.execute()
+        self.execute("apply")
+        self.drive.data[1]["parent"] = "33"
+        self.execute("apply")
+        self.action("search", title="庆余年", kind="tv", id="41")
+        with self.assertRaises(Stop):
+            self.action("choose", index=0, id="41", tmdb="9", season=2, episode=1)
+        self.action("choose", index=0, id="41", tmdb="9", season=2, episode=3)
+        self.assertEqual(self.execute("apply")["已回送"], 1)
+
+    def test_batch(self):
+        self.drive.data[0]["name"] = "别名第二季"
+        self.assertEqual(self.execute()["待确认"], 2)
+        self.action("search", title="庆余年", kind="tv", id="41")
+        with self.assertRaises(Stop):
+            self.action("choose", index=0, id="41", tmdb="8", season=2, episode=1)
+        self.action(
+            "choose",
+            index=0,
+            id="41",
+            tmdb="9",
+            season=2,
+            episode=1,
+            batch=True,
+            remember=True,
+        )
+        self.assertEqual(self.execute("apply")["已回送"], 2)
+        self.drive.data.append(file("50", "03.mkv"))
+        self.assertEqual(self.execute()["预览"], 1)
+
+    def test_limits(self):
+        db = plugin.Store(self.ctx)
+        self.addCleanup(db.close)
+        api = TTD(self.params, db)
+        api.limits()
+        self.assertEqual(api.gap, 3)
+        api.count = 100
+        with self.assertRaises(Stop):
+            api.search("A", "movie")
+
+
+class Guards(unittest.TestCase):
+    def test_ids(self):
+        self.assertEqual(
+            directories(
+                {"115": {"启用未识别目录": True, "未识别目录": "9250000000000000011"}}
+            )["source"],
+            "9250000000000000011",
+        )
+        self.assertEqual(
+            directories({"115音乐": {"启用未识别目录": True, "未识别目录": 11}})[
+                "source"
+            ],
+            "",
+        )
+
+    def test_throttle(self):
+        with tempfile.TemporaryDirectory(dir="tests") as folder:
+            db = plugin.Store({"data_dir": folder})
+            try:
+                a = TTD({"token": "TEST"}, db)
+                exc = HTTPError("", 429, "", {"Retry-After": "300"}, None)
+                with patch.object(a.http, "open", side_effect=exc) as send:
+                    for _ in range(2):
+                        with self.assertRaises(Stop):
+                            a.search("test", "movie")
+                    self.assertEqual(send.call_count, 1)
+                self.assertGreater(db.get("cool"), time.time() + 295)
+            finally:
+                db.close()
+
+    def test_folder(self):
+        d = object.__new__(Drive)
+        with (
+            patch.object(d, "invoke", return_value={"path": [{"cid": "0"}]}),
+            self.assertRaises(Stop),
+        ):
+            d.folder("11")
+        with patch.object(
+            d,
+            "invoke",
+            side_effect=[
+                {
+                    "path": [{"cid": "11"}],
+                    "data": [{"fid": "51", "cid": "11", "n": "A"}],
+                    "count": 2,
+                },
+                {
+                    "path": [{"cid": "11"}],
+                    "data": [{"cid": "52", "pid": "11", "n": "B"}],
+                    "count": 2,
+                },
+            ],
+        ):
+            self.assertEqual(len(d.folder("11")[1]), 2)
+
+    def test_names(self):
+        self.assertEqual(
+            parse("【某某资源】流.浪.地.球.Ⅱ.超高清.2160P.mkv", [])["title"],
+            "流浪地球2",
+        )
+        self.assertEqual(parse("庆余年 第二季 第十二集.mp4", [])["episode"], 12)
+        self.assertTrue(parse("Show.S02E03-E04.mkv", [])["ambiguous"])
+        entries = [
+            file("1", "Show.S02E01.mkv"),
+            file("2", "Show.S02E02.mkv"),
+            file("3", "03.mp4"),
+        ]
+        self.assertEqual(list(infer(entries, []))[-1][1]["season"], 2)
+        self.assertEqual(
+            len(
+                bundle(
+                    entries[-1],
+                    "A.mp4",
+                    entries + [file("4", "03.mkv"), file("5", "03.srt")],
+                    True,
+                )
+            ),
+            1,
+        )
