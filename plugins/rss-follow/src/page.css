@@ -444,3 +444,12 @@ main #toTop{position:fixed;right:calc(18px + var(--ttd-safe-right,0px));bottom:c
 #panelBody .taskRow .tools strong{overflow-wrap:anywhere;min-width:0}
 #panelBody textarea{max-width:100%;box-sizing:border-box}
 @media(max-width:640px){#secondary .taskActions{top:auto;bottom:var(--ttd-safe-bottom,0px)}#secondary .tools{flex-wrap:wrap}#secondary button{font-size:13px}#secondary .tools select{max-width:100%}}
+
+/* 追更记录时间线与存放路径 */
+main .chaseDay{margin:16px 0 8px}
+main .chaseCard{border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin:8px 0}
+main .chaseLine{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding:4px 0}
+main .chaseLine small{margin-left:auto;opacity:.75}
+main .chaseCompact{display:flex;gap:8px;align-items:baseline;padding:5px 14px;opacity:.8}
+main .chaseCompact small{margin-left:auto}
+main .chaseFilters button[aria-pressed=true]{color:var(--accent);font-weight:700}

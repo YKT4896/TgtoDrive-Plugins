@@ -1,6 +1,6 @@
 (()=>{
 const $=id=>TTD.root.querySelector('#'+id), main=TTD.root.querySelector('main');
-let state, logs='wall', draft, apiResult, scanning=false;
+let state, logs='wall', draft, apiResult, scanning=false, chaseFilter='all', chaseData=null;
 const feedResults=new Map(),seenAlerts=new Set();
 let rememberTimer,restorePage,refreshTimer,guardTimer,waiting=0,loading=false;
 const inventoryPath='TTD 左侧「影视发现 → 库存管理 → 添加服务器」';
@@ -40,6 +40,7 @@ for(const [id,path] of Object.entries({
  refill:'M4 4h16v16H4z M7 12h10 M12 7v10',
  tasks:'M3 5l2 2 4-4 M12 6h9 M3 13l2 2 4-4 M12 14h9 M12 20h9',
  logs:'M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4',
+ chase:'M4 6h16 M4 12h10 M4 18h13',
  calendar:'M3 5h18v16H3z M3 10h18 M8 3v4 M16 3v4 M8 15h2'
 })){
  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -91,7 +92,8 @@ function signals(){
  $('tasks').setAttribute('aria-label',pending?'任务中心 · '+pending:'任务中心');
  $('tasks').dataset.count=pending?String(Math.min(99,pending)):'';
  $('wall').classList.toggle('updated',!!state.todayCount);
- if(state.stage?.enabled)el(paths,'div','115 自动改名 · '+state.stage.stage.path+' → '+state.stage.target.path);
+ if(state.savePath)el(paths,'div','115 存放路径 · '+state.savePath.path+(state.savePath.rename?'（转存后改名）':'（不改名直送）'));
+ else if(state.stage?.enabled)el(paths,'div','115 自动改名 · '+state.stage.stage.path+' → '+state.stage.target.path);
  else if(disks.includes('115'))btn(paths,'115 直转 · 未启用暂存，点此设置',stagePanel);
  const issue=state.tasks?.rows?.find(x=>x[2]&&!x[2].startsWith('等待'));
  if(issue)problems.push(issue[1]+' · '+issue[2]);
@@ -192,7 +194,7 @@ function userActivity(){
 for(const name of ['pointerdown','keydown','wheel'])TTD.root.addEventListener(name,userActivity,{passive:true,capture:true});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)userActivity()});
 function requestAction(action,payload={}){
- const read=(action==='control'&&payload.op==='status')||['status','wall_page','task_list','browse','probe','calendar','show_info','libraries','log'].includes(action)||(action==='sites'&&payload.op==='list')||(action==='workspace'&&payload.op==='show');
+ const read=(action==='control'&&payload.op==='status')||['status','wall_page','task_list','browse','probe','calendar','show_info','libraries','log','chase_log'].includes(action)||(action==='sites'&&payload.op==='list')||(action==='workspace'&&payload.op==='show');
  const key=read?JSON.stringify([action,payload]):null;
  if(!read){
   revision++;recentReads.clear();
@@ -867,7 +869,8 @@ function stagePanel(){
  showPanel('115 磁链自动改名');
  const config=state.stage||{};
  let target=config.target,stage=config.stage||{id:'auto',path:'/番剧中转'};
- note('仅处理 115 磁链。下载到暂存目录，改名后移入 TTD 监控目录。核对或转存时，原路径唯一匹配时重新绑定，确认已删除且无同名项时补建。已提交任务仍按原位置核对。');
+ note('仅处理 115 磁链。下载到暂存目录，再移入存放目录。配合「整理增强」时建议关闭下方改名、把存放目录指向它监控的未识别目录，由整理增强改名入库，避免重复改名。已提交任务仍按原位置核对。');
+ const renameBox=input('移交前自动改名（配合整理增强时建议关闭）',config.rename!==false,'checkbox');
  const preview=el(body,'details');el(preview,'summary','试试看文件会改成什么名字');
  const title=input('标准片名（可含年份）','星海 (2026)','text',preview);
  const season=input('季号',1,'number',preview),ep=input('集号',8,'number',preview);
@@ -912,7 +915,7 @@ function stagePanel(){
  const ack=input('我确认暂存目录不受监控，移交目录由 TTD 监控',false,'checkbox');
  btn(body,'保存并开启自动改名',async e=>{
   if(!target||!ack.checked){$('panelError').textContent='请选择移交位置并确认监控范围';return}
-  const saved=await invoke('stage_on',{stage:stage.id,target:target.id,confirmed:true},e.currentTarget);
+  const saved=await invoke('stage_on',{stage:stage.id,target:target.id,confirmed:true,rename:renameBox.checked},e.currentTarget);
   if(saved){panel.close();render(saved);activity('已启用 115 暂存 · '+saved.stage.stage.path+' → '+saved.stage.target.path)}
  },'primary');
  const verification=el(body,'div','','muted');
@@ -946,6 +949,10 @@ async function wizard(){
   btn(body,'打开设置',()=>{panel.close();openSettings()},'primary');return
  }
  btn(body,state.stage?.enabled?'115 自动改名 · 已开':'115 自动改名 · 设置',stagePanel);
+ const saveLine=el(body,'div','','taskRow');
+ saveLine.textContent=state.savePath?'115 存放路径 · '+state.savePath.path+(state.savePath.rename?'（改名后移入）':'（不改名直送）'):'115 存放路径 · 跟随 TTD 影视探索目录';
+ btn(body,'选择存放路径',()=>savePathPanel(null),'primary');
+ note('存放目录由你手动选择。若把这里选成与「整理增强」监控的未识别目录相同，并保持不改名直送，即可联动由它改名、分类和入库验证。每部番可在追更墙卡片里单独覆盖。');
  const read=btn(body,'重新读取网盘',async e=>{
   options.replaceChildren();const busy=note('正在读取 TTD 网盘与目录…',options);
   const values={};
@@ -1390,7 +1397,7 @@ function editSeason(x){
  });
  if(x.stockRequired&&!x.verified)note((x.stock_reason||state.stock||'')+' · 设置 → 核对库存',info);
  if(x.verified&&x.stock_reason)note(x.stock_reason,info);
- const dest=state.stage?.enabled?state.stage.target?.path:'';
+ const dest=x.savePath?.path||(state.stage?.enabled?state.stage.target?.path:'');
  const diskText=(apiResult?.targets||[]).filter(d=>selectedDisks(apiResult.targets).includes(d.id)).map(d=>drive(d.id)+' · '+(d.id==='115'&&dest?dest:locationText(d))).join(' / ');
  if(diskText)note('默认保存到 '+diskText,info);
  if(x.bgm){
@@ -1558,7 +1565,7 @@ $('find').oninput=()=>{
  ++finding;timer=setTimeout(()=>wallPage(),240);
 };
 function filterBar(s){
- $('filters').hidden=!!secondary||logs===true;
+ $('filters').hidden=!!secondary||logs===true||logs==='chase';
  $('sort').hidden=$('density').hidden=logs!=='wall';
  $('sort').value=s.view?.sort||'default';
  $('density').textContent=s.view?.compact?'海报视图':'紧凑列表';
@@ -1608,6 +1615,88 @@ async function unknown(offset=0){
  },'待归类资源');
  if(offset)btn(body,'上一批',()=>unknown(offset-25));
  if(offset+25<r.count)btn(body,'下一批',()=>unknown(offset+25));
+}
+function renderChase(list,s){
+ const data=chaseData||{chase:s.chase||[],chaseCounts:s.chaseCounts||{}};
+ const counts=data.chaseCounts||{};
+ const bar=el(list,'div','','tools chaseFilters');
+ for(const [id,label] of [['all','全部'],['transferred','已转存'],['attention','需关注']]){
+  const b=btn(bar,label+(counts[id]!=null?' '+counts[id]:''),async e=>{
+   chaseFilter=id;
+   const r=await invoke('chase_log',{filter:id},e.currentTarget);
+   if(r){chaseData=r;if(logs==='chase'&&state)render(state)}
+  });
+  b.setAttribute('aria-pressed',String(chaseFilter===id));
+ }
+ note('每轮检查后按番剧记录：已转存标明集数与来源，需关注请按提示处理，无新集紧凑显示。未到检查时间的订阅不会刷屏。',list);
+ const days=data.chase||[];
+ if(!days.length){el(list,'div','还没有追更记录。点「立即检查」跑一轮，或等下轮自动检查。','empty');return}
+ for(const day of days){
+  el(list,'h3',day.label,'chaseDay');
+  for(const group of day.shows){
+   if(group.compact){
+    const row=el(list,'div','','chaseCompact');
+    el(row,'span',group.name+(group.season?' · 第 '+group.season+' 季':''));
+    el(row,'small','无新集'+(group.records.length>1?' × '+group.records.length:'')+' · '+group.records[0].time);
+    continue;
+   }
+   const card=el(list,'article','','chaseCard');
+   el(card,'strong',group.name+(group.season?' · 第 '+group.season+' 季':''));
+   for(const r of group.records){
+    const line=el(card,'div','','chaseLine');
+    mark(el(line,'span',r.label),r.result==='transferred'?'green':r.result==='attention'?'red':'gray');
+    el(line,'span',(r.episodes?.length?'第 '+compact(r.episodes)+' 集 · ':'')+(r.note||'')+(r.source?' · '+r.source:''));
+    el(line,'small',r.time);
+   }
+  }
+ }
+}
+function savePathPanel(show){
+ showPanel(show?'本番存放路径 · '+show.name:'存放路径');
+ const current=show?show.savePath:state.savePath;
+ let chosen=current?{id:current.id,path:current.path}:null;
+ note(show?'只影响这部番的 115 磁链转存；不设置时跟随全局存放路径。':'影响全部订阅的 115 磁链转存；每部番还可单独覆盖。目录由你手动选择；若选成与「整理增强」监控目录相同并保持不改名直送，即可联动由它改名入库。');
+ const summary=el(body,'div','','taskRow');
+ const describe=()=>summary.textContent='存放到 '+(chosen?chosen.path:(show?'跟随全局存放路径':'跟随 TTD 影视探索目录'));
+ describe();
+ const renameBox=input('移交前自动改名（配合整理增强时建议关闭）',!!current?.rename,'checkbox');
+ const box=el(body,'div');
+ async function browse(id='0'){
+  box.replaceChildren();note('正在读取 115 目录…',box);
+  const dir=await invoke('folders',{id});box.replaceChildren();if(!dir||!body.contains(box))return;
+  el(box,'strong',dir.path);
+  if(dir.id!=='0'){
+   btn(box,'上一级',()=>browse(dir.parent));
+   btn(box,'选用当前目录',()=>{chosen=dir;describe();box.replaceChildren()},'primary');
+  }
+  const folders=el(box,'div');
+  for(const [key,name] of dir.folders){
+   const line=el(folders,'div','','folderLine');
+   btn(line,name+' ›',()=>browse(key),'folderRow');
+   btn(line,'选这里',async e=>{
+    const picked=await invoke('folders',{id:key},e.currentTarget);
+    if(picked&&box.contains(line)){chosen=picked;describe();box.replaceChildren()}
+   });
+  }
+  pageNodes(folders,10,'目录');
+ }
+ btn(body,'浏览 115 目录',()=>browse());
+ const advanced=el(body,'details');el(advanced,'summary','高级：手填目录 CID');
+ const cid=input('目录 CID','','text',advanced);
+ btn(advanced,'按 CID 选用',async e=>{
+  if(!cid.value.trim()){$('panelError').textContent='请填写目录 CID';return}
+  const dir=await invoke('folders',{id:cid.value.trim()},e.currentTarget);
+  if(dir){chosen=dir;describe();box.replaceChildren()}
+ });
+ btn(body,'保存存放路径',async e=>{
+  if(!chosen){$('panelError').textContent='请先点选一个目录';return}
+  const saved=await invoke('save_path',{op:'set',scope:show?'show':'global',sid:show?.id,id:chosen.id,rename:renameBox.checked},e.currentTarget);
+  if(saved){panel.close();render(saved);activity('已保存存放路径 · '+chosen.path)}
+ },'primary');
+ if(current)btn(body,show?'清除本番覆盖，跟随全局':'清除存放路径，跟随 TTD',async e=>{
+  const saved=await invoke('save_path',{op:'clear',scope:show?'show':'global',sid:show?.id},e.currentTarget);
+  if(saved){panel.close();render(saved);activity('已清除存放路径')}
+ });
 }
 function renderWall(list){
  list.className=state.view?.compact?'wall compact':'wall';
@@ -1665,11 +1754,16 @@ function renderWall(list){
   if(x.updates?.length)mark(el(a,'small','今日发现第 '+compact(x.updates)+' 集','ok'),'blue');
   if(x.next_air?.length)el(a,'small','预计 '+x.next_air[0]+' 播出第 '+x.next_air[1]+' 集');
   if(badge)mark(el(row,'span',badge,issues?'warn':'ok'),issues?'red':x.complete?'green':'orange');
+  if(x.chase)mark(el(row,'span','进度 '+x.chase.progress_label),'blue');
+  if(x.waitingLanding?.length)mark(el(row,'span','等待落地第 '+compact(x.waitingLanding)+' 集'),'orange');
+  else if(x.chase?.gaps?.length&&x.verified)mark(el(row,'span','缺第 '+compact(x.chase.gaps)+' 集'),'orange');
+  if(x.finishState==='collected_waiting')mark(el(row,'span','已集齐，待确认完结'),'purple');
   const more=el(card,'details','','cardMore');el(more,'summary','快捷操作');
   const feeds=state.cards.filter(c=>x.feeds?.includes(c.id)&&c.enabled);
   if(feeds.length)btn(more,'强制重新检索',e=>checkNow(feeds,e.currentTarget,x.id,false,[],false,true));
   if(feeds.length&&x.available.length&&state.connected)btn(more,'补齐 '+x.available.length+' 集',e=>checkNow(feeds,e.currentTarget,x.id,true,x.available));
   btn(more,'本季任务',()=>tasksPanel(0,false,x.id));
+  btn(more,'存放路径',()=>savePathPanel(x));
   if(!x.source_off)btn(more,x.stopped?'恢复本番':'暂停本番',e=>update('batch',{ids:[x.id],op:x.stopped?'resume':'pause'},e));
   btn(more,'删除番剧',()=>deleteShows({kind:'selected',ids:[x.id]}),'danger');
   btn(more,x.archived?'取消归档':'归档本番',e=>update('batch',{ids:[x.id],op:x.archived?'unarchive':'archive'},e));
@@ -2469,7 +2563,7 @@ function render(s){
  overview.hidden=!!secondary;
  $('tasks').setAttribute('aria-pressed',String(secondary==='tasks'));
  $('calendar').setAttribute('aria-pressed',String(secondary==='calendar'));
- $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs===true));$('wall').setAttribute('aria-pressed',String(logs==='wall'));$('all').disabled=!s.cards.some(c=>c.enabled&&!c.waitingSite);
+ $('subs').setAttribute('aria-pressed',String(!logs));$('logs').setAttribute('aria-pressed',String(logs===true));$('chase').setAttribute('aria-pressed',String(logs==='chase'));$('wall').setAttribute('aria-pressed',String(logs==='wall'));$('all').disabled=!s.cards.some(c=>c.enabled&&!c.waitingSite);
  const enabled=s.cards.filter(c=>c.enabled&&!c.waitingSite);
  clearTimeout(expiryTimer);
  const nextExpiry=Math.min(...enabled.filter(fresh).map(c=>(c.preview.at+900)*1000));
@@ -2493,13 +2587,14 @@ function render(s){
  signals();
  $('matches').hidden=true;
  if(secondary){
-  for(const id of ['wall','subs','logs'])$(id).setAttribute('aria-pressed','false');
+  for(const id of ['wall','subs','logs','chase'])$(id).setAttribute('aria-pressed','false');
   $('runTools').hidden=true;return
  }
  list.replaceChildren();list.className=logs?'':'cards';
- if(logs===true)$('runTools').hidden=true;
+ if(logs===true||logs==='chase')$('runTools').hidden=true;
  else if(logs==='wall')showMatches(enabled);
  if(logs==='wall'){renderWall(list);rememberPosition();if(!filling)schedulePosters();return}
+ if(logs==='chase'){renderChase(list,s);return}
  if(logs){
   if(!s.history.length)el(list,'div','还没有检查记录。可在设置中运行一次，或等下轮自动检查。','empty');
   for(const [i,r] of s.history.entries()){
@@ -2548,7 +2643,7 @@ $('backupFeed').onclick=()=>{if(panel.open)panel.close();open()};
 $('cleanOrphans').onclick=()=>deleteShows({kind:'orphans'});
 $('help').onclick=()=>{$('manual').open=!$('manual').open};
 $('manual').ontoggle=()=>{$('help').textContent=$('manual').open?'收起设置步骤':'查看设置步骤'};
-$('subs').onclick=()=>switchPage(false);$('logs').onclick=()=>switchPage(true);
+$('subs').onclick=()=>switchPage(false);$('logs').onclick=()=>switchPage(true);$('chase').onclick=()=>switchPage('chase');
 $('refresh').onclick=async()=>{
  if(scanning||loading)return;
  loading=true;clearTimeout(refreshTimer);

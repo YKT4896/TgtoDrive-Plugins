@@ -3,7 +3,7 @@ import os, json, tempfile, zipfile, subprocess, sys, re
 d=Path('src')
 p=json.loads((d/'plugin.json').read_text(encoding='utf8'))
 assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',p['version'])
-files=['plugin.json','plugin.py','staging.py','reconcile.py','series.py','follow.py','mikan.py','control.py','drive_guard.py','animehub.py','README.md','page.html','page.css','page.js']
+files=['plugin.json','plugin.py','staging.py','reconcile.py','series.py','follow.py','mikan.py','control.py','drive_guard.py','chase.py','animehub.py','README.md','page.html','page.css','page.js']
 def fields(children):
     for c in children:
         if c['type']=='field':yield c['name']
@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(name) as z:
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v019.py',tmp],check=True,env=env)
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v020.py',tmp],check=True,env=env)
     subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v021.py',tmp],check=True,env=env)
+    subprocess.run([sys.executable,'-B','-X','utf8','test_rss_v0200.py',tmp],check=True,env=env)
     for mode in ('UPDATE','RECOVERY','STOCK','PROGRESS','LAYOUT'):
         subprocess.run(['node','test_rss_page.cjs',tmp],check=True,env={**env,'RSS_'+mode+'_UI':'1'})
     subprocess.run(['node','test_rss_page.cjs',tmp],check=True)

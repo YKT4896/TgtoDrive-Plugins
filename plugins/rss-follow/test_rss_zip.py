@@ -147,7 +147,7 @@ class Test(unittest.TestCase):
     def test_manifest(self):
         t=ast.parse(Path(m.__file__).read_text(encoding="utf8"))
         manifest=m.manifest()
-        self.assertEqual(manifest["version"],"0.1.21")
+        self.assertEqual(manifest["version"],"0.2.0")
         self.assertEqual(manifest["heartbeat"]["cron"],"* * * * *")
         for source in manifest.get("media_sources", []):
             if source.get("search", True):

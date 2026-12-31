@@ -18,9 +18,9 @@
 <ol><li>先点「资源管理 → 批量导入」输入官网，再点「订阅番剧」，按播出日浏览或输入片名搜索。点击「＋ 追番」，插件会单独保存每部番剧。无需蜜柑账号。</li>
 <li>只看更新无需配置。要转存时打开「设置 → 基础设置」填写 OpenAPI 令牌。其他来源可在「设置 → 高级设置 → 添加备用 RSS」填写。</li>
 <li>点「保存位置」查看影视探索目录，115 默认直转，点「115 自动改名」确认不受监控的暂存位置后才会创建文件夹。只有一个可用网盘时默认选中。</li>
-<li>默认每 6 小时追新，旧集请到「补番中心」勾选确认。可在设置中开启自动补番，每个检查间隔最多一轮。同步订阅先核对库存，再检索资源站和备用 RSS，不下载，检查并转存可单次执行。</li><li>补集前请到 TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并「保存并同步」。完成后回到「设置 → 库存管理 → 核对库存」查看已核实的季数。</li></ol>
+<li>默认每 6 小时追新，旧集请到「补番中心」勾选确认。可在设置中开启自动补番，每个检查间隔最多一轮。同步订阅先核对库存，再检索资源站和备用 RSS，不下载，检查并转存可单次执行。</li><li>115 转存可点「保存位置 → 选择存放路径」点选目录。存放目录由你手动选择；若选成与「整理增强」监控的未识别目录相同并保持不改名直送，即可联动由它负责改名、分类和入库验证；每部番也可在卡片「快捷操作 → 存放路径」单独覆盖。</li><li>补集前请到 TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并「保存并同步」。完成后回到「设置 → 库存管理 → 核对库存」查看已核实的季数。</li></ol>
 </details>
-<nav aria-label="追更管理"><div class="minor"><button id="subs" aria-pressed="false">我的订阅</button><button id="refill">补番中心</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button></div><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="quickCheck" class="primary">立即检查</button><details id="checkMenu"><summary aria-label="更多检查方式">▾</summary><div><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>检查并转存</button><button id="all" title="核对库存并检索资源站和备用 RSS，不提交下载" disabled>同步订阅</button><button id="forceCheck">强制重新检索</button></div></details><button id="refresh" hidden></button></div></nav>
+<nav aria-label="追更管理"><div class="minor"><button id="subs" aria-pressed="false">我的订阅</button><button id="refill">补番中心</button><button id="chase" aria-pressed="false">追更记录</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button></div><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="quickCheck" class="primary">立即检查</button><details id="checkMenu"><summary aria-label="更多检查方式">▾</summary><div><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>检查并转存</button><button id="all" title="核对库存并检索资源站和备用 RSS，不提交下载" disabled>同步订阅</button><button id="forceCheck">强制重新检索</button></div></details><button id="refresh" hidden></button></div></nav>
 <div id="background" class="tools"></div><section id="runFeedback"><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
 <progress id="runProgress" hidden aria-label="已检查订阅"></progress><small id="runTime" hidden></small></section>
 <details id="matches" hidden></details><section id="secondary" hidden></section><section id="filters"><div id="chips"></div><button hidden id="sourceBatch">批量管理订阅</button><button hidden id="batch">批量管理</button><button hidden id="posters">补全海报</button>
@@ -34,4 +34,4 @@
 <button type="button" id="tryUrl">测试此链接</button><p id="single" aria-live="polite"></p>
 <p id="warning" role="alert"></p><div id="sample"></div><button class="primary" id="confirm">预览内容</button></form></dialog>
 <dialog id="panel" aria-labelledby="panelTitle"><div class="bar"><h2 id="panelTitle"></h2><button id="panelTop" hidden>回顶部</button><button id="panelClose" aria-label="关闭面板">✕</button></div><div id="panelBody"></div><p id="panelError" role="alert"></p></dialog>
-<div class="credit">番剧追更 · v0.1.21　作者 / 一颗糖</div><button id="toTop" hidden type="button" aria-label="回到顶部" title="回到顶部">↑</button></main>
+<div class="credit">番剧追更 · v0.2.0　作者 / 一颗糖</div><button id="toTop" hidden type="button" aria-label="回到顶部" title="回到顶部">↑</button></main>

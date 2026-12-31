@@ -336,7 +336,7 @@ def validate(c,settings,repair=None):
     return repaired
 
 
-def setup(c,stage,target):
+def setup(c,stage,target,rename=True):
     dest=location(c,ident(target))
     if stage=="auto":
         separate("/番剧中转",dest["path"])
@@ -345,7 +345,7 @@ def setup(c,stage,target):
         stage=create(c,"0","番剧中转")
     src=location(c,ident(stage))
     separate(src["path"],dest["path"])
-    return dict(stage=src,target=dest,account=account(c),enabled=True)
+    return dict(stage=src,target=dest,account=account(c),enabled=True,rename=rename is not False)
 
 
 def submit(c,context,settings,jid,link,digest,name,season,ep,title,sid="",target_season=None,offset=0,*,confirmed_gap=False):
@@ -417,6 +417,8 @@ def files(c,t,items=None):
             if base!=original and not base.startswith(original+"."):
                 raise ValueError("外挂字幕归属不明确")
             mapping[k]=t["stem"]+base[len(original):]+suffix
+    if (t.get("settings") or {}).get("rename") is False:
+        mapping={k:v for k,v,file in items if file and Path(v).suffix.lower() in VIDEO|SUB}
     if len({v.casefold() for v in mapping.values()})!=len(mapping) or any(len(v.encode())>250 for v in mapping.values()):
         raise ValueError("文件名冲突或过长")
     return mapping
