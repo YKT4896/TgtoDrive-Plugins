@@ -18,6 +18,24 @@
       ],
       "status": "active",
       "notice": "仅支持 115。默认手动、仅改名。写入需确认码，移动模式核实入库后可开启自动处理。真实网盘尚未实测。"
+    },
+    {
+      "id": "mikan-rss",
+      "name": "番剧追更",
+      "version": "0.1.21",
+      "description": "按季度和播出日订阅番剧，添加资源站官网即可试搜。按偏好选源、核对 TTD 库存并转存，兼容旧 RSS。",
+      "author": "一颗糖",
+      "category": "番剧订阅",
+      "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.1.21/rss-follow-v0.1.21.zip",
+      "sha256": "e5003f38bca4149a69ae542ae0149f4c6fa2bd009d680164b510403ba0087fc3",
+      "size": 219581,
+      "python_requires": ">=3.13",
+      "requirements": [
+        "p115client>=0.0.9.0.2"
+      ],
+      "status": "active",
+      "notice": "升级请保留原插件和持久卷。首次使用请先核对保存位置和自动转存设置。只想查看结果时请选择「同步订阅」。"
     }
   ]
 }
