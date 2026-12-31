@@ -413,7 +413,8 @@ await click('剧集管理');await page.getByLabel('第 3 集 暂无合适资源'
 assert.deepStrictEqual(await page.evaluate(()=>window.marked),[3]);
 await click('运行记录');await click('查看明细');await page.getByText('同集另有优先版本').waitFor();
 await click('关闭面板');await click('我的订阅');
-await click('测试连接');await page.locator('#checks').getByText('本体可访问').waitFor();
+await click('测试连接');await page.locator('#checks summary').getByText(/测试完成/).click();
+await page.locator('#checks').getByText('本体可访问').waitFor();
 assert.strictEqual(await page.textContent('#apiSignal'),'本体 已连通');
 assert.strictEqual(await page.textContent('#rssSignal'),'订阅 上次正常');
 await click('追更墙');
@@ -525,7 +526,11 @@ if(width===360){
  assert.deepStrictEqual(await page.evaluate(()=>window.batches),[8]);
  await click('追更墙');await page.evaluate(()=>window.large=false)
 }
-await page.evaluate(()=>window.many=true);
+// 每组模拟数据切换前让任务列表的 10 秒缓存过期。
+const switchTasks=many=>page.evaluate(flag=>{
+ const now=Date.now;Date.now=()=>now()+11000;window.many=flag
+},many);
+await switchTasks(true);
 await click('任务中心');await click('全选本页');
 assert.strictEqual(await page.locator('.taskRow input:checked').count(),10);
 await click('反选本页');assert.strictEqual(await page.locator('.taskRow input:checked').count(),0);
@@ -537,7 +542,7 @@ await page.waitForFunction(()=>window.removedJobs?.ids.length===32);
 await click('全选筛选结果');await page.getByLabel('任务页码').selectOption('30');await page.getByText('31–32 / 32',{exact:true}).waitFor();await page.getByText('已选 32 / 32',{exact:true}).waitFor();
 await click('清空选择');await click('只选失败');await page.getByText('已选 2 / 32',{exact:true}).waitFor();
 assert.strictEqual(await page.locator('.taskRow input:checked').count(),1);
-await click('追更墙');await page.evaluate(()=>window.many=false);
+await click('追更墙');await switchTasks(false);
 await click('任务中心');await page.getByText('下载失败',{exact:true}).waitFor();
 await page.locator('#secondary input[type=checkbox]').check();await click('换源补集');
 assert(!await page.evaluate(()=>window.changed));await click('换源补集');

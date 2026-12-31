@@ -145,6 +145,11 @@ class Recovery(unittest.TestCase):
         plan=p.handle_page_action("task_change",args,self.ctx)
         self.assertEqual(p.handle_page_action("task_change",dict(args,confirmed=True,token=plan["token"]),self.ctx)["deleted"],1)
         self.c.user_id=123
+        self.assertTrue(p.load_state(self.ctx)["stage_retry"]["manual"])
+        result=p.handle_page_action("stage_verify",{},self.ctx)
+        self.assertTrue(result["verified"])
+        self.assertFalse(result["resume"])
+        self.assertNotIn("stage_retry",p.load_state(self.ctx))
         self.assertEqual(self.submit(),1)
 
     def test_deleted_guard(self):

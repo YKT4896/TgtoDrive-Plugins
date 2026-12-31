@@ -2515,7 +2515,10 @@ def resume_stage_queue(context,state,params):
     with closing(sqlite3.connect(reconcile.jobs_path(context))) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():return False
         scopes={r[0] for r in db.execute("SELECT DISTINCT scope FROM jobs WHERE status='queue' AND kind='磁力' AND id LIKE '%:115'")}
-    if not scopes:return False
+    if not scopes:
+        # 目录已核验且队列已清空，旧账号错误不应继续阻止新任务。
+        state.pop("stage_retry",None)
+        return False
     cfg=dict(defaults(),**params)
     include,exclude=scope_filters(cfg)
     feeds=[uid(feed) for feed in combined(params,state) if scope_id(feed,include,exclude,"115",cfg["shares"]) in scopes]
@@ -2554,11 +2557,12 @@ def cloud_action(action,payload,context,state,params):
             # 目录检查和本地队列调度分别报告，后者失败不能推翻网盘核对结果。
             resume=False
             warning=""
+            had_retry="stage_retry" in state
             try:
                 resume=resume_stage_queue(context,state,params)
             except (sqlite3.Error,OSError,ValueError,RuntimeError,KeyError,TypeError):
                 warning="排队任务未能重新调度，请稍后点「检查并转存」。"
-            if state.pop("stage_error",None) or resume:
+            if state.pop("stage_error",None) or resume or (had_retry and "stage_retry" not in state):
                 try:save_state(state,context)
                 except OSError:
                     resume=False

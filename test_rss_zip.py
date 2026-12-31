@@ -1438,10 +1438,15 @@ class Test(unittest.TestCase):
                 return original(address,*a,**kw)
             with patch.object(m,"request",backup):
                 self.ctx["params"]["auto_fill"]=True
+                self.ctx["params"]["upgrade"]=False
                 self.act("scan",id=fid)
                 for i in range(2):self.act("discover",id=fid)
                 self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],13)
                 self.assertFalse(any(x[1]["link"].endswith("065") for x in self.srv.calls))
+                self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],0)
+                self.ctx["params"]["upgrade"]=True
+                self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],1)
+                self.assertTrue(self.srv.calls[-1][1]["link"].endswith("065"))
                 self.assertEqual(self.act("submit_scan",id=fid,confirmed=True)["accepted"],0)
 
     def test_manual_submit_and_switch(self):
