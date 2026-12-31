@@ -144,10 +144,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
             env=getproxies_environment()
             proxies={k:env.get(k) or env["all"] for k in ("http","https") if env.get(k) or env.get("all")}
     opener = build_opener(ProxyHandler(proxies), NoRedirect())
-    headers = {"User-Agent": "RSSFollow/0.1.20", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "RSSFollow/0.1.21", "Accept-Encoding": "identity"}
     if url.startswith(mikan.ROOT+"/Home/Episode/") and not token:headers["Cookie"]="mikan-ui=yuzu"
     if host=="api.bgm.tv":
-        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.20 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
+        headers.update({"User-Agent":"YKT4896/TgtoDrive-Plugins/0.1.21 (https://github.com/YKT4896/TgtoDrive-Plugins)","Content-Type":"application/json"})
     if token:
         headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -3335,10 +3335,23 @@ def safe_action(action,payload,context,state,params):
         if action=="task_list":
             return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True,payload.get("category"),payload.get("sid"),payload.get("episodes"),str(payload.get("query",""))[:100],payload.get("group") is True,drive=payload.get("drive",""),compact=payload.get("compact") is True,limit=10 if payload.get("limit")==10 else 30)
         if action=="task_change" and payload.get("op")=="delete":
+            hidden=state.get("hidden_jobs",[])
             result=reconcile.delete_records(context,state,payload)
             if "deleted" not in result:return result
-            save_state(state,context)
-            return dict(result,tasks=reconcile.overview(reconcile.tasks(context),state.get("series",{})))
+            if hidden!=state.get("hidden_jobs",[]):save_state(state,context)
+            if payload.get("intermediate"):return result
+            # 事务已提交。刷新失败也必须返回删除回执，不能重发写请求。
+            try:
+                ledger=reconcile.tasks(context)
+                result["tasks"]=reconcile.overview(ledger,state.get("series",{}))
+                view=payload.get("view")
+                if isinstance(view,dict):
+                    result["page"]=reconcile.page(context,state,max(0,int(view.get("offset",0))),
+                        view.get("issues") is True,view.get("category"),view.get("sid"),view.get("episodes"),
+                        str(view.get("query",""))[:100],view.get("group") is True,drive=view.get("drive",""),limit=10,known=ledger)
+            except (ValueError,TypeError,KeyError,sqlite3.Error,OSError):
+                result["refreshRequired"]=True
+            return result
         if action=="task_change":
             wake=set()
             skipped=reconcile.manage(context,state,payload.get("ids"),payload.get("op"),payload.get("confirmed"),payload.get("partial") is True,wake)

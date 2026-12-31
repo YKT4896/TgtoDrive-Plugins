@@ -260,10 +260,10 @@ def overview(known,shows):
     return dict(counts=counts,rows=rows)
 
 
-def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30):
+def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30,known=None):
     shows=state.get("series",{})
     rows=[]
-    known=tasks(context)
+    if known is None:known=tasks(context)
     providers={}
     replaced={position(t,shows) for t in known.values() if t["phase"] not in TERMINAL}
     for t in known.values():
@@ -406,10 +406,17 @@ def delete_records(context,state,payload):
         plan=[]
         protected=0
         stopped=0
-        retained=locks(db)
+        marks=",".join("?" for _ in ids)
+        def selected(table,fields,exists):
+            if not exists:return {}
+            return {key:tuple(values) for key,*values in db.execute(
+                f"SELECT id,{fields} FROM {table} WHERE id IN ({marks})",ids)}
+        retained=selected("stopped_jobs","sid,ep,title","stopped_jobs" in tables)
+        jobs=selected("jobs","status,title,ticket","jobs" in tables)
+        staged_rows=selected("stage.handoff","phase,updated,body",staged)
         for key in ids:
-            job=db.execute("SELECT status,title,ticket FROM jobs WHERE id=?",(key,)).fetchone() if "jobs" in tables else None
-            row=db.execute("SELECT phase,updated,body FROM stage.handoff WHERE id=?",(key,)).fetchone() if staged else None
+            job=jobs.get(key)
+            row=staged_rows.get(key)
             if not job and not row and key in retained and mode=="release":
                 plan.append((key,None,None))
                 continue
@@ -451,10 +458,12 @@ def delete_records(context,state,payload):
                 db.execute("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)",(key,sid,ep,disk))
             else:
                 db.execute("DELETE FROM dedup WHERE id=?",(key,))
-            if row:db.execute("DELETE FROM stage.handoff WHERE id=?",(key,))
-            for table in ("jobs","selection","job_targets","rejected"):
-                if table in tables:db.execute("DELETE FROM "+table+" WHERE id=?",(key,))
         deleted={r[0] for r in plan}
+        if deleted:
+            marks=",".join("?" for _ in deleted)
+            for table in ("jobs","selection","job_targets","rejected","stage.handoff"):
+                if table in tables or (table=="stage.handoff" and staged):
+                    db.execute(f"DELETE FROM {table} WHERE id IN ({marks})",tuple(deleted))
         state["hidden_jobs"]=[k for k in state.get("hidden_jobs",[]) if k not in deleted]
         return dict(deleted=len(plan),protected=protected)
 

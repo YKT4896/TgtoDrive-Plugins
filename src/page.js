@@ -149,6 +149,7 @@ let pendingCall=null,queuedCalls=0,revision=0;
 const recentReads=new Map(),inProgress=new Map();
 let secondary='',subQuery='',lastStock=0;
 const positions=new Map();
+let taskDirty=false;
 let taskView=[],subPage=0,subFilter='',calendarToday=true;
 function switchPage(next){
  clearTimeout(timer);clearTimeout(rememberTimer);++finding;
@@ -160,6 +161,7 @@ function switchPage(next){
  if(!logs)$('find').value=subQuery;
  $('secondary').replaceChildren();
  if(state)render(state);
+ refreshAfterTasks();
  window.scrollTo(0,positions.get(next)||0)
 }
 function mark(node,color){
@@ -362,6 +364,12 @@ function discoverShows(initial=''){
 }
 function open(){reset();dialog.showModal();$('url').focus()}
 const panel=$('panel'),body=$('panelBody');
+function refreshAfterTasks(){
+ if(!taskDirty||secondary==='tasks'||panel.open)return;
+ taskDirty=false;
+ invoke('status',{mode:state.mode,page:state.page,query:state.query}).then(s=>{if(s)render(s);else taskDirty=true})
+}
+panel.addEventListener('close',refreshAfterTasks);
 let dirty=false;
 body.addEventListener('input',e=>{
  if(e.target.closest('.seasonForm,.batchPreferences'))dirty=true
@@ -473,7 +481,7 @@ function relative(t){
  const minutes=Math.floor((Date.now()/1000-t)/60);
  return minutes<0?when(t):minutes<1?'刚刚':minutes<60?minutes+' 分钟前':minutes<1440?Math.floor(minutes/60)+' 小时前':when(t)
 }
-async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Map(),query='',group=false,summary='',disk=''){
+async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Map(),query='',group=false,summary='',disk='',snapshot=null){
  const returning=!sid&&secondary!=='tasks';
  if(sid)showPanel('本季任务');
  else if(secondary!=='tasks')switchPage('tasks');
@@ -487,12 +495,12 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  if(sid)panel.classList.add('wide');
  const fetchPage=(i,compact=false)=>invoke('task_list',{offset:i,compact,limit:10,sid,episodes,query,group,drive:disk,issues:issues===true,category:typeof issues==='string'?issues:''});
  const stopClock=elapsed(busy,'正在读取任务',()=>present()&&body.contains(busy));
- const list=await fetchPage(offset);
+ const list=snapshot||await fetchPage(offset);
  stopClock();
  if(!body.contains(busy))return;
  if(!list){busy.textContent='暂未读取到任务。';btn(body,'重新读取任务',()=>tasksPanel(offset,issues,sid,episodes,chosen,query,group,summary,disk));return}
  busy.remove();
- const again=(n=offset,selected=chosen,result='')=>tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk);
+ const again=(n=offset,selected=chosen,result='',page=null)=>tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk,page);
  if(offset&&!list.rows.length)return again(0,chosen,summary);
  const filters=el(body,'details','','taskFilters');filters.open=!!(query||disk);el(filters,'summary','搜索与筛选'+(query?' · '+query:'')+(disk?' · '+drive(disk):''));
  const controls=el(filters,'div','','tools');
@@ -593,7 +601,8 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   for(let i=0;i<ids.length;i+=500){
    if(cancel||!present()||!body.contains(tools)){reset();return}
    const part=ids.slice(i,i+500);
-   const plan=await invoke('task_change',{op:'delete',mode,ids:part});
+   msg.textContent='正在核对所选记录…';
+   const plan=await invoke('task_change',{op:'delete',mode,ids:part});msg.textContent='';
    if(!plan){reset();return}
    plans.push({...plan,ids:part})
   }
@@ -613,17 +622,21 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
    if(retry&&!retry.checked){msg.textContent='请先确认允许重新下载';return}
    if(ack&&!ack.checked){msg.textContent='请先确认停止跟踪所选任务';return}
    box.remove();stop.hidden=false;let done=0,error='';
+   let snapshot=null;
+   const view={offset,issues:issues===true,category:typeof issues==='string'?issues:'',sid,episodes,query,group,drive:disk};
    for(const plan of plans){
     if(cancel||!present()||!body.contains(tools))break;
     if(!plan.count)continue;
-    const r=await invoke('task_change',{op:'delete',mode,allowRetry:!!retry?.checked,ids:plan.ids,token:plan.token,confirmed:true,stopTracking:!!ack?.checked});
+    const intermediate=plan!==plans.at(-1);
+    const finish=elapsed(msg,'正在处理 '+done+' / '+ids.length);
+    const r=await invoke('task_change',{op:'delete',mode,intermediate,view:intermediate?null:view,allowRetry:!!retry?.checked,ids:plan.ids,token:plan.token,confirmed:true,stopTracking:!!ack?.checked});finish();
     if(!r){error=$(sid?'panelError':'error').textContent||'操作中断，请刷新核对';break}
-    done+=r.deleted;state.tasks=r.tasks
+    done+=r.deleted;snapshot=r.page;if(r.tasks){state.tasks=r.tasks;signals()}
    }
    const text=(issues==='retained'?'已解除防重 ':'已删除 ')+done+' 条，保留 '+(ids.length-done)+' 条。'+error;
    TTD.notify(text,error?'warning':'success');
-   if(done){const updated=await invoke('status',{mode:state.mode,page:state.page,query:state.query});if(updated)render(updated)}
-   if(present()&&body.contains(tools))again(0,new Map(),text)
+   if(done){taskDirty=true;refreshAfterTasks()}
+   if(present()&&body.contains(tools))again(offset,new Map(),text,snapshot)
   },'danger')
  }
  async function run(op,title){
