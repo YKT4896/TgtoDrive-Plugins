@@ -55,7 +55,7 @@ $('preferences').onclick=()=>setup();
 $('quickCheck').onclick=()=>$(state.active&&state.connected?'sendNow':'all').click();
 $('forceCheck').onclick=()=>checkNow(state.cards.filter(x=>x.enabled&&!x.waitingSite),$('forceCheck'),undefined,false,[],false,true);
 $('checkMenu').addEventListener('click',e=>{if(e.target.tagName==='BUTTON')$('checkMenu').open=false});
-document.addEventListener('pointerdown',e=>{for(const id of ['health','checkMenu'])if(!$(id).contains(e.target))$(id).open=false});
+document.addEventListener('click',e=>{for(const id of ['health','checkMenu'])if(!$(id).contains(e.target))$(id).open=false});
 function signals(){
  if(!state)return;
  const feeds=state.cards.filter(c=>c.enabled&&!c.waitingSite);
@@ -557,6 +557,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   menu.onchange=()=>filterTasks(extra[menu.selectedIndex-1][0])
  }
  const actions=el(body,'div','','tools');
+ if(!sid)btn(actions,'管理缺集',()=>refillPanel());
  btn(actions,'刷新列表',()=>{recentReads.clear();again()});
  btn(actions,'继续处理全部任务',async e=>{
   const b=e.currentTarget;
@@ -787,22 +788,29 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
 }
 $('tasks').onclick=()=>{if(secondary!=='tasks')tasksPanel(...taskView)};
 $('refill').onclick=refillPanel;
-async function refillPanel(){
+async function refillPanel(only=""){
+ if(typeof only!=="string")only="";
  showPanel('补番中心');
  const host=el(body,'div');
  const data=await invoke('workspace',{op:'refills'});
  if(!data||!body.contains(host))return;
+ if(only&&!data.pending){
+  data.items=data.items.filter(x=>x.id===only);
+  btn(host,'显示全部番剧',()=>refillPanel())
+ }
  if(data.note)note(data.note,host);
  if(data.pending){
   note('已确认计划剩余 '+data.pending+' 集。停止后不再派发剩余集数，网盘已接单的任务继续。',host);
   btn(host,'停止剩余补番',async e=>{
    const r=await invoke('workspace',{op:'cancel_refill'},e.currentTarget);
-   if(r){state.manualPending=0;refillPanel()}
+   if(r){state.manualPending=0;background(state);refillPanel()}
   });return
  }
  const sum=fn=>data.items.reduce((n,x)=>n+fn(x),0);
- note('库存缺集 '+sum(x=>x.missing)+' · 在途 '+sum(x=>x.waiting)+' · 实际待补 '+sum(x=>x.gaps.length)+' · 有候选 '+sum(x=>x.available.length),host);
- note('只列出库存已核实的可追番剧。勾选后确认，离开页面后按集复查并派发。没有候选的集数也可尝试检索。',host);
+ note('库存缺集 '+sum(x=>x.missing)+' · 在途 '+sum(x=>x.waiting)+' · 实际待补 '+sum(x=>x.gaps.length)+' · 有候选 '+sum(x=>x.gaps.filter(ep=>x.available.includes(ep)).length),host);
+ if(!data.items.length)note('暂无可补的已核实缺集。请确认已选择媒体库并同步库存。',host);
+ const help=el(host,'details');el(help,'summary','哪些集数可以补？');
+ note('已核实缺集会排除在途、已拥有和忽略项。确认计划后按集复查，未找到候选的集数也可检索。',help);
  const tools=el(host,'div','','tools');
  btn(tools,'重新核对库存',()=>$('stockCheck').click());
  const fields=[],counter=note('',host);
@@ -813,7 +821,7 @@ async function refillPanel(){
   if(!asking){asking=true;submit.textContent='确认后台补番 '+picked.length+' 集';return}
   const items={};for(const x of picked)(items[x.id]??=[]).push(x.ep);
   const r=await invoke('workspace',{op:'plan_refill',items,confirmed:true},e.currentTarget);
-  if(r){state.manualPending=r.pending;refillPanel()}
+  if(r){state.manualPending=r.pending;background(state);refillPanel()}
  },'primary');
  function count(){
   asking=false;submit.textContent='确认补番';
@@ -825,8 +833,8 @@ async function refillPanel(){
  btn(tools,'全选有候选的集数',()=>{for(const f of fields)f.field.checked=f.available;count()});
  btn(tools,'清空选择',()=>{for(const f of fields)f.field.checked=false;count()});
  for(const x of data.items){
-  const d=el(host,'details','','taskGroup');d.open=!!x.suggested;
-  el(d,'summary',x.name+' · 第 '+x.season+' 季 · 待补 '+x.gaps.length+' 集');
+  const d=el(host,'details','','taskGroup');d.open=!!only||!!x.suggested;
+  el(d,'summary',x.name+' · 第 '+x.season+' 季 · 待补 '+x.gaps.length+' 集 · 在途 '+x.waiting+' 集');
   const bar=el(d,'div','','tools');
   btn(bar,'选择本季',()=>{for(const f of fields)if(f.id===x.id)f.field.checked=true;count()});
   btn(bar,'查看或更换资源',async e=>{
@@ -1329,6 +1337,11 @@ function editSeason(x){
  el(info,'h2',x.name);
  if(x.source_off)note('来源已暂停或移除。请在我的订阅中恢复，或到订阅番剧重新追番。',info);
  const owned=x.confirmed||x.owned||[],available=x.available||[],inFlight=new Set([...(x.sent||[]),...(x.processing||[]),...(x.downloaded||[]),...(x.pending_check||[]),...(x.queuedEpisodes||[]),...(x.organized||[])].filter(i=>!owned.includes(i)));
+ const quick=el(info,'div','','tools');
+ const linked=state.cards.filter(c=>c.enabled&&!c.waitingSite&&x.feeds?.includes(c.id));
+ if(linked.length)btn(quick,'检查本季更新',e=>{panel.close();checkNow(linked,e.currentTarget,x.id,false)});
+ if(x.verified&&!x.stopped&&x.gaps?.length)btn(quick,'手动补番',()=>refillPanel(x.id),'primary');
+ if(inFlight.size)btn(quick,'查看在途任务',()=>tasksPanel(0,false,x.id,[...inFlight]));
  const stats=el(info,'div','','stats');
  const uncertain=x.stockRequired&&!x.verified;
  const gapCount=x.verified&&x.stock_reason!=='缺号字段待核实'?(x.stockGaps||[]).length:x.summaryMissing;

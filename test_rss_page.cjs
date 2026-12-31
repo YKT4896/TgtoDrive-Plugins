@@ -367,7 +367,7 @@ if(process.env.RSS_RECOVERY_UI){
 }
 if(process.env.RSS_STOCK_UI){
  await page.evaluate(()=>{const s=window.demo;Object.assign(s,{inventoryEnabled:true,stockSynced:Date.now()/1000,stockDue:Date.now()/1000+21600,stockServer:'测试库',connected:true,cards:[{id:'example',name:'星海',enabled:true}]});const call=window.TTD.call;window.order=[];window.TTD.call=async(a,p)=>{window.order.push(a);if(a==='submit_scan')window.payload=p;return call(a,p)};document.querySelector('#refresh').onclick()});
- await page.getByText(/预计核对/).first().waitFor();
+ await page.locator('#healthText').click();await page.getByText(/预计核对/).first().waitFor();
  await page.locator('#checkMenu summary').click();await click('同步订阅');
  await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('未提交下载'));
  assert(await page.evaluate(()=>order.includes('verify_stock')&&order.indexOf('verify_stock')<order.indexOf('scan')));

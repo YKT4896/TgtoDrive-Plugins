@@ -3191,7 +3191,7 @@ def refill_options(state,params,context):
         waiting=set(x["processing"]+x["downloaded"]+x["pending_check"]+x["organized"]+x["queuedEpisodes"]+x["sent"])
         gaps=sorted(set(x["gaps"])&missing-waiting)
         rows.append(dict(id=x["id"],name=x["name"],season=x["season"],feeds=x["feeds"],
-                         missing=len(missing),waiting=len(waiting&missing),gaps=gaps,available=x["available"],
+                         missing=len(missing),waiting=len(waiting&missing),gaps=gaps,available=sorted(set(x["available"])&set(gaps)),
                          suggested=x.get("suggestFill",False)))
     return sorted(rows,key=lambda x:not x["suggested"])
 
