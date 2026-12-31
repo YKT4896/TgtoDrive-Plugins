@@ -334,12 +334,13 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         r["hidden"]=r["id"] in hidden and r["phase"]!="已停止跟踪"
         r["orphan"]=r["sid"] not in shows
         r["name"]=shows.get(r["sid"],{}).get("name","")
+        r["season"]=shows.get(r["sid"],{}).get("season")
         threshold=600 if r["phase"] in ("已下载","待改名","改名待核对","待移交","移交待核对") else 3600 if r["phase"]=="已整理，待核实" else 1800
         age=r["waitingSeconds"]=0 if r["done"] or r.get("paused") else elapsed(r)
         r["stalled"]=age>=threshold
         if age>=21600:r["issue"]=True
     rows=[r for r in rows if r["hidden"]==(category=="hidden") and r["waitingSeconds"]>=wait]
-    rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
+    rows.sort(key=lambda r:(r["name"],r["sid"] or "",r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
     phases={"queue":{"待提交"},"rename":{"已下载","待改名","改名待核对"},"handoff":{"待移交","移交待核对"},
             "sync":{"已整理，待核实"},"library":{"已入库","库存已确认"}}
     if category in phases:
@@ -367,7 +368,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         rows=[r for r in rows if r["issue"]]
     if all_ids:return {r["id"] for r in rows}
     if compact:
-        fields=("id","phase","orphan","done","issue","hidden","checkable","sid","ep","ignored")
+        fields=("id","phase","orphan","done","issue","hidden","checkable","sid","ep","ignored","pausable","paused")
         def short(r):
             v={k:r[k] for k in fields if k in r}
             if r.get("events"):v["events"]=[r["events"][-1][:1]]

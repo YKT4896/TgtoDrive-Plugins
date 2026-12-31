@@ -162,7 +162,7 @@ const recentReads=new Map(),inProgress=new Map();
 let secondary='',subQuery='',lastStock=0;
 const positions=new Map();
 let taskDirty=false;
-let taskView=[],subPage=0,subFilter='',calendarToday=true;
+let taskSize=10,taskView=[],subPage=0,subFilter='',calendarToday=true;
 function switchPage(next){
  clearTimeout(timer);clearTimeout(rememberTimer);++finding;
  const previous=secondary||logs;
@@ -512,7 +512,7 @@ function relative(t){
  const minutes=Math.floor((Date.now()/1000-t)/60);
  return minutes<0?when(t):minutes<1?'刚刚':minutes<60?minutes+' 分钟前':minutes<1440?Math.floor(minutes/60)+' 小时前':when(t)
 }
-async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Map(),query='',group=false,summary='',disk='',snapshot=null,origin='',wait=''){
+async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Map(),query='',group=true,summary='',disk='',snapshot=null,origin='',wait=''){
  const returning=!sid&&secondary!=='tasks';
  if(sid)showPanel('本季任务');
  else if(secondary!=='tasks')switchPage('tasks');
@@ -524,7 +524,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  }
  const busy=el(body,'p','正在读取任务…','muted');
  if(sid)panel.classList.add('wide');
- const fetchPage=(i,compact=false)=>invoke('task_list',{offset:i,compact,limit:10,sid,episodes,query,group,drive:disk,origin,wait,issues:issues===true,category:typeof issues==='string'?issues:''});
+ const fetchPage=(i,compact=false)=>invoke('task_list',{offset:i,compact,limit:taskSize,sid,episodes,query,group,drive:disk,origin,wait,issues:issues===true,category:typeof issues==='string'?issues:''});
  const stopClock=elapsed(busy,'正在读取任务',()=>present()&&body.contains(busy));
  const list=snapshot||await fetchPage(offset);
  stopClock();
@@ -585,7 +585,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  const fail=r=>['下载失败','文件缺失'].includes(r.phase);
  const eligible=(r,op)=>{
   if(issues==='retained')return false;
-  if(op==='suspend'||op==='proceed')return r.pausable;
+  if(op==='suspend'||op==='proceed')return r.pausable&&!!r.paused===(op==='proceed');
   if(op==='check')return r.checkable;
   if(r.orphan&&!['hide','unhide'].includes(op))return false;
   if(op==='hide')return !r.hidden;
@@ -666,7 +666,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
    if(ack&&!ack.checked){msg.textContent='请先确认停止跟踪所选任务';return}
    box.remove();stop.hidden=false;let done=0,error='';
    let snapshot=null;
-   const view={offset,issues:issues===true,category:typeof issues==='string'?issues:'',sid,episodes,query,group,drive:disk,origin,wait};
+   const view={offset,limit:taskSize,issues:issues===true,category:typeof issues==='string'?issues:'',sid,episodes,query,group,drive:disk,origin,wait};
    for(const plan of plans){
     if(cancel||!present()||!body.contains(tools))break;
     if(!plan.count)continue;
@@ -719,17 +719,22 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   TTD.notify(result,reason||failed||cancel?'warning':'success');
   if(present()&&body.contains(tools))again(offset,chosen,result)
  }
- for(const [op,title] of [['check','核对所选'],['retry','重试原资源'],['alternate','换源补集'],['missing','标记文件已不存在'],['ignore','忽略此集'],['restore','恢复追更'],['hide','隐藏记录'],['unhide','恢复显示']])
+ for(const [op,title] of [['suspend','暂停所选'],['proceed','继续所选'],['check','核对所选'],['retry','重试原资源'],['alternate','换源补集'],['missing','标记文件已不存在'],['ignore','忽略此集'],['restore','恢复追更'],['hide','隐藏记录'],['unhide','恢复显示']])
   buttons.push([op,btn(tools,title,()=>run(op,title))]);
  let last=null,section;
  for(const row of list.rows){
-  if(group&&last!==row.name){
-   section=el(body,'details','','taskGroup');section.open=true;el(section,'summary',row.name||'未识别番剧');last=row.name
+  if(group&&last!==(row.sid||row.name||'_')){
+   last=row.sid||row.name||'_';
+   const members=list.rows.filter(x=>(x.sid||x.name||'_')===last);
+   section=el(body,'details','','taskGroup');section.open=members.length<=3||!!sid;
+   const done=members.filter(x=>x.done).length,bad=members.filter(x=>x.issue).length;
+   el(section,'summary',(row.name||'未识别番剧')+(row.season?' · 第 '+row.season+' 季':'')+' · 本页 '+members.length+' 项 · 完成 '+done+(bad?' · 异常 '+bad:''));
+   if(row.sid)btn(section,'选择本季全部匹配项',()=>select(r=>r.sid===row.sid));
   }else if(!group&&row.done&&!section){
    section=el(body,'details','','taskGroup');el(section,'summary','已完成 · 本页 '+list.rows.filter(r=>r.done).length+' 项')
   }
   if(chosen.has(row.id))chosen.set(row.id,row);
-  const box=el(section||body,'div','','taskRow'),label=el(box,'label');
+  const box=el(section||body,'div','','taskRow compactJob'),label=el(box,'label');
   const check=el(label,'input');check.type='checkbox';
   const i=checks.push([row,check])-1;
   check.onclick=e=>{
@@ -740,9 +745,9 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
    }
    anchor=i;reflect()
   };
-  el(label,'span',row.title);if(row.orphan)el(box,'small','失去关联 · 可清理记录','warn');
-  if(row.origin)el(box,'small',row.origin);
-  if(row.drive)el(box,'small',drive(row.drive)+(row.events?.length?' · 最近变化 '+relative(row.events.at(-1)[0]):''));
+  const title=el(label,'span',group&&row.ep?'第 '+row.ep+' 集 · '+(row.title.match(/(?:2160p|1080p|720p|4k)/i)?.[0]||row.title):row.title);
+  title.title=row.title;if(row.orphan)el(box,'small','失去关联 · 可清理记录','warn');
+  el(box,'small',[row.drive&&drive(row.drive),row.origin].filter(Boolean).join(' · '));
   mark(el(box,'small',(row.ignored?'已忽略 · ':'')+row.phase+(row.note?' · '+row.note:''),row.issue?'warn':'muted'),row.issue?'red':/入库/.test(row.phase)?'green':/整理|移交/.test(row.phase)?'purple':/下载|改名/.test(row.phase)?'blue':'gray');
   if(row.paused)el(box,'small','已暂停插件处理，网盘下载不受影响','warn');
   if(row.waitingSeconds)el(box,'small','本阶段无新进展 '+(row.waitingSeconds<60?'不足 1 分钟':Math.floor(row.waitingSeconds/60)+' 分钟'));
@@ -757,8 +762,8 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
    btn(one,'删除并保留防重',()=>single(()=>deletion('keep')),'danger')
   }
   btn(one,issues==='retained'?'解除本条防重':'删除此项并允许重新下载',()=>single(()=>deletion('release')),'danger');
-  if(row.lastChecked)el(box,'small','最近核对 '+relative(row.lastChecked)+(row.evidence?' · '+row.evidence:''));
-  if(row.observedName)el(box,'small',row.observedName+(row.fileBytes?' · '+(row.fileBytes/1048576).toFixed(1)+' MiB':''));
+  if(row.lastChecked)el(menu,'small','最近核对 '+relative(row.lastChecked)+(row.evidence?' · '+row.evidence:''));
+  if(row.observedName)el(menu,'small',row.observedName+(row.fileBytes?' · '+(row.fileBytes/1048576).toFixed(1)+' MiB':''));
   if(row.nextCheck>Date.now()/1000&&row.issue)el(box,'small',state.control?.auto===false?'自动检查已暂停':'预计重试 '+when(row.nextCheck));
   const d=el(box,'details');el(d,'summary','处理记录与文件名');
   for(const [at,phase] of row.events||[])el(d,'small',when(at)+' · '+(phase==='已入库'?'TTD 已整理':phase));
@@ -773,12 +778,15 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   })
  }
  const nav=el(body,'div','','tools pages');selector.before(nav);
- if(list.count>10){
+ const perPage=el(nav,'select');perPage.setAttribute('aria-label','每页任务数');
+ for(const n of [10,20,50])el(perPage,'option','每页 '+n+' 条').value=n;
+ perPage.value=taskSize;perPage.onchange=()=>{taskSize=+perPage.value;again(0)};
+ if(list.count>taskSize){
   const jump=el(nav,'select');jump.setAttribute('aria-label','任务页码');
-  for(let i=0;i<list.count;i+=10)el(jump,'option',Math.floor(i/10)+1+' / '+Math.ceil(list.count/10)).value=i;
+  for(let i=0;i<list.count;i+=taskSize)el(jump,'option',Math.floor(i/taskSize)+1+' / '+Math.ceil(list.count/taskSize)).value=i;
   jump.value=offset;jump.onchange=()=>again(+jump.value)
  }
- if(offset)btn(nav,'上一页',()=>again(Math.max(0,offset-10)));
+ if(offset)btn(nav,'上一页',()=>again(Math.max(0,offset-taskSize)));
  el(nav,'span',(offset+1)+'–'+(offset+list.rows.length)+' / '+list.count);
  if(offset+list.rows.length<list.count)btn(nav,'下一页',()=>again(offset+list.rows.length));
  if(matchMedia('(max-width:640px)').matches)body.append(tools);

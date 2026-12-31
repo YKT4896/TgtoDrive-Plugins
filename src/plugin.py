@@ -3728,7 +3728,7 @@ def safe_action(action,payload,context,state,params):
                 (Path(context["data_dir"])/name).unlink(missing_ok=True)
             return dashboard(params,state,context)
         if action=="task_list":
-            return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True,payload.get("category"),payload.get("sid"),payload.get("episodes"),str(payload.get("query",""))[:100],payload.get("group") is True,drive=payload.get("drive",""),compact=payload.get("compact") is True,limit=10 if payload.get("limit")==10 else 30,origin=str(payload.get("origin","")),wait=int(payload.get("wait") or 0))
+            return reconcile.page(context,state,max(0,int(payload.get("offset",0))),payload.get("issues") is True,payload.get("category"),payload.get("sid"),payload.get("episodes"),str(payload.get("query",""))[:100],payload.get("group") is True,drive=payload.get("drive",""),compact=payload.get("compact") is True,limit=payload["limit"] if payload.get("limit") in (10,20,50) else 30,origin=str(payload.get("origin","")),wait=int(payload.get("wait") or 0))
         if action=="task_change" and payload.get("op")=="delete":
             hidden=state.get("hidden_jobs",[])
             result=reconcile.delete_records(context,state,payload)
@@ -3743,7 +3743,7 @@ def safe_action(action,payload,context,state,params):
                 if isinstance(view,dict):
                     result["page"]=reconcile.page(context,state,max(0,int(view.get("offset",0))),
                         view.get("issues") is True,view.get("category"),view.get("sid"),view.get("episodes"),
-                        str(view.get("query",""))[:100],view.get("group") is True,drive=view.get("drive",""),limit=10,known=ledger,origin=str(view.get("origin","")),wait=int(view.get("wait") or 0))
+                        str(view.get("query",""))[:100],view.get("group") is True,drive=view.get("drive",""),limit=view["limit"] if view.get("limit") in (20,50) else 10,known=ledger,origin=str(view.get("origin","")),wait=int(view.get("wait") or 0))
             except (ValueError,TypeError,KeyError,sqlite3.Error,OSError):
                 result["refreshRequired"]=True
             return result

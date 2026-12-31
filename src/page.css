@@ -418,3 +418,14 @@ nav .minor button{font-size:13px;padding:5px 0}
 #guide{padding:4px 0;background:none}
 #background{font-size:13px}
 @media(max-width:600px){main header #health{grid-column:1/-1;grid-row:2;margin:0}nav .minor{width:100%;justify-content:space-between;gap:3px}nav .minor button{font-size:12px}}
+
+main .taskGroup{border:1px solid var(--line);border-radius:12px;margin:10px 0;padding:10px 14px}
+main .taskGroup>summary{padding:5px 0;color:var(--accent)}
+main #secondary .compactJob,main #panelBody .compactJob{display:grid;grid-template-columns:minmax(145px,2fr) minmax(85px,1fr) minmax(85px,1fr) auto auto;gap:5px 12px;align-items:center;padding:9px 0}
+main .compactJob label{margin:0;min-width:0;display:flex;align-items:center;gap:8px}
+main .compactJob label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main .compactJob input{width:auto;flex:none;margin:0}
+main .compactJob details[open],main .compactJob .warn{grid-column:1/-1}
+main .compactJob small,main .compactJob details{min-width:0;overflow-wrap:anywhere}
+main .pages select{width:auto;max-width:45%}
+@media(max-width:900px){main #secondary .compactJob,main #panelBody .compactJob{grid-template-columns:repeat(2,minmax(0,1fr))}main .compactJob label{grid-column:1/-1}}

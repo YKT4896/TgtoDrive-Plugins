@@ -311,7 +311,7 @@ if(process.env.RSS_RECOVERY_UI){
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='task_check').length),1);
  await page.locator('#matches summary').click();await page.locator('#matches').getByText('星海 - 02').waitFor();
  await page.locator('.art .dot[data-color=green]').waitFor();
- await click('转存已匹配资源（1）');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('提交中断'));
+ await page.locator('#checkMenu summary').click();await click('转存已匹配资源（1）');await page.waitForFunction(()=>document.querySelector('#activity').textContent.includes('提交中断'));
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='verify_stock').length),1);
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='scan').length),1);
  assert.strictEqual(await page.evaluate(()=>order.filter(a=>a==='submit_scan').length),1);
