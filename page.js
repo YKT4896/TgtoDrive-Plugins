@@ -43,6 +43,13 @@ function edit(r,a){
     }));
   });
 }
+function modeUI(){
+  const local=$('local').checked;
+  $('destination').hidden=local;
+  $('modeHint').textContent=local?'仅修改原目录内的文件名，不移动文件，不触发整理。':'改名后移至指定目录，由 TTD 继续整理。';
+  $('apply').textContent=local?'仅改名一次':'改名并回送一次';
+  if(dirty){$('apply').disabled=true;$('execution').textContent='请先保存设置。';}
+}
 async function load(){
   const d=await call('state',{page,waiting:tab==='waiting'});
   for(const b of TTD.root.querySelectorAll('[data-tab]')) b.setAttribute('aria-current',String(b.dataset.tab===tab));
@@ -50,17 +57,24 @@ async function load(){
   if(!dirty){
     for(const k of ['source','target']) $(k).value=d.config[k]||'';
     $('auto').checked=!!d.config.auto;
+    $('local').checked=!!d.config.in_place;
+    $('send').checked=!d.config.in_place;
   }
   if(!d.connected) show('首次使用请点「连接与设置」，保存 TTD OpenAPI Token。');
   $('abandon').hidden=!d.pending;
-  if(d.pending) show('有未完成的移动，下次回送先核对文件位置。');
+  if(d.pending) show('上次任务中断，下次执行将先核对文件位置。');
   $('stats').replaceChildren();
-  for(const k of ['扫描','预览','待确认','已回送']){
+  for(const k of ['扫描','预览','待确认',d.last?.target===null?'已原地改名':'已回送']){
     const card=node($('stats'),'div');node(card,'small','上轮'+k);node(card,'strong',d.last?.counts[k]??'—');
   }
   $('preview').disabled=d.pending; $('apply').disabled=!d.preview;$('cancel').disabled=!d.queued;
-  $('plan').textContent=d.queued ? (d.queued==='apply'?'已排队 · 实际回送':'已排队 · 只预览') : d.config.auto?'自动运行 · 每 '+d.hours+' 小时':'自动回送已关闭';
-  $('summary').textContent='上次完成（北京时间） '+date(d.last?.time)+(d.last?' · '+d.last.source+' → '+d.last.target:'')+(d.config.auto?' · 下次检查不早于 '+date(d.due):'');
+  const operation=d.config.in_place?'仅改名':'改名并回送';
+  $('interval').textContent='每 '+d.hours+' 小时';
+  $('plan').textContent=d.queued ? '已排队 · '+(d.queued==='apply'?operation:'只读检测') : d.config.auto?'自动处理 · '+operation:'自动处理已关闭';
+  $('summary').textContent=d.last?'上次完成 '+date(d.last.time)+' · '+d.last.source+(d.last.target?' → '+d.last.target:' · 原地'):'尚未检测，先选目录或直接测试文件名。';
+  if(d.config.auto)$('summary').textContent+=' · 下次检查不早于 '+date(d.due);
+  $('execution').textContent=d.preview?'将重新扫描并实际修改符合条件的文件。':'先检测监控目录，再执行。';
+  modeUI();
   $('records').replaceChildren();
   $('total').textContent=(tab==='waiting'?'待确认':'文件最近状态')+' · '+d.total;
   $('page').textContent=page+1;$('prev').disabled=!page;$('next').disabled=(page+1)*20>=d.total;
@@ -82,7 +96,7 @@ async function browse(k,stack=[],num=0){
   node(p,'h3','115 / '+stack.map(x=>x.name).join(' / '));
   if(stack.length){
     button(p,'返回上级',()=>browse(k,stack.slice(0,-1)));
-    button(p,'选中当前目录',()=>{$(k).value=parent;dirty=true;p.hidden=true;});
+    button(p,'选中当前目录',()=>{$(k).value=parent;$(k).dispatchEvent(new Event('input'));p.hidden=true;});
   }
   button(p,'关闭',()=>p.hidden=true);
   const list=node(p,'div');for(const x of d.items)button(list,x.name||x.id,()=>browse(k,[...stack,x]));
@@ -90,21 +104,40 @@ async function browse(k,stack=[],num=0){
   if(d.more)button(p,'下一页',()=>browse(k,stack,num+1));
 }
 for(const b of TTD.root.querySelectorAll('[data-tab]'))bind(b,()=>{tab=b.dataset.tab;page=0;return load();});
-for(const k of ['source','target','auto'])$(k).addEventListener('input',()=>dirty=true);
+for(const k of ['source','target','auto','local','send'])$(k).addEventListener('input',()=>{
+  dirty=true;
+  if(k!=='auto')$('auto').checked=false;
+  if(k==='local'||k==='send')$('picker').hidden=true;
+  modeUI();
+});
+bind($('reload'),load);
+bind($('results'),()=>{tab='all';page=0;return load();});
+bind($('sample'),async()=>{
+  const name=$('sampleName').value.trim();
+  if(!name)return show('请输入影片文件名，例如 庆余年第二季/01.mkv。');
+  $('sampleResult').textContent='正在识别…';
+  try{
+    const r=await call('sample',{name});
+    $('sampleResult').textContent=r.new?'建议名称 · '+r.new+' · TMDB '+r.tmdb:'未能唯一匹配，请补充片名、年份或季集信息。';
+  }catch(e){$('sampleResult').textContent='';throw e;}
+});
+$('sampleName').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing)$('sample').click();});
 bind($('pickSource'),()=>browse('source'));bind($('pickTarget'),()=>browse('target'));
 bind($('settings'),()=>TTD.openSettings());
 bind($('detect'),async()=>{
   const d=await call('detect');$('targets').replaceChildren();
   $('detected').textContent='未识别目录 '+(d.source||'未读到，请手选')+' · 扫描来源 '+(d.targets.length||'未读到');
-  for(const id of d.targets)button($('targets'),'回送至 '+id,()=>{$('target').value=id;dirty=true;});
+  for(const id of d.targets)button($('targets'),'回送至 '+id,()=>{$('target').value=id;$('target').dispatchEvent(new Event('input'));});
 });
-bind($('save'),async()=>{
-  await call('save',{source:$('source').value.trim(),target:$('target').value.trim(),auto:$('auto').checked});
-  dirty=false;await load();show('已保存。');
-});
+async function save(){
+  await call('save',{source:$('source').value.trim(),target:$('target').value.trim(),in_place:$('local').checked,auto:$('auto').checked});
+  dirty=false;
+}
+bind($('save'),async()=>{await save();await load();show('已保存。');});
 for(const mode of ['preview','apply','cancel'])bind($(mode),async()=>{
-  if(dirty&&mode!=='cancel')return show('请先保存目录与开关。');
-  await call('queue',{mode});await load();if(mode!=='cancel')TTD.openSettings();
+  if(dirty&&mode==='preview')await save();
+  if(dirty&&mode==='apply')return show('请先保存设置。');
+  await call('queue',{mode:mode==='preview'?'check':mode});await load();if(mode!=='cancel')TTD.openSettings();
 });
 bind($('abandon'),async()=>{
   if(!$('abandon').dataset.confirm){

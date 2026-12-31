@@ -1,4 +1,4 @@
-"""TgtoDrive 整理增强 0.0.1"""
+"""TgtoDrive 整理增强 0.0.2"""
 
 import json
 import sqlite3
@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from rescue_api import TTD, Drive, Stop, cid, directories
-from rescue_names import bundle, infer, key, match, output
+from rescue_names import VIDEO, bundle, infer, key, match, output, parse
 
 
 class Store:
@@ -40,6 +40,10 @@ class Store:
 def inspect_dirs(api, config):
     env = directories(api.call("env"))
     source = config.get("source") or env["source"]
+    if config.get("in_place"):
+        if not source or cid(source) in env["archive"]:
+            raise Stop("请指定归档目录之外的监控目录。")
+        return source, None, env
     target = config.get("target") or (
         env["targets"][0] if len(env["targets"]) == 1 else ""
     )
@@ -57,6 +61,10 @@ def inspect_dirs(api, config):
 
 
 def check_paths(a, b, env):
+    if not b:
+        if set(env["archive"] + env["targets"]).intersection(a):
+            raise Stop("监控目录与原生扫描或归档目录重叠。")
+        return
     if a[-1] in b or b[-1] in a or set(env["archive"]).intersection(a + b):
         raise Stop("目录嵌套或位于归档目录内，已停止。")
     if env["targets"] and not set(env["targets"]).intersection(b):
@@ -74,7 +82,7 @@ def transfer(db, drive, api, env, task):
     """Recover from partial rename or move by reading IDs, never replay blindly."""
     source, target, group = task["parent"], task["target"], task["group"]
     a, left = drive.folder(source)
-    b, right = drive.folder(target)
+    b, right = drive.folder(target) if target else ([], [])
     check_paths(a, b, env)
     if task["root"] not in a:
         raise Stop("原始文件夹已移出监控范围。")
@@ -114,6 +122,13 @@ def transfer(db, drive, api, env, task):
             seen = {x["id"]: x["name"] for x in left}
             if any(seen.get(x["id"]) != x["new"] for x in group if x["id"] in move):
                 raise Stop("改名未全部生效，已保存进度。")
+        if not target:
+            rec = task["record"]
+            rec["sig"][3] = rec["new"]
+            remember(db, rec, "已原地改名")
+            db.put("pending", None)
+            return True
+        if rename:
             b, right = drive.folder(target)
             check_paths(a, b, env)
             if any(
@@ -140,11 +155,14 @@ def run_task(params, db):
         raise Stop("扫描间隔无效。")
     if not mode:
         if not cfg.get("auto") or time.time() < db.get("due", 0):
-            return {"状态": "未到扫描时间或未开启自动回送"}
+            return {"状态": "未到扫描时间或未开启自动处理"}
         mode = "apply"
     started = int(time.time())
     db.put("queued", None)
     write = mode == "apply"
+    manual = mode == "check"
+    local = bool(cfg.get("in_place"))
+    completed = "已原地改名" if local else "已回送"
     if db.get("cool", 0) > time.time():
         raise Stop("请求仍在冷却中。")
     api = TTD(params, db)
@@ -154,11 +172,11 @@ def run_task(params, db):
         root,
         target,
         bool(params.get("subs", True)),
-        bool(params.get("trigger")),
+        bool(params.get("trigger")) and not local,
     ]
     pending = db.get("pending")
     if pending and not write:
-        raise Stop("上次回送中断，请先恢复回送或在任务管理中停止恢复。")
+        raise Stop("上次操作中断，请先恢复任务或在任务管理中停止恢复。")
     if write:
         if db.get("preview") != scope:
             raise Stop("首次使用或目录、设置已变化，请重新预览。")
@@ -167,10 +185,12 @@ def run_task(params, db):
         db.put("preview", None)
     drive = Drive(api)
     path, files = drive.folder(root)
-    dest, targets = drive.folder(target)
+    dest, targets = drive.folder(target) if target else ([], [])
     check_paths(path, dest, env)
     count = {"扫描": 0, "预览": 0, "待确认": 0, "已回送": 0, "跳过": 0}
-    if write and db.get("check_history_until", 0) > time.time():
+    if local:
+        count[completed] = 0
+    if write and not local and db.get("check_history_until", 0) > time.time():
         try:
             for rec in api.archived():
                 remember(db, rec, "已入库")
@@ -185,7 +205,7 @@ def run_task(params, db):
             or not transfer(db, drive, api, env, pending)
         ):
             raise Stop("上次任务未完成，请核对原目录和同名冲突。")
-        count["已回送"] += 1
+        count[completed] += 1
         files = drive.folder(root)[1]
     limits_loaded = False
     occupied = {x["name"].casefold() for x in targets}
@@ -208,6 +228,8 @@ def run_task(params, db):
         for x in entries:
             if x["folder"]:
                 todo.append((x["id"], parts + [x["name"]], None))
+        if local:
+            occupied = set()
         for f, h in infer(entries, parts):
             fid = f["id"]
             count["扫描"] += 1
@@ -232,16 +254,23 @@ def run_task(params, db):
                     )
                 count["跳过"] += 1
                 continue
+            if same and local and status == "已原地改名":
+                count["跳过"] += 1
+                continue
             if same and (
                 status == "已忽略"
-                or (status == "待确认" and time.time() - old["updated"] < 86400)
+                or (
+                    not manual
+                    and status == "待确认"
+                    and time.time() - old["updated"] < 86400
+                )
             ):
                 count["跳过"] += 1
                 continue
             if (
                 attempts >= 100
                 or api.count >= 99
-                or (f["stamp"] and time.time() - f["stamp"] < 600)
+                or (not manual and f["stamp"] and time.time() - f["stamp"] < 600)
             ):
                 count["跳过"] += 1
                 continue
@@ -249,6 +278,7 @@ def run_task(params, db):
                 same
                 and status == "已预览"
                 and not write
+                and not manual
                 and old.get("scope") == scope
                 and time.time() - old["updated"] < 86400
             ):
@@ -286,7 +316,9 @@ def run_task(params, db):
                 for x in group
             ):
                 reason = "目标同名"
-            elif any(x["stamp"] and time.time() - x["stamp"] < 600 for x in group):
+            elif not manual and any(
+                x["stamp"] and time.time() - x["stamp"] < 600 for x in group
+            ):
                 count["跳过"] += 1
                 continue
             elif write and not api.verify(new, item, h["season"], h["episode"]):
@@ -301,7 +333,7 @@ def run_task(params, db):
                 }
                 if transfer(db, drive, api, env, task):
                     occupied.update(x["new"].casefold() for x in group)
-                    count["已回送"] += 1
+                    count[completed] += 1
                     continue
                 reason = "同名冲突"
             else:
@@ -313,14 +345,15 @@ def run_task(params, db):
             count["待确认"] += 1
     if not write:
         db.put("preview", scope)
-    if count["已回送"] and params.get("trigger"):
+    if not local and count["已回送"] and params.get("trigger"):
         api.ai_off()
         result = api.call(
             "organize-history/run", body={"source": "115", "confirmed": True}
         )
         if isinstance(result, dict) and result.get("started") is False:
             raise Stop("文件已回送，TTD 未启动整理，请核对原生任务。")
-    db.put("due", started + hours * 3600 - 60)
+    if not manual or not db.get("due"):
+        db.put("due", started + hours * 3600 - 60)
     db.put(
         "last",
         {
@@ -393,12 +426,15 @@ def action_call(action, p, params, db):
             db.put("preview", None)
         return {"ok": True}
     if action == "save":
+        if p.get("in_place", cfg.get("in_place", False)) is True:
+            p = dict(p, target=cfg.get("target", ""))
         new = {k: cid(p[k]) if p.get(k) else "" for k in ("source", "target")}
-        if new["source"] and new["source"] == new["target"]:
+        new["in_place"] = p.get("in_place", cfg.get("in_place", False)) is True
+        if not new["in_place"] and new["source"] and new["source"] == new["target"]:
             raise Stop("请选择不同目录。")
-        if any(new[k] != cfg.get(k, "") for k in new):
+        if any(new[k] != cfg.get(k, False if k == "in_place" else "") for k in new):
             if p.get("auto") is True:
-                raise Stop("更换目录时请先关闭自动回送，保存并重新预览。")
+                raise Stop("切换模式或目录时请先关闭自动处理，保存并重新检测。")
             if db.get("pending"):
                 raise Stop("请先恢复任务或停止恢复。")
             db.put("preview", None)
@@ -407,18 +443,18 @@ def action_call(action, p, params, db):
         if not new["auto"] and cfg.get("auto"):
             db.put("queued", None)
         if new["auto"] and not db.get("preview"):
-            raise Stop("请先保存目录并完成预览，再开启自动回送。")
+            raise Stop("请先保存并完成手动检测，再开启自动处理。")
         db.put("cfg", new)
         return {"ok": True}
     if action == "queue":
         mode = p.get("mode")
-        if mode == "preview" and db.get("pending"):
+        if mode in ("preview", "check") and db.get("pending"):
             raise Stop("请先完成中断恢复或停止恢复。")
         if mode == "cancel":
             db.put("queued", None)
             return {"ok": True}
         if (
-            mode not in ("preview", "apply")
+            mode not in ("preview", "check", "apply")
             or mode == "apply"
             and not db.get("preview")
         ):
@@ -500,6 +536,19 @@ def action_call(action, p, params, db):
             )
         return {"ok": True}
     api = TTD(params, db, True)
+    if action == "sample":
+        raw = str(p.get("name", "")).strip().replace("\\", "/")
+        if not raw or len(raw) > 512 or Path(raw).suffix.lower() not in VIDEO:
+            raise Stop("请填写带扩展名的影片文件名，可包含上级目录。")
+        *parents, name = raw.split("/")
+        h = parse(name, parents)
+        api.limits()
+        item = match(api, db, h)
+        return {
+            "title": h["title"],
+            "new": output(name, h, item) if item else "",
+            "tmdb": item["id"] if item else "",
+        }
     if action == "detect":
         return directories(api.call("env"))
     if action == "folders":

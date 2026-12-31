@@ -2,20 +2,33 @@
 <header><div><small>115 网盘 · 影视整理</small><h2>整理增强</h2></div><button id="settings">连接与设置</button></header>
 <nav><button data-tab="home">任务管理</button><button data-tab="waiting">待确认</button><button data-tab="all">处理记录</button></nav>
 <p id="message" role="status"></p>
-<section id="home"><button hidden id="abandon">停止恢复并暂停自动回送</button>
+<section id="home"><button hidden id="abandon">停止恢复并暂停自动处理</button>
+<header><h3 id="plan">任务状态</h3><button id="reload">刷新结果</button></header>
 <div id="stats"></div>
-<article>
-<header><h3>回送目录</h3><button id="detect">读取 TTD 配置</button></header>
-<p id="detected">留空跟随 TTD 设置。多个扫描来源时，请选择一个回送目录。</p>
-<label for="source">监控目录</label><div class="row"><input id="source" placeholder="跟随未识别目录，或输入 CID" inputmode="numeric"><button id="pickSource">选择目录</button></div>
-<label for="target">回送目录</label><div class="row"><input id="target" placeholder="跟随唯一扫描来源，或输入 CID" inputmode="numeric"><button id="pickTarget">选择目录</button></div>
-<div id="targets" class="row"></div><div id="picker" hidden></div>
-<p>请确认回送目录属于原生扫描来源。手动填写时请使用 115 目录 ID。</p>
-<header><label><input type="checkbox" id="auto"> 自动改名并回送</label><button id="save">保存目录与开关</button></header>
+<p id="summary"></p>
+<article class="quick">
+<header><h3>手动检测</h3><small>只读 · 不改名、不移动</small></header>
+<div class="row"><input id="sampleName" aria-label="测试文件名" placeholder="例如 庆余年第二季/01.mkv"><button id="sample">测试文件名</button></div>
+<p id="sampleResult" role="status"></p>
+<div class="row"><button id="preview" class="primary">检测监控目录</button><button id="results">查看结果</button><button id="cancel">取消排队</button></div>
+<small>目录检测请在弹窗点「运行」。新文件也可预览，实际修改仍需静置 10 分钟。</small>
 </article>
-<article><h3 id="plan">本次任务</h3><p id="summary"></p>
-<p>先保存目录。提交后在弹窗中点「运行」，也可等待下一次每小时第 17 分钟自动执行。新提交会替换待执行任务。</p>
-<div class="row"><button id="preview" class="primary">提交预览</button><button id="apply">提交一次回送</button><button id="cancel">取消排队</button></div></article>
+<article>
+<header><h3>处理方式</h3><button id="detect">读取 TTD 配置</button></header>
+<div class="modes">
+<label><input type="radio" name="method" id="local"> 仅改名</label>
+<label><input type="radio" name="method" id="send" checked> 改名并回送</label>
+</div>
+<p id="modeHint"></p>
+<p id="detected"></p>
+<label for="source">监控目录</label><div class="row"><input id="source" placeholder="跟随未识别目录，或输入 CID" inputmode="numeric"><button id="pickSource">选择目录</button></div>
+<div id="destination"><label for="target">回送目录</label><div class="row"><input id="target" placeholder="跟随唯一扫描来源，或输入 CID" inputmode="numeric"><button id="pickTarget">选择目录</button></div>
+<div id="targets" class="row"></div>
+<p>回送目录须属于 TTD 的扫描来源。</p></div><div id="picker" hidden></div>
+<header><label><input type="checkbox" id="auto"> 定时自动处理 <small id="interval"></small></label><button id="save">保存设置</button></header>
+</article>
+<article><header><div><h3>手动执行</h3><small id="execution"></small></div><button id="apply">执行一次</button></header>
+<p>提交后在弹窗点击「运行」。已排队的任务也会在每小时第 17 分钟由 TTD 检查执行。</p></article>
 </section>
 <section id="history" hidden><header><h3 id="total"></h3><button id="refresh">刷新</button></header><div id="records"></div>
 <div class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></section>

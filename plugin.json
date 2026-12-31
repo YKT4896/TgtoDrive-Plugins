@@ -1,6 +1,6 @@
 {
-  "schema_version": 1, "id": "media-rescue", "version": "0.0.1",
-  "name": "整理增强", "author": "一颗糖", "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。先在侧边栏选择目录并预览，确认后再开启回送。",
+  "schema_version": 1, "id": "media-rescue", "version": "0.0.2",
+  "name": "整理增强", "author": "一颗糖", "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。手动检测后，可选原地改名或改名并回送。",
   "entry": "plugin.py", "timeout": 1800,
   "heartbeat": {"cron":"17 * * * *"},
   "inputs": [
@@ -13,5 +13,5 @@
   ],
   "sidebar":[{"id":"rescue","label":"整理增强","icon":"🎬","order":1,
     "page_html":"page.html","page_css":"page.css","page_js":"page.js",
-    "actions":["state","folders","detect","save","queue","search","choose","ignore","reset","abandon"]}]
+    "actions":["state","folders","detect","save","queue","search","choose","ignore","reset","abandon","sample"]}]
 }

@@ -123,9 +123,76 @@ class Rescue(unittest.TestCase):
         self.action("queue", mode=mode)
         return plugin.run(self.params, self.ctx)
 
+    def test_sample_only(self):
+        r = self.action("sample", name="庆余年第二季/01.mkv")
+        self.assertEqual(r["new"], "庆余年 (2019) S02E01.mkv")
+        self.assertEqual(
+            self.calls, ["toolbox/tmdb/config", "tmdb-regex-rules/search-tmdb"]
+        )
+        self.assertFalse(self.action("state")["preview"])
+        with self.assertRaises(Stop):
+            self.action("sample", name="bad.txt")
+
+    def test_manual_inspection(self):
+        self.action("save", in_place=True)
+        self.drive.data[1]["stamp"] = int(time.time())
+        self.assertEqual(self.execute("check")["预览"], 2)
+        due = self.action("state")["due"]
+        self.assertEqual(self.execute("check")["预览"], 2)
+        self.assertEqual(self.action("state")["due"], due)
+        self.assertEqual(self.calls.count("tmdb-regex-rules/search-tmdb"), 1)
+        self.assertFalse(self.drive.writes)
+        self.assertEqual(self.execute("apply")["已原地改名"], 1)
+        self.assertEqual(self.drive.data[1]["name"], "01.mkv")
+
+    def test_in_place_no_destination(self):
+        self.params["trigger"] = True
+        del self.env["115 影视整理"]["扫描来源目录"]
+        del self.drive.paths["22"]
+        self.action("save", in_place=True)
+        self.execute("check")
+        self.assertEqual(self.execute("apply")["已原地改名"], 2)
+        self.assertEqual(self.drive.writes, ["fs_rename", "fs_rename"])
+        self.assertEqual(self.drive.data[2]["name"], "庆余年 (2019) S02E01.zh-CN.srt")
+        self.assertEqual(
+            [x["parent"] for x in self.drive.data], ["11", "33", "33", "33"]
+        )
+        self.assertNotIn("organize-history/run", self.calls)
+        self.assertEqual(self.execute("apply")["跳过"], 2)
+
+    def test_change_to_move(self):
+        self.action("save", in_place=True)
+        self.execute("check")
+        self.execute("apply")
+        self.action("save", in_place=False)
+        with self.assertRaises(Stop):
+            self.execute("apply")
+        self.assertEqual(self.execute("check")["预览"], 2)
+        self.assertEqual(self.execute("apply")["已回送"], 2)
+        self.assertEqual(self.drive.writes.count("fs_rename"), 2)
+
+    def test_in_place_recovery(self):
+        self.action("save", in_place=True)
+        self.execute("check")
+        invoke = self.drive.invoke
+
+        def lost(*args):
+            invoke(*args)
+            raise Stop("断开")
+
+        with (
+            patch.object(self.drive, "invoke", side_effect=lost),
+            self.assertRaises(Stop),
+        ):
+            self.execute("apply")
+        with self.assertRaises(Stop):
+            self.action("save", in_place=False)
+        self.assertEqual(self.execute("apply")["已原地改名"], 2)
+        self.assertEqual(self.drive.writes, ["fs_rename", "fs_rename"])
+
     def test_manifest(self):
         m = json.loads(Path("plugin.json").read_text(encoding="utf8"))
-        self.assertEqual(m["version"], "0.0.1")
+        self.assertEqual(m["version"], "0.0.2")
         self.assertEqual(m["heartbeat"]["cron"], "17 * * * *")
         self.assertEqual(str(inspect.signature(plugin.run)), "(params, context)")
         self.assertFalse(inspect.iscoroutinefunction(plugin.run))
