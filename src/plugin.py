@@ -1667,7 +1667,7 @@ def execute(params, context, state):
                         log(title,"本轮额度已满，等待下次检查")
                         continue
                 if quick and accepted and time.monotonic()>=batch_until:break
-                if cfg.get("_batch_feed") and (accepted>=3 or time.monotonic()>deadline-3):
+                if cfg.get("_batch_feed") and (accepted>=(1 if auto else 3) or time.monotonic()>deadline-(1 if auto else 3)):
                     state["continue_queue"]=True
                     break
                 if control.blocked(context):break
@@ -1679,8 +1679,8 @@ def execute(params, context, state):
                 known_provider=target_id if target_id in DRIVES else shares[0] if len(shares)==1 else None
                 if known_provider:
                     try:
-                        # 仅原生心跳允许衔接本批下一次写入，页面仍交还控制权。
-                        guard.submit_slot(context,known_provider,deadline if accepted and context.get("_heartbeat") else 0)
+                        # 提交冷却不在执行锁中等待。
+                        guard.submit_slot(context,known_provider,0)
                     except guard.Paused as exc:
                         deferred=exc
                         break
@@ -2792,6 +2792,8 @@ def _run(params,context):
             state.update(last_interval=interval(params),last_tick=int((time.time()+28800)//(interval(params)*3600)))
             save_state(state,context)
             return dict(accepted=0,ui=[dict(type="text",text="本轮已停止")])
+        if control.foreground(signal):
+            return dict(accepted=0,ui=[dict(type="text",text="前台操作中，暂缓后台任务")])
         if signal["mode"]=="running" and signal.get("auto"):
             signal=control.status(context,"lost",signal.get("run"))
         if signal.get("interrupted") and signal.get("auto"):
@@ -2840,7 +2842,7 @@ def resume_pending(params,context,fid):
     saved=load_state(context).get("stage_retry",{}).get("limits",{}).get(fid,{})
     params=dict(params,**saved)
     try:
-        result=full_run(dict(params,_resume_stage=True,_budget=12,_batch_feed=fid,_batch_ids=[fid],
+        result=full_run(dict(params,_resume_stage=True,_budget=5 if context.get("_heartbeat") else 12,_batch_feed=fid,_batch_ids=[fid],
                              retry="",backfill=False),dict(context,_processed=[]))
     except (RuntimeError,ValueError):
         state=load_state(context)
@@ -3082,7 +3084,7 @@ def run_cycle(params,context):
                 if not state["sources"].get(key,{}).get("mid"):break
                 batch.append(key)
         context=dict(context,_processed=[])
-        budget=32 if context.get("_heartbeat") else 12
+        budget=5 if context.get("_heartbeat") else 12
         token=_batch_deadline.set(time.monotonic()+budget)
         try:
             result=full_run(dict(params,_budget=budget,_batch_feed=current,_batch_ids=batch,_dispatch_only=native and current in window.get("dispatch",[])),context)
@@ -3378,7 +3380,7 @@ def task_check(context,state,params,force=False,advance=True):
     if not due and not (pending and advance):
         return False
     native=context.get("_heartbeat") and not force
-    deadline=time.monotonic()+(35 if native else 7 if force else 6)
+    deadline=time.monotonic()+(5 if native else 7 if force else 6)
     c=drive_client(params,context)
     if native:c.work_until=deadline
     # 两类任务同时积压时轮换优先级，避免慢下载一直占满核对时间。
@@ -3475,7 +3477,10 @@ def safe_action(action,payload,context,state,params):
 
 def handle_page_action(action, payload, context):
     budget=_batch_deadline.set(time.monotonic()+12)
-    try:return measured(_handle,context,action,payload)
+    try:
+        if payload.get("_foreground") is True:
+            control.status(context,"foreground")
+        return measured(_handle,context,action,payload)
     finally:_batch_deadline.reset(budget)
 
 

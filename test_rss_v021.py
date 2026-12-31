@@ -64,4 +64,18 @@ class Changes(unittest.TestCase):
             self.assertEqual(run.call_count,3)
 
 
+    def test_foreground(self):
+        with patch.object(time,"time",return_value=1800000000) as clock,patch.object(p,"run_cycle",return_value={}) as run:
+            p.handle_page_action("control",dict(op="status",_foreground=True),self.ctx)
+            for age in (0,20,59):
+                clock.return_value=1800000000+age
+                p.run({},self.ctx)
+            run.assert_not_called()
+            self.assertTrue(p.control.blocked(dict(self.ctx,_heartbeat=True)))
+            self.assertFalse(p.control.blocked(self.ctx))
+            clock.return_value+=1
+            p.run({},self.ctx)
+            run.assert_called_once()
+
+
 if __name__=="__main__":unittest.main()

@@ -15,7 +15,8 @@ def status(context,op=None,plan=None):
                 raise ValueError("任务已切换，请刷新进度")
             if op=="lost" and (state["mode"]!="running" or time.time()-state.get("at",0)<60):
                 return state
-            if op=="start":
+            if op=="foreground":state["foregroundAt"]=time.time()
+            elif op=="start":
                 if state["mode"]=="paused":
                     raise ValueError("请先继续或停止已暂停的任务")
                 if state["mode"]=="running" and time.time()-state.get("at",0)<60:
@@ -63,9 +64,13 @@ def status(context,op=None,plan=None):
         return state
 
 
+def foreground(state):
+    return "foregroundAt" in state and 0<=time.time()-state["foregroundAt"]<60
+
+
 def blocked(context):
     state=status(context)
-    if context.get("_heartbeat") and not state["auto"]:return True
+    if context.get("_heartbeat") and (not state["auto"] or foreground(state)):return True
     if context.get("_maintenance") and state.get("interrupted") and state["mode"]=="paused":
         return False
     return state["mode"] in ("paused","stopped")

@@ -158,7 +158,7 @@ class Chain(unittest.TestCase):
         base=1800000000
         with patch.object(time,"time",return_value=base) as clock,patch.object(time,"monotonic",side_effect=lambda:clock.return_value-base),patch.object(time,"sleep") as wait,patch.object(p.guard,"now",side_effect=lambda:clock.return_value),patch.object(p,"cloud",return_value=self.disk),patch.object(p,"request",return_value={}),patch.object(self.disk,"clouddownload_task_list",wraps=self.disk.clouddownload_task_list) as queries:
             wait.side_effect=lambda delay:setattr(clock,"return_value",clock.return_value+delay)
-            for i in range(5):
+            for i in range(22):
                 clock.return_value=base+60*i
                 p.run(params,self.ctx)
                 if legacy and i==0:self.assertFalse(writes)

@@ -167,6 +167,18 @@ function switchPage(next){
 function mark(node,color){
  node.classList.add('dot');node.dataset.color=color;return node
 }
+let lastActivity=Date.now(),lastNotice=0,activityTimer;
+function userActivity(){
+ lastActivity=Date.now();
+ if(lastActivity-lastNotice<25000||document.hidden)return;
+ clearTimeout(activityTimer);
+ activityTimer=setTimeout(()=>{
+  if(!queuedCalls&&!scanning&&!document.hidden&&Date.now()-lastNotice>=25000)
+   requestAction('control',{op:'status'}).catch(()=>{})
+ },250)
+}
+for(const name of ['pointerdown','keydown','wheel'])TTD.root.addEventListener(name,userActivity,{passive:true,capture:true});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)userActivity()});
 function requestAction(action,payload={}){
  const read=(action==='control'&&payload.op==='status')||['status','wall_page','task_list','browse','probe','calendar','show_info','libraries','log'].includes(action)||(action==='sites'&&payload.op==='list')||(action==='workspace'&&payload.op==='show');
  const key=read?JSON.stringify([action,payload]):null;
@@ -187,7 +199,9 @@ function requestAction(action,payload={}){
    if(action==='calendar'&&secondary!=='calendar'||action==='task_list'&&!payload.sid&&secondary!=='tasks')return;
    if(action==='wall_page'&&payload.op==='view'&&(secondary||logs!=='wall'||payload.query!==$('find').value.trim()))return;
    try{
-    const value=await TTD.call(action,payload);
+    const attention=!document.hidden&&Date.now()-lastActivity<60000&&Date.now()-lastNotice>=25000;
+    const value=await TTD.call(action,attention?{...payload,_foreground:true}:payload);
+    if(attention)lastNotice=Date.now();
     if(ttl&&generation===revision&&value&&!value.problem){
      if(recentReads.size>=12)recentReads.delete(recentReads.keys().next().value);
      recentReads.set(key,{until:Date.now()+ttl,value})
@@ -1407,7 +1421,7 @@ function editSeason(x){
 let finding=0, timer, filling=false, subMode='all';
 const brokenImages=new Set(),retried=new Set();
 let posterTimer;
-function schedulePosters(){clearTimeout(posterTimer);posterTimer=setTimeout(()=>{if(!secondary&&!queuedCalls&&logs==='wall'&&!scanning&&!panel.open&&!dialog.open)fillPosters()},700)}
+function schedulePosters(){clearTimeout(posterTimer);posterTimer=setTimeout(()=>{if(!secondary&&!queuedCalls&&logs==='wall'&&!scanning&&!panel.open&&!dialog.open&&Date.now()-lastActivity>=8000)fillPosters()},8500)}
 async function wallPage(page=0,mode=state.mode||'all',b){
  const id=++finding,query=$('find').value.trim();
  const s=await invoke(mode!==(state.mode||'all')?'workspace':'wall_page',{op:'view',page,mode,query,sort:$('sort').value,compact:!!state.view?.compact},b);
@@ -2276,8 +2290,7 @@ $('refresh').onclick=async()=>{
   activity(state?'刷新失败，已保留上次结果':'加载失败，请重试');$('retryLoad').hidden=false;return
  }
  activity(s.remaining?'后台还有 '+s.remaining+' 个订阅批次，等待下次调度。':'');feedResults.clear();render(s);
- if(s.connected&&!scanning&&s.control?.mode!=='running')verifyAPI(true);
- else if(!s.connected)apiResult=null;
+ if(!s.connected)apiResult=null;
  if(restorePage?.mode===s.mode&&Number.isFinite(restorePage?.y))window.scrollTo(0,restorePage.y);
  restorePage=null
 };

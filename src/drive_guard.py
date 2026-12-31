@@ -138,7 +138,7 @@ class Client:
         try:check(self.context,file=True)
         except Paused as exc:
             left=exc.until-now()
-            if not (exc.spacing and 0<left<=5 and self.work_until>time.monotonic()+left+5):raise
+            if not (exc.spacing and 0<left<=2.1 and self.work_until>time.monotonic()+left+0.8):raise
             # 仅原生任务内衔接相邻写操作，页面调用或长冷却立即返回。
             time.sleep(left)
             if control.blocked(self.context):raise
@@ -153,6 +153,10 @@ class Client:
             submit=name=="clouddownload_task_add_url"
             if file and callable(self.file_delay):
                 self.file_delay=self.file_delay()
+            if self.work_until and not (file or submit):
+                left=self.work_until-time.monotonic()
+                if left<0.4:raise Paused("后台分批",now()+1,spacing=True)
+                kwargs["timeout"]=min(kwargs.get("timeout",5),left)
             if self.page_until:
                 left=self.page_until-time.monotonic()
                 if left<0.5:raise RuntimeError("页面时间不足，等待后台核对")
