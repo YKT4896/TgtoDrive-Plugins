@@ -141,14 +141,20 @@ class TTD:
         if not force and time.monotonic() < getattr(self, "ai_until", 0):
             return
         v = self.call("ai-media-parser/config")
-        v = v.get("config", v)
-        if str(v.get("enabled", "")).lower() not in ("false", "0"):
+        if isinstance(v, dict):
+            v = v.get("config", v)
+        if not isinstance(v, dict) or str(v.get("enabled", "")).lower() not in (
+            "false",
+            "0",
+        ):
             raise Stop("未确认 TTD 影视 AI 已关闭，暂停写入。请检查原生设置。")
         self.ai_until = time.monotonic() + 5
 
     def limits(self):
         data = self.call("toolbox/tmdb/config")
-        cfg = data.get("config", data)
+        cfg = data.get("config", data) if isinstance(data, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
         for k, v in cfg.items():
             k = k.lower().removeprefix("env_").removeprefix("tmdb_")
             if k in (
@@ -162,8 +168,13 @@ class TTD:
     def meta(self, path, query=None, body=None):
         if self.count >= 100:
             raise Stop("本轮已达 100 次元数据请求，剩余项目下轮继续。")
+        # A 429 cooldown is not worth sleeping through; a configured request
+        # interval (next) can exceed two minutes and waiting is correct for a
+        # background run, aborting would stall every round.
+        if self.db.get("cool", 0) - time.time() > (3 if self.page else 120):
+            raise Stop("请求冷却中，请稍后再试。")
         delay = max(self.db.get("cool", 0), self.db.get("next", 0)) - time.time()
-        if delay > (3 if self.page else 120):
+        if delay > (3 if self.page else 900):
             raise Stop("请求冷却中，请稍后再试。")
         if delay > 0:
             time.sleep(delay)
@@ -191,13 +202,13 @@ class TTD:
             if name and typ == kind and year.isdigit() and len(year) == 4:
                 result.append(
                     {
-                        "title": str(name),
+                        "title": str(name).strip(),
                         "year": year,
                         "kind": typ,
                         "id": cid(x.get("tmdb_id") or x.get("id")),
-                        "original": x.get("original_title")
-                        or x.get("original_name")
-                        or "",
+                        "original": str(
+                            x.get("original_title") or x.get("original_name") or ""
+                        ),
                     }
                 )
         self.db.put(cache, [time.time() + (30 if result else 1) * 86400, result[:20]])
@@ -245,7 +256,7 @@ class TTD:
         data = self.meta(
             "organize-history/recognize-test", body={"source": "115", "name": name}
         )
-        info = data.get("result", data)
+        info = data.get("result", data) if isinstance(data, dict) else None
         if (
             not isinstance(info, dict)
             or info.get("recognized") is False

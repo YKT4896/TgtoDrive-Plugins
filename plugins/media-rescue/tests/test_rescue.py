@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 import plugin
 from rescue_api import TTD, Drive, Stop, directories
-from rescue_names import bundle, infer, parse
+from rescue_names import bundle, infer, match, output, parse
 
 
 def file(fid, name, parent="33", folder=False):
@@ -423,7 +423,7 @@ class Rescue(unittest.TestCase):
 
     def test_manifest(self):
         m = json.loads(Path("plugin.json").read_text(encoding="utf8"))
-        self.assertEqual(m["version"], "0.0.2")
+        self.assertEqual(m["version"], "0.0.3")
         self.assertEqual(m["heartbeat"]["cron"], "17 * * * *")
         self.assertEqual(str(inspect.signature(plugin.run)), "(params, context)")
         self.assertFalse(inspect.iscoroutinefunction(plugin.run))
@@ -440,6 +440,20 @@ class Rescue(unittest.TestCase):
             self.action("queue", mode="apply")
         with self.assertRaises(Stop):
             self.action("save", source="0")
+
+    def test_queued_check_survives_cooldown(self):
+        self.action("queue", mode="check")
+        db = plugin.Store(self.ctx)
+        db.put("cool", time.time() + 600)
+        db.close()
+        with self.assertRaises(Stop):
+            plugin.run(self.params, self.ctx)
+        self.assertEqual(self.action("state")["queued"], "check")
+        db = plugin.Store(self.ctx)
+        db.put("cool", 0)
+        db.close()
+        plugin.run(self.params, self.ctx)
+        self.assertIsNone(self.action("state")["queued"])
 
     def test_preview_apply(self):
         self.assertEqual(self.execute()["预览"], 2)
@@ -670,3 +684,66 @@ class Guards(unittest.TestCase):
             ),
             1,
         )
+
+    def test_real_names(self):
+        h = parse(
+            "[GM-Team][国漫][仙逆][Renegade Immortal][2023][114][AVC][GB][1080P].mp4",
+            [],
+        )
+        self.assertEqual(
+            (h["title"], h["year"], h["season"], h["episode"], h["kind"]),
+            ("仙逆", "2023", 1, 114, "tv"),
+        )
+        self.assertNotIn("]", h["suffix"])
+        h = parse(
+            "[Shridhuu][4K] Swallowed Star - 吞噬星空 Tunshi Xingkong - 243.mkv", []
+        )
+        self.assertEqual(
+            (h["title"], h["episode"], h["kind"], h["suffix"]),
+            ("吞噬星空", 243, "tv", "4K"),
+        )
+        h = parse("X战警 (2000) - 2160p.H.265.mkv", [])
+        self.assertEqual((h["title"], h["year"], h["kind"]), ("X战警", "2000", "movie"))
+        # Already-normalized names repeat the episode and must stay usable.
+        h = parse("吞噬星空.2020.S01E250.第250集.2160p.H.265.mkv", [])
+        self.assertEqual((h["episode"], h["ambiguous"]), (250, False))
+        # A trailing "e" in a word is not an episode marker.
+        h = parse("Movie.Name.2024.1080p.BluRay.x264-GROUP.mkv", [])
+        self.assertEqual((h["title"], h["year"], h["kind"]), ("Movie Name", "2024", "movie"))
+        h = parse("[ANi] 葬送的芙莉莲 - 28 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4", [])
+        self.assertEqual((h["title"], h["episode"]), ("葬送的芙莉莲", 28))
+        h = parse("[1080p] 某电影 (2024).mkv", [])
+        self.assertEqual((h["title"], h["year"], h["suffix"]), ("某电影", "2024", "1080p"))
+        # Generic transfer folders are not titles.
+        self.assertEqual(parse("243.mkv", ["115闪推"])["title"], "")
+        item = {"title": "仙逆", "year": "2023", "kind": "tv", "id": "1"}
+        h = parse(
+            "[GM-Team][国漫][仙逆][Renegade Immortal][2023][114][AVC][GB][1080P].mp4",
+            [],
+        )
+        self.assertTrue(output("x.mp4", h, item).startswith("仙逆 (2023) S01E114"))
+
+    def test_match_season_year(self):
+        class API:
+            def search(self, title, kind):
+                return [
+                    {
+                        "id": "9",
+                        "title": "庆余年",
+                        "year": "2019",
+                        "kind": "tv",
+                        "original": "",
+                    }
+                ]
+
+        class DB:
+            def get(self, key):
+                return None
+
+        # Season named with its own year still matches the lone TMDB hit.
+        h = parse("庆余年.2024.S02E01.2160p.mkv", [])
+        self.assertEqual(match(API(), DB(), h)["id"], "9")
+        # A movie with a mismatched year stays unconfirmed.
+        h = parse("庆余年.2024.mkv", [])
+        self.assertIsNone(match(API(), DB(), h))
+

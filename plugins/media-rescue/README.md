@@ -1,6 +1,6 @@
-# 整理增强 0.0.2
+# 整理增强 0.0.3
 
-作者：一颗糖 · [下载安装包](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.2/media-rescue-v0.0.2.zip)
+作者：一颗糖 · [下载安装包](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.3/media-rescue-v0.0.3.zip)
 
 为 TgtoDrive 的 115 影视整理补全文件名。插件扫描未识别目录，利用文件名、上级目录和同目录剧集识别候选，通过 TTD 搜索 TMDB。正式回送前用 TTD 的识别测试复核影片 ID、类别和季集。归档、分类和 STRM 继续由 TTD 处理。
 

@@ -1,4 +1,4 @@
-"""TgtoDrive 整理增强 0.0.2"""
+"""TgtoDrive 整理增强 0.0.3"""
 
 import json
 import secrets
@@ -16,6 +16,7 @@ class Store:
         self.conn = sqlite3.connect(
             Path(context["data_dir"]) / "rescue.sqlite", isolation_level=None
         )
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT)")
 
     def close(self):
@@ -245,7 +246,11 @@ def run_task(params, db):
     started = int(time.time())
     if scheduled:
         db.put("due", started + hours * 3600 - 60)
-    db.put("manual_queue", None)
+    if mode == "apply":
+        # Approval-gated writes are consumed immediately; preview/check stay
+        # queued until validation passes so a cooldown, an AI switch left on,
+        # or a transient directory error cannot silently drop the task.
+        db.put("manual_queue", None)
     write = mode == "apply"
     manual = mode == "check"
     local = bool(cfg.get("in_place"))
@@ -291,6 +296,7 @@ def run_task(params, db):
             if cfg.get("auto"):
                 db.put("cfg", dict(cfg, auto=False))
         db.put("checked_scope", None)
+    db.put("manual_queue", None)
     drive = Drive(api)
     path, files = drive.folder(root)
     dest, targets = drive.folder(target) if target else ([], [])
@@ -418,7 +424,9 @@ def run_task(params, db):
             continue
         if (
             attempts >= 100
-            or api.count >= 99
+            # Reserve room for search + fallback search + verify so the
+                # 100-request cap skips files instead of aborting the scan.
+                or api.count >= 97
             or (not manual and f["stamp"] and time.time() - f["stamp"] < 600)
         ):
             count["跳过"] += 1

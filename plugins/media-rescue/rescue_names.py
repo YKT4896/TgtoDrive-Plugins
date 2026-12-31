@@ -15,19 +15,29 @@ VIDEO = {
     ".m4v",
     ".flv",
     ".webm",
+    ".mpg",
+    ".mpeg",
 }
 NUM = r"[\d零一二三四五六七八九十百两]+"
 SEASON = re.compile(
     rf"第({NUM})季|(?<![a-z])(?:s|season)[ ._-]*(\d{{1,2}})(?!\d)", re.IGNORECASE
 )
 EP = re.compile(
-    rf"第({NUM})[集话]|(?:e|ep|episode)[ ._-]*(\d{{1,4}})(?!\d)", re.IGNORECASE
+    rf"第({NUM})[集话]|(?<![a-z])(?:ep|episode|e)[ ._-]*(\d{{1,4}})(?!\d)",
+    re.IGNORECASE,
 )
 SPEC = re.compile(
-    r"(?i)(?<![a-z0-9])(?:2160p|1080[pi]|720p|4k|8k|web[ .-]?dl|webrip|blu[ .-]?ray|remux|hdr10\+?|hdr|dv|dovi|dolby|hevc|x26[45]|h\.?26[45]|av1|atmos|dts|truehd|aac|uhd|导演剪辑版|加长版|extended)(?![a-z0-9])"
+    r"(?i)(?<![a-z0-9])(?:2160p|1080[pi]|720p|576p|480p|4k|8k|web[ .-]?dl|webrip|blu[ .-]?ray|remux|hdr10\+?|hdr|dv|dovi|dolby|hevc|avc|x26[45]|h\.?26[45]|av1|atmos|dts|truehd|aac|flac|opus|ddp|eac3|ac3|sdr|uhd|导演剪辑版|加长版|extended)(?![a-z0-9])"
 )
 YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 ID = re.compile(r"(?i)tmdb(?:id)?[ =:_-]*(\d+)")
+GENERIC = {
+    "国产剧", "电视剧", "电影", "动漫", "国漫", "日漫", "美剧", "韩剧", "日剧",
+    "港剧", "台剧", "英剧", "泰剧", "综艺", "纪录片", "未识别", "版本", "待整理",
+    "115闪推", "闪推", "新建文件夹", "下载", "网盘", "中字", "双语", "内嵌",
+    "外挂", "高清", "超高清", "蓝光", "国语", "粤语", "简体", "繁体", "字幕",
+}
+LANG = {"gb", "big5", "cht", "chs", "sc", "tc", "jp", "jpn", "en", "eng", "cn", "tw", "hans", "hant"}
 
 
 def number(m):
@@ -55,15 +65,26 @@ def norm(s):
 def parse(name, parents):
     raw = PurePath(name).stem
     raw = re.sub(r"(?i)\[(?:www\.|https?://|广告)[^\]]*\]|【[^】]*】", "", raw)
-    tags = SPEC.search(raw)
-    suffix = raw[tags.start() :].strip() if tags else ""
+    # Bracket groups in release names carry group/category/title/year/episode/spec
+    # tags, e.g. [GM-Team][国漫][仙逆][2023][114][AVC][GB][1080P]. Keep them
+    # out of the main text so a leading [4K] or [1080p] cannot swallow the title.
+    brackets = [a or b for a, b in re.findall(r"\[([^\]]*)\]|【([^】]*)】", raw)]
+    main = re.sub(r"\[[^\]]*\]|【[^】]*】", " ", raw)
+    tags = SPEC.search(main)
+    suffix = main[tags.start() :].strip() if tags else ""
+    for content in brackets:
+        for token in SPEC.findall(content):
+            if token.casefold() not in suffix.casefold():
+                suffix = (suffix + " " + token).strip()
+    suffix = re.sub(r"[\[\]【】]", " ", suffix)
+    suffix = re.sub(r"\s+", " ", suffix).strip(" .-")
     title, year, mid, season, episode = "", "", "", 0, 0
     ambiguous = bool(
         re.search(
             r"(?i)花絮|预告|sample|trailer|特典|[Ee]\d+[-~]E?\d+|第\d+[-~]\d+集", raw
         )
     )
-    for i, text in enumerate([raw, *reversed(parents)]):
+    for i, text in enumerate([main, *reversed(parents)]):
         s = unicodedata.normalize("NFKC", text)
         s = re.sub(r"【[^】]*】|\[(?:[^\]]*字幕组|[^\]]*广告|www\.[^\]]*)\]", " ", s)
         ids = ID.search(s)
@@ -75,12 +96,20 @@ def parse(name, parents):
             season = season or number(sm)
             ambiguous |= not number(sm)
         if not i:
-            episode = number(EP.search(s))
-            ambiguous |= len(EP.findall(s)) > 1
+            eps = {number(m) for m in EP.finditer(s)} - {0}
+            episode = next(iter(eps)) if eps else 0
+            # S01E250.第250集 repeats one episode; only distinct numbers clash.
+            ambiguous |= len(eps) > 1
         s = EP.sub(" ", SEASON.sub(" ", s))
         m = SPEC.search(s)
         if m:
             s = s[: m.start()]
+        if not i and not episode:
+            # Anime style trailing episode: 吞噬星空 - 243 / 葬送的芙莉莲 - 28
+            dash = re.search(r"[-–—]\s*(\d{1,4})\s*$", s)
+            if dash and s[: dash.start()].strip() and not 1900 <= int(dash[1]) <= 2099:
+                episode = int(dash[1])
+                s = s[: dash.start()]
         y = YEAR.search(s)
         if y:
             year = year or y[0]
@@ -90,15 +119,52 @@ def parse(name, parents):
             e = re.fullmatch(r"(?:(.*?)\s+)?(\d{1,3})", s)
             if e and (not e[1] or sm):
                 episode, s = int(e[2]), e[1] or ""
-        if (
-            not title
-            and norm(s)
-            and s
-            not in ("国产剧", "电视剧", "电影", "动漫", "未识别", "版本", "待整理")
-        ):
+        if not title and norm(s) and s not in GENERIC and norm(s) not in {
+            norm(g) for g in GENERIC
+        }:
             title = re.sub(r"\s+", " ", s)
         if title and (not episode or season or i >= 2):
             break
+    if brackets:
+        for content in brackets:
+            text = unicodedata.normalize("NFKC", content).strip()
+            if not year and YEAR.fullmatch(text):
+                year = text
+            if not season:
+                sm = SEASON.search(text)
+                if sm:
+                    season = number(sm)
+            if not episode:
+                em = EP.search(text)
+                if em:
+                    episode = number(em)
+                elif re.fullmatch(r"\d{1,4}", text) and not (
+                    1900 <= int(text) <= 2099
+                    or int(text) in (480, 576, 720, 1080, 2160)
+                ):
+                    episode = int(text)
+        if not title:
+            candidates = [
+                unicodedata.normalize("NFKC", c).strip()
+                for c in brackets
+                if norm(c)
+                and c.strip() not in GENERIC
+                and c.strip().casefold() not in LANG
+                and not SPEC.fullmatch(c.strip())
+                and not re.fullmatch(r"\d+", c.strip())
+                and "字幕" not in c
+            ]
+            cjk = [c for c in candidates if re.search(r"[\u4e00-\u9fff]", c)]
+            if cjk:
+                title = cjk[0]
+            elif len(candidates) > 1:
+                # First bracket is usually the release group, e.g. [GM-Team].
+                title = max(candidates[1:], key=len)
+    # Mixed names like "Swallowed Star 吞噬星空 Tunshi Xingkong": the Chinese
+    # segment is the searchable title; keep short forms like X战警 untouched.
+    runs = re.findall(r"[\u4e00-\u9fff]{2,}", title)
+    if runs and len(re.findall(r"[A-Za-z]{3,}", title)) >= 2:
+        title = max(runs, key=len)
     title = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", title)
     title = re.sub("超高清$", "", title).rstrip()
     title = re.sub(r"(?<=[\u4e00-\u9fff])\s*II$", "2", title)
@@ -170,7 +236,7 @@ def match(api, db, h):
         if base:
             h = dict(h, title=base)
             hits = api.search(base, "tv")
-    exact = {
+    titled = {
         v["id"]: v
         for v in hits
         if (
@@ -178,10 +244,16 @@ def match(api, db, h):
             if h["mid"]
             else norm(h["title"]) in (norm(v["title"]), norm(v["original"]))
         )
-        and (not h["year"] or v["year"] == h["year"])
+    }
+    exact = {
+        i: v for i, v in titled.items() if not h["year"] or v["year"] == h["year"]
     }
     if len(exact) == 1:
         return next(iter(exact.values()))
+    # A later season is often named with its own year (庆余年 2024 S02) while
+    # TMDB keeps the first-air year; a lone title/id hit is still unambiguous.
+    if not exact and len(titled) == 1 and (h["mid"] or h["kind"] == "tv"):
+        return next(iter(titled.values()))
 
 
 def output(name, h, item):
@@ -215,7 +287,7 @@ def bundle(file, new, files, subs):
         for x in files:
             m = re.fullmatch(
                 stem
-                + r"((?:[._-](?:zh|chs|cht|cn|tw|hans|hant|en|eng|jpn|ja|sc|tc|简体|繁体|forced|default|sdh))*\.(?:ass|ssa|srt|vtt|sup))",
+                + r"((?:[._-](?:zh|zho|chi|chs|cht|cn|tw|hans|hant|en|eng|jpn|ja|kor|ko|sc|tc|简体|繁体|forced|default|sdh))*\.(?:ass|ssa|srt|vtt|sup))",
                 x["name"],
                 re.IGNORECASE,
             )

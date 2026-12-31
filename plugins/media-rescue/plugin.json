@@ -1,5 +1,5 @@
 {
-  "schema_version": 1, "id": "media-rescue", "version": "0.0.2",
+  "schema_version": 1, "id": "media-rescue", "version": "0.0.3",
   "name": "整理增强", "author": "一颗糖", "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。默认手动检测、原地改名。手动处理成功后可开启定时任务。",
   "entry": "plugin.py", "timeout": 1800,
   "heartbeat": {"cron":"17 * * * *"},
