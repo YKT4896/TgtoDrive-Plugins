@@ -727,6 +727,26 @@ class Test(unittest.TestCase):
                 self.assertEqual(self.act("submit_scan",id=self.key,confirmed=True,season=self.sid,episodes=[2],stockOnly=True)["accepted"],0)
                 self.assertEqual(seen,["库存"])
 
+    def test_manual_center_dispatch(self):
+        with self.independent(*["星海 - %02d 1080P"%i for i in range(1,6)]):
+            cfg=self.ctx["params"]
+            cfg.update(inventory=True,target="115",active=False,metadata=False)
+            def get(path):
+                if path.endswith("/servers"):return [{"id":5,"name":"示例库","last_sync_at":m.time.time()}]
+                if "/works?" in path:return dict(items=[dict(key="tv:42",tmdb_id=42,title="星海")],inventory_token=[1])
+                if "/gaps?" in path:return dict(present=[1,3,5],missing=[2,4])
+                return {}
+            with patch.object(m,"media_get",return_value=get):
+                self.act("scan",id=self.key)
+                result=self.act("workspace",op="refills")
+                self.assertEqual(result["items"][0]["gaps"],[2,4])
+                self.act("workspace",op="plan_refill",items={self.sid:[4]},confirmed=True)
+                self.assertEqual(m.run(cfg,self.ctx)["accepted"],1)
+                self.assertEqual(len(self.srv.calls),1)
+                self.assertTrue(self.srv.calls[0][1]["link"].endswith("4"))
+                self.assertEqual(self.act("task_list")["rows"][0]["origin"],"手动补番")
+                self.assertFalse(m.load_state(self.ctx)["manualQueue"])
+
     def test_inventory_caught_up(self):
         with self.independent("星海 - 01 1080P","星海 - 02 1080P","星海 - 03 1080P") as site:
             self.ctx["params"].update(inventory=True,upgrade=False)

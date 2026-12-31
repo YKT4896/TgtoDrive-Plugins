@@ -327,6 +327,9 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
     if category in phases:
         rows=[r for r in rows if r["phase"] in phases[category]]
         category=None
+    if category in ("active","paused"):
+        rows=[r for r in rows if (r.get("paused") if category=="paused" else not r["done"] and not r.get("paused") and r["phase"] not in FAILED)]
+        category=None
     if category=="orphan":
         rows=[r for r in rows if r["orphan"]]
         category=None
@@ -352,7 +355,14 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
             if r.get("events"):v["events"]=[r["events"][-1][:1]]
             return v
         return dict(rows=[short(r) for r in rows[offset:offset+500]],count=len(rows),issues=bad,offset=offset)
-    return dict(rows=rows[offset:offset+limit],count=len(rows),issues=bad,offset=offset)
+    visible=rows[offset:offset+limit]
+    if visible and jobs_path(context).exists():
+        with closing(sqlite3.connect(jobs_path(context))) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='origins'").fetchone():
+                marks=",".join("?" for _ in visible)
+                origins=dict(db.execute(f"SELECT id,label FROM origins WHERE id IN ({marks})",[x["id"] for x in visible]))
+                for item in visible:item["origin"]=origins.get(item["id"])
+    return dict(rows=visible,count=len(rows),issues=bad,offset=offset)
 
 
 def locks(db):
@@ -462,7 +472,7 @@ def delete_records(context,state,payload):
         deleted={r[0] for r in plan}
         if deleted:
             marks=",".join("?" for _ in deleted)
-            for table in ("jobs","selection","job_targets","rejected","stage.handoff"):
+            for table in ("jobs","selection","job_targets","rejected","origins","stage.handoff"):
                 if table in tables or (table=="stage.handoff" and staged):
                     db.execute(f"DELETE FROM {table} WHERE id IN ({marks})",tuple(deleted))
         state["hidden_jobs"]=[k for k in state.get("hidden_jobs",[]) if k not in deleted]

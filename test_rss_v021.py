@@ -124,4 +124,21 @@ class Changes(unittest.TestCase):
         self.assertFalse(p.match_title("星海 (1999) - 01",dict(name="星海",year=2026)))
 
 
+    def test_refill_queue(self):
+        cfg=self.ctx["params"]=dict(active=False,token="fake",feeds="https://example.org/rss")
+        state=dict(series={"s":dict(name="星海")},checks={},sources={},history=[])
+        options=[dict(id="s",gaps=[2,4],feeds=[p.uid(cfg["feeds"])])]
+        with patch.object(p,"refill_options",return_value=options):
+            with self.assertRaises(ValueError):p.refill_plan(dict(op="plan_refill",items={"s":[3]},confirmed=True),state,cfg,self.ctx)
+            p.refill_plan(dict(op="plan_refill",items={"s":[4,2,2]},confirmed=True),state,cfg,self.ctx)
+        with patch.object(p,"full_run",return_value=dict(accepted=1)) as dispatch:
+            p.run(cfg,self.ctx)
+            self.assertEqual(dispatch.call_args.args[0]["_episodes"],[2])
+            self.assertTrue(dispatch.call_args.args[0]["_stock_only"])
+            state=p.load_state(self.ctx)
+            self.assertEqual([x["ep"] for x in state["manualQueue"]],[4])
+            p.refill_plan(dict(op="cancel_refill"),state,cfg,self.ctx)
+            self.assertNotIn("manualQueue",p.load_state(self.ctx))
+
+
 if __name__=="__main__":unittest.main()

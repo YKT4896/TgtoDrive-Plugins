@@ -109,6 +109,9 @@ if(process.env.RSS_UPDATE_UI){
  await page.evaluate(()=>{
   const base=window.TTD.call;
   window.TTD.call=async(a,p)=>{
+   if(a==='workspace'&&p.op==='refills')return {pending:window.plan?2:0,items:[{id:'a',name:'星海',season:1,missing:3,waiting:1,available:[3],gaps:[3,4],suggested:true},{id:'b',name:'云海',season:2,missing:1,waiting:0,available:[2],gaps:[2]}]};
+   if(a==='workspace'&&p.op==='plan_refill'){window.plan=p.items;return {pending:2}}
+   if(a==='workspace'&&p.op==='cancel_refill'){window.plan=null;return {cancelled:true}}
    if(a==='task_list')return {count:1,issues:0,rows:[{id:'demo',title:'星海',phase:'待改名',stalled:true}]};
    if(a==='task_change'){
     if(!p.confirmed)return {token:'preview',count:1,stopped:1,protected:0};
@@ -118,6 +121,13 @@ if(process.env.RSS_UPDATE_UI){
    return base(a,p)
   }
  });
+ await click('补番中心');await click('全选有候选的集数');await click('确认补番');
+ await click('确认后台补番 2 集');
+ await page.getByText(/已确认计划剩余 2 集/).waitFor();
+ assert.deepStrictEqual(await page.evaluate(()=>window.plan),{a:[3],b:[2]});
+ await click('停止剩余补番');await page.getByText(/实际待补 3/).waitFor();
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await click('关闭面板');
  await page.locator('#tasks').click();
  await page.getByText('任务操作',{exact:true}).click();
  await click('删除并保留防重');

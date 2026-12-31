@@ -363,8 +363,8 @@ nav .tabs button[aria-pressed=true]{color:var(--accent);background:transparent;b
 .followButton .discoverTag{color:inherit}
 .followButton:disabled{cursor:default}
 @media(max-width:760px){
- nav .tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;width:100%}
- nav .tabs button{flex-direction:column;font-size:clamp(11px,3.4vw,14px);padding:7px 0}
+ nav .tabs{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0;width:100%}
+ nav .tabs button{flex-direction:column;font-size:clamp(10px,3vw,14px);padding:7px 0}
  .tabs #tasks:not([data-count=""]):after,.tabs .updated:after{right:8%}
  nav #runTools{flex-wrap:wrap}
  #secondary .tools{gap:7px}

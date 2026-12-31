@@ -1203,6 +1203,7 @@ def execute(params, context, state):
     path = Path(context["data_dir"]) / "mikan.sqlite3"
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS origins(id TEXT PRIMARY KEY,label TEXT);
             CREATE TABLE IF NOT EXISTS round_jobs(id TEXT PRIMARY KEY,start REAL,kind TEXT,sid TEXT);
             CREATE TABLE IF NOT EXISTS season_sources(scope TEXT, sid TEXT, PRIMARY KEY(scope,sid));
             CREATE TABLE IF NOT EXISTS dedup(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,disk TEXT);
@@ -1591,11 +1592,12 @@ def execute(params, context, state):
                                 category="manual"
                             if picked and historical_item:
                                 category="pick"
+                            if focused and chosen:category="manual"
                             if not active:
                                 preview_rows[jid]=((jid,clean(title),kind,link,scope),(time.time(),sizes.get(title,0),category))
                                 continue
                             db.execute("""INSERT INTO selection VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                                mb=excluded.mb,category=CASE WHEN excluded.category='pick' THEN 'pick' ELSE selection.category END""",
+                                mb=excluded.mb,category=CASE WHEN excluded.category IN ('pick','manual') THEN excluded.category ELSE selection.category END""",
                                 (jid,time.time(),sizes.get(title,0),category))
                             if (previous in ("old","failed") or (episode and forced) or ident in history_keys or (previous=="absent" and historical_item and repair)) and status=="queue":
                                 db.execute("UPDATE selection SET category=? WHERE id=?",(category,jid))
@@ -1658,13 +1660,16 @@ def execute(params, context, state):
                     db.execute(f"UPDATE jobs SET status='queue',ticket=NULL WHERE status='hold' AND ticket=? AND scope IN ({marks})", [retry, *scopes])
             done, blocked = series.submitted(db,state.get("series",{}))
             candidates = db.execute("SELECT id,title,kind,link,scope " + pending + " ORDER BY rowid", scopes).fetchall()
+            if context.get("_heartbeat") and not cfg.get("_manualBatch"):
+                candidates=[row for row in candidates if not db.execute(
+                    "SELECT 1 FROM selection WHERE id=? AND category IN ('manual','pick')",(row[0],)).fetchone()]
             if cfg.get("_resume_stage"):
                 candidates=[r for r in candidates if r[0].endswith(":115") and r[2]=="磁力"]
             if focused:
                 candidates=[row for row in candidates if belongs(row[1])]
             by_disk = {disk:series.submitted(db,shows,disk) for disk in set(selected+shares)}
             jobs = select_jobs(candidates,scope_rules,shows,done,blocked,cfg["smart"],log,db,cfg,picks,wanted)
-            auto=state.get("autoRound") if context.get("_heartbeat") else None
+            auto=state.get("autoRound") if context.get("_heartbeat") and not cfg.get("_manualBatch") else None
             limits=state.get("limits",{})
             active_count=sum(t["phase"] in staging.DOWNLOAD for t in ledger.values())
             attempted=set()
@@ -1794,6 +1799,10 @@ def execute(params, context, state):
                         break
                 ticket = os.urandom(6).hex()
                 with db:
+                    label=("画质升级" if upgraded else "失败重试" if cfg.get("_resume_stage") else
+                           ("自动补番" if origin=="fill" else "自动追新") if auto else
+                           "手动补番" if focused or category=="manual" else "手动转存")
+                    db.execute("INSERT OR REPLACE INTO origins VALUES(?,?)",(jid,label))
                     if auto:
                         db.execute("DELETE FROM round_jobs WHERE start<>?",(auto["start"],))
                         db.execute("INSERT OR REPLACE INTO round_jobs VALUES(?,?,?,?)",(jid,auto["start"],origin,owner))
@@ -1853,6 +1862,7 @@ def execute(params, context, state):
                         shows[sid].setdefault("last_groups",{})[provider]=group
                 submitted.append([title, kind, task[1]["provider"]])
                 log(title, "已受理 · "+provider+" · "+("优选升级" if upgraded else "补集" if category=="fill" else "追更")+" · "+why)
+                if cfg.get("_manualBatch"):break
                 if single and (quick or control.status(context)["mode"]=="running"):
                     if not quick or accepted>=3:break
         if cfg.get("_resume_stage"):
@@ -2825,6 +2835,7 @@ def _run(params,context):
         if signal["mode"]=="stopped":
             control.status(context,"resume")
             state=load_state(context)
+            state.pop("manualQueue",None)
             state.pop("continue_queue",None)
             state.pop("feed_queue",None)
             state.pop("next_attempt",None)
@@ -2985,6 +2996,79 @@ def permit_auto(db,window,kind,sid,limits):
     return total<limits.get("fill",5) and season<limits.get("season",2)
 
 
+def refill_options(state,params,context):
+    rows=[]
+    for x in wall(state,params,context):
+        if x["stopped"] or x.get("stockAlarm") or not x["verified"] or not x["feeds"]:continue
+        missing=set(x["stockGaps"])
+        if not missing:continue
+        waiting=set(x["processing"]+x["downloaded"]+x["pending_check"]+x["organized"]+x["queuedEpisodes"]+x["sent"])
+        gaps=sorted(set(x["gaps"])&missing-waiting)
+        rows.append(dict(id=x["id"],name=x["name"],season=x["season"],feeds=x["feeds"],
+                         missing=len(missing),waiting=len(waiting&missing),gaps=gaps,available=x["available"],
+                         suggested=x.get("suggestFill",False)))
+    return sorted(rows,key=lambda x:not x["suggested"])
+
+
+def refill_plan(payload,state,params,context):
+    op=payload["op"]
+    if op=="cancel_refill":
+        state.pop("manualQueue",None)
+        save_state(state,context)
+        return dict(cancelled=True)
+    rows=refill_options(state,params,context)
+    existing=state.get("manualQueue",[])
+    if op=="refills":return dict(items=rows,pending=len(existing),note=state.get("refillNote",""))
+    if existing:raise ValueError("已有手动计划，请先停止或等待完成")
+    if not params.get("inventory",True) or not connected(params):raise ValueError("请先连接本体并启用库存核对")
+    choices=payload.get("items")
+    if not isinstance(choices,dict) or payload.get("confirmed") is not True:raise ValueError("请确认补番范围")
+    lookup={x["id"]:x for x in rows}
+    plan=[]
+    for sid,nums in choices.items():
+        x=lookup.get(sid)
+        if not x or not isinstance(nums,list) or not nums or any(type(n)!=int or n not in x["gaps"] for n in nums):
+            raise ValueError("库存或任务已变化，请刷新后重新选择")
+        for n in sorted(set(nums)):
+            plan.append(dict(sid=sid,ep=n,feeds=x["feeds"]))
+    if not 1<=len(plan)<=500:raise ValueError("一次请选择 1 至 500 集")
+    state.update(manualQueue=plan,refillNote="等待后台按选集处理")
+    save_state(state,context)
+    return dict(pending=len(plan))
+
+
+def advance_refill(params,context,state):
+    # 只取本次用户明确选择的一集。失去关联、失去库存或无法确认时保留提示。
+    job=state["manualQueue"][0]
+    sid,ep=job["sid"],job["ep"]
+    show=state.get("series",{}).get(sid,{})
+    cfg=effective(params,context,state)
+    active={uid(f) for f in combined(cfg,state)}
+    feeds=[k for k in job["feeds"] if k in active]
+    result=dict(accepted=0)
+    message="订阅、库存或连接已变化，请核对后重新选择"
+    if feeds and show and not any(show.get(k) for k in ("stop","unfollowed","stockAlarm","alias")) and connected(cfg) and cfg.get("inventory",True):
+        try:
+            result=full_run(dict(params,active=True,_only=feeds[0],_season=sid,_episodes=[ep],_stock_only=True,
+                                 _manualBatch=True,_budget=5,backfill=False,retry=""),context)
+            message="已受理" if result.get("accepted") else result.get("reason") or "无匹配资源"
+        except (RuntimeError,ValueError,OSError):
+            message="本次未确认，请核对任务中心和运行记录"
+    latest=load_state(context)
+    queue=latest.get("manualQueue",[])
+    if queue and queue[0]==job:
+        if not result.get("accepted") and result.get("waitSeconds"):
+            job["due"]=time.time()+result["waitSeconds"]
+            queue[0]=job
+        elif feeds[1:] and not result.get("accepted") and not result.get("incomplete") and not result.get("stageBlocked") and result.get("scanned"):
+            queue[0]["feeds"]=feeds[1:]
+        else:queue.pop(0)
+        latest["last_work"]="manual"
+        latest["refillNote"]=f'{show.get("name","已移除")} 第 {ep} 集 · {message}'
+        save_state(latest,context)
+    return dict(accepted=result.get("accepted",0),ui=[dict(type="text",text=message)])
+
+
 def run_cycle(params,context):
     if params.get("_only") or params.get("diagnose"):
         return full_run(params,context)
@@ -3005,6 +3089,10 @@ def run_cycle(params,context):
     pending_stage=state.get("stage_retry")
     paused={x["provider"] for x in guard.pauses(context)}
     paused115="115" in paused
+    chosen=state.get("manualQueue")
+    if native and chosen and not paused and chosen[0].get("due",0)<=now and (
+            state.get("last_work")!="manual" or not (Path(context["data_dir"])/"handoff.sqlite3").exists()):
+        return advance_refill(params,context,state)
     targets=set(p.get("_targets") or [state.get("auto_disk") if p.get("_auto") else p.get("target")])
     targets=(targets|set(p.get("shares",[])))&DRIVES
     all_paused=p.get("active",True) and bool(targets) and targets<=paused
@@ -3102,6 +3190,7 @@ def run_cycle(params,context):
             state["last_work"]="handoff"
             save_state(state,context)
             return idle(state.get("poll_error") or ("网盘请求已暂停，请在侧栏查看原因" if guard.pauses(context) else "已分批核对下载与移交"))
+    if native and chosen and not paused and chosen[0].get("due",0)<=now:return advance_refill(params,context,state)
     if not scan and blocked_feeds and not paused115 and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now:
         return resume_pending(params,context,next(k for k in pending_stage["feeds"] if k in blocked_feeds))
     if not scan and all_paused:return idle("网盘操作已暂停，未提交任务保留，请在侧栏查看原因")
@@ -3360,7 +3449,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     page=min(max(0,page),max(0,(len(items)-1)//24))
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
-    result=dict(drivePauses=guard.pauses(context),siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
+    result=dict(manualPending=len(state.get("manualQueue",[])),refillNote=state.get("refillNote",""),drivePauses=guard.pauses(context),siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
                 siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),limits=state.get("limits",{}),reviewPolicy=bool(params.get("_review")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",False) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
@@ -4279,6 +4368,7 @@ def restore_list(raw,state,params,context):
 
 def workspace(payload,state,context,params):
     op=payload.get("op")
+    if op in ("refills","plan_refill","cancel_refill"):return refill_plan(payload,state,params,context)
     if op=="list_export":
         return dict(format="ttd-follow-1",shows=[dict(mid=x["mid"],name=clean(x["name"])[:120],season=state["series"][x["sid"]]["season"])
                     for x in state["sources"].values() if x.get("mid")])
