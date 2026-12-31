@@ -117,6 +117,7 @@ if(process.env.RSS_PROGRESS_UI){
    if(a==='control'&&p.op==='drive_resume'){
     window.demo.drivePauses=[];window.released=p;return {drivePauses:[]}
    }
+   if(a==='submit_scan'&&window.longWait)return {waitSeconds:8,queued:1,accepted:0,incomplete:true};
    if(a==='submit_scan'&&window.throttle){
     if(++window.throttle===2)return {waitSeconds:1,queued:1,accepted:0,incomplete:true};
     window.demo.drivePauses=[{provider:'115',until:Date.now()/1000+7200}];
@@ -191,7 +192,12 @@ if(process.env.RSS_PROGRESS_UI){
  await page.locator('#issue').getByText('立即重试').click();
  await page.waitForFunction(()=>window.retryPayload?.id==='test'&&!document.querySelector('#sendNow').disabled);
  assert.strictEqual(await page.evaluate(()=>window.batches),2);
- await page.evaluate(()=>window.throttle=1);
+ await page.evaluate(()=>window.longWait=true);
+ await click('检查并转存');
+ await page.locator('#activity').getByText(/网盘操作间隔保护.*后可继续.*进度已保留/).waitFor();
+ await page.waitForFunction(()=>!document.querySelector('#sendNow').disabled);
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await page.evaluate(()=>{window.longWait=false;window.throttle=1});
  await click('检查并转存');
  await page.locator('#activity').getByText(/1 秒后继续/).waitFor();
  await page.locator('#issue').getByText(/请求受限.*后可重试/).waitFor();

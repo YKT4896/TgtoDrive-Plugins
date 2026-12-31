@@ -148,14 +148,38 @@ def evaluate(title,r,mb=0,previous=""):
     return score,ok,summary or "可用候选"
 
 
-def strategies(get):
+def operation_delay(field):
+    """仅接受 115 影视整理的秒值。忽略音乐、其他网盘、扫描频率和毫秒配置。"""
+    key=str(field.get("key","")).upper()
+    if not re.fullmatch(r"ENV_115_ORGANIZE_[A-Z0-9_]+",key):return None
+    if re.search(r"(^|_)(MUSIC|SCAN|POLL|STRM|MS|MILLISECONDS?|MINUTES?)(_|$)",key):return None
+    label=str(field.get("label") or field.get("title") or field.get("name") or "")
+    label=re.sub(r"\s+","",label).replace("（","(").replace("）",")")
+    if label and label not in ("操作延时","操作延时(秒)","操作延迟","操作延迟(秒)"):return None
+    if not label and not re.fullmatch(r"ENV_115_ORGANIZE_(OPERATION|ACTION|OP)_DELAY(_SECONDS?)?",key):return None
+    if str(field.get("unit","")).strip().lower() not in ("","秒","s","sec","second","seconds"):return None
+    raw=str(field.get("value","")).strip()
+    if not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,9})?",raw):return None
+    value=float(raw)
+    return value if 0<value<=86400 else None
+
+
+def organize_settings(get):
     found={}
+    delays=[]
     keys={"ENV_"+k.upper()+"_ORGANIZE_WASH_STRATEGY_JSON":k for k in ("115","123","guangya")}
     def walk(o):
         if isinstance(o,list):
             for v in o:
                 walk(v)
         if isinstance(o,dict):
+            if "key" in o:
+                gap=operation_delay(o)
+                if gap:delays.append(gap)
+            for name,raw in o.items():
+                if isinstance(name,str) and name.startswith("ENV_115_ORGANIZE_") and not isinstance(raw,(dict,list)):
+                    gap=operation_delay(dict(key=name,value=raw))
+                    if gap:delays.append(gap)
             for name,k in keys.items():
                 value=o.get("value") if o.get("key")==name else o.get(name)
                 if not value:
@@ -172,9 +196,13 @@ def strategies(get):
                     walk(v)
     try:
         walk(get("/api/env"))
-    except ERRORS:
-        pass
-    return found
+    except ERRORS+(OSError,):
+        return {},2
+    return found,max([2,*delays])
+
+
+def strategies(get):
+    return organize_settings(get)[0]
 
 
 def servers(get):

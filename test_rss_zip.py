@@ -1269,6 +1269,17 @@ class Test(unittest.TestCase):
         self.assertTrue(m.future_episode(show,3))
         self.assertEqual(m.series.progress(show,set())["gaps"],[1,2])
 
+    def test_guard_slow_direct(self):
+        original=m.request
+        with patch.object(m.guard,"now",return_value=1800000000) as clock:
+            def slow(url,*args,**kw):
+                if url.endswith("/resources/offline"):clock.return_value+=9
+                return original(url,*args,**kw)
+            with patch.object(m,"request",slow):
+                result=self.go(backfill=True)
+            self.assertEqual((result["accepted"],result["waitSeconds"]),(1,5))
+            self.assertEqual(len(self.srv.calls),1)
+
     def test_guard_direct_spacing(self):
         with patch.object(m.guard,"now",return_value=1800000000) as clock:
             first=self.go(backfill=True)

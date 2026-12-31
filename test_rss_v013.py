@@ -181,6 +181,90 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(p.handle_page_action("submit_scan",args,self.ctx)["accepted"],1)
                 self.assertEqual(len(self.c.downloads),2)
 
+    def test_guard_organize_settings(self):
+        key="ENV_115_ORGANIZE_OPERATION_DELAY"
+        def read(*fields):
+            return p.follow.organize_settings(lambda path:dict(sections={"a":list(fields)}))[1]
+        self.assertEqual(read(dict(key=key,value="1.5")),2)
+        self.assertEqual(read(dict(key=key,value="3.25",label="操作延时（秒）")),3.25)
+        self.assertEqual(read({key:"4"}),4)
+        self.assertEqual(read(dict(key="ENV_115_ORGANIZE_DELAY",value="6",label="操作延时")),6)
+        for bad in ("NaN",True,0,-1,"1e9","11分钟",None):
+            self.assertEqual(read(dict(key=key,value=bad)),2)
+        for wrong in ("ENV_123_ORGANIZE_OPERATION_DELAY","ENV_115_ORGANIZE_SCAN_INTERVAL",
+                      "ENV_115_ORGANIZE_MUSIC_DELAY","ENV_115_ORGANIZE_OPERATION_DELAY_MS"):
+            self.assertEqual(read(dict(key=wrong,label="操作延时",value=30)),2)
+        self.assertEqual(read(dict(key=key,unit="ms",value=10),dict(key=key,label="扫描频率",value=20)),2)
+        def unavailable(path):raise TimeoutError()
+        self.assertEqual(p.follow.organize_settings(unavailable),({},2))
+
+    def test_guard_slow_file_and_handoff(self):
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            def slow(*args,**kw):
+                clock.return_value+=8
+                return dict(state=True)
+            with patch.object(self.c,"fs_rename",slow),patch.object(self.c,"fs_move",slow):
+                client=p.guard.Client(self.ctx,self.c,3.5)
+                client.fs_rename([])
+                with self.assertRaises(p.guard.Paused) as caught:client.fs_move([],"1")
+                self.assertEqual(caught.exception.wait,4)
+                clock.return_value+=3.5
+                client.fs_move([],"1")
+                with self.assertRaises(p.guard.Paused):p.guard.check(dict(self.ctx),submit=True)
+                clock.return_value+=3.5
+                p.guard.check(self.ctx,submit=True,file=True)
+
+    def test_guard_slow_error(self):
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            def fail(*args,**kw):
+                clock.return_value+=10
+                raise TimeoutError()
+            with patch.object(self.c,"fs_mkdir",fail):
+                with self.assertRaises(TimeoutError):p.guard.Client(self.ctx,self.c).fs_mkdir("test","1")
+            with self.assertRaises(p.guard.Paused) as exc:p.guard.check(self.ctx,file=True)
+            self.assertEqual(exc.exception.wait,2)
+
+    def test_guard_reuse_env(self):
+        calls=[]
+        def route(url,*args,**kw):
+            if url.endswith("/api/env"):
+                calls.append(url)
+                return dict(sections={"a":[dict(key="ENV_115_ORGANIZE_OPERATION_DELAY",value="8")]})
+            return self.route(url,*args,**kw)
+        with patch.object(p,"request",route),patch.object(p.guard,"now",return_value=1800000000) as clock:
+            self.assertEqual(self.submit(),1)
+            self.assertEqual(len(calls),1)
+            clock.return_value+=5
+            with self.assertRaises(p.guard.Paused) as exc:p.guard.check(self.ctx,file=True)
+            self.assertEqual(exc.exception.wait,3)
+            self.file("原文件.mkv")
+            clock.return_value+=3
+            self.check()
+            self.assertEqual(len(calls),2)
+            self.assertEqual(self.task()["phase"],"待移交")
+            clock.return_value+=8
+            self.check()
+            self.assertEqual(self.c.moves,1)
+            with self.assertRaises(p.guard.Paused) as exc:p.guard.check(self.ctx,submit=True)
+            self.assertEqual(exc.exception.wait,8)
+
+    def test_guard_long_delay_resume(self):
+        with patch.object(p.guard,"now",return_value=1800000000) as clock,patch.object(time,"time",side_effect=lambda:clock.return_value):
+            p.guard.check(self.ctx,file=True,reserve=True)
+            p.guard.finished(self.ctx,"115",file_delay=8,handoff=True)
+            fid=p.uid(self.feed)
+            run=p._handle("control",dict(op="start",ids=[fid],send=True),self.ctx)["run"]
+            result=p._handle("submit_scan",dict(id=fid,run=run,confirmed=True),self.ctx)
+            self.assertEqual((result["waitSeconds"],result["queued"]),(8,1))
+            p._handle("control",dict(op="finish",run=run),self.ctx)
+            self.assertEqual(p.load_state(self.ctx)["stage_retry"]["feeds"],[fid])
+            clock.return_value+=7
+            self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],0)
+            clock.return_value+=1
+            self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],1)
+            self.assertNotIn("stage_retry",p.load_state(self.ctx))
+            self.assertEqual(len(self.c.downloads),1)
+
     def test_guard_file_steps(self):
         with patch.object(p.guard,"now",return_value=1800000000) as clock:
             self.assertEqual(self.submit(),1)

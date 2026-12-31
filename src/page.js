@@ -1829,7 +1829,9 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false,fo
      if(r.accepted&&r.queued)meter.value=i+sentHere/(sentHere+r.queued);
      if(r.accepted)deferrals=0;
      if(r.waitSeconds&&r.queued){
-      if(++deferrals>3||r.waitSeconds>5){queued+=r.queued;pausedDrive='网盘操作间隔保护';stopped=true;break}
+      if(++deferrals>3||r.waitSeconds>5){
+       queued+=r.queued;pausedDrive='网盘操作间隔保护 · '+when(Date.now()/1000+r.waitSeconds)+' 后可继续';stopped=true;break
+      }
       for(let left=r.waitSeconds;left>0&&!interrupted;left--){
        activity(c.name+' · 已受理 '+used+' 项 · 本订阅排队 '+r.queued+' 项 · '+left+' 秒后继续',true);
        await new Promise(resolve=>setTimeout(resolve,1000))

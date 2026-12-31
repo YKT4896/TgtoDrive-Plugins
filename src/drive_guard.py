@@ -91,6 +91,16 @@ def check(context,provider="115",*,submit=False,file=False,reserve=False):
                        (at+5 if submit else sent,at+2 if file else changed,provider))
 
 
+def finished(context,provider,*,submit=False,file_delay=0,handoff=False):
+    """保留发送前的占位，响应或异常后再从完成时刻延长，绝不缩短已有冷却。"""
+    at=now()
+    sent=at+5 if submit else at+file_delay if handoff else 0
+    changed=at+file_delay if file_delay else 0
+    with closing(connection(context)) as db,db:
+        db.execute("""UPDATE limits SET submit_at=max(submit_at,?),file_at=max(file_at,?)
+                      WHERE provider=?""",(sent,changed,provider))
+
+
 def inspect(context,provider,response):
     if not isinstance(response,dict) or response.get("state") is True or response.get("success") is True:return
     code=str(response.get("errno") or response.get("errNo") or response.get("code") or "").lower()
@@ -104,7 +114,8 @@ def inspect(context,provider,response):
 
 class Client:
     """只保留本轮客户端。网盘原始响应、请求参数与授权均不写入限流记录。"""
-    def __init__(self,context,client):
+    def __init__(self,context,client,file_delay=2):
+        self.file_delay=file_delay
         self.context=context
         self.client=client
 
@@ -115,6 +126,8 @@ class Client:
         def call(*args,**kwargs):
             file=name in ("fs_mkdir","fs_move","fs_rename")
             submit=name=="clouddownload_task_add_url"
+            if file and callable(self.file_delay):
+                self.file_delay=self.file_delay()
             check(self.context,file=file,submit=submit,reserve=file or submit)
             try:
                 result=method(*args,**kwargs)
@@ -127,6 +140,10 @@ class Client:
                 for arg in exc.args:
                     if isinstance(arg,dict):inspect(self.context,"115",arg)
                 raise
+            finally:
+                if file or submit:
+                    finished(self.context,"115",submit=submit,file_delay=self.file_delay if file else 0,
+                             handoff=name=="fs_move")
             inspect(self.context,"115",result)
             return result
         return call

@@ -1131,7 +1131,7 @@ def execute(params, context, state):
     cfg["_waiting"]={reconcile.position(t,shows) for t in ledger.values() if t["phase"] not in reconcile.TERMINAL}
     cfg["_failed"]=failed_tasks
     failed_eps={reconcile.position(t,shows) for t in failed_tasks.values()}
-    strategies=follow.strategies(media_get(cfg,3)) if active else {}
+    strategies,file_delay=follow.organize_settings(media_get(cfg,3)) if active else ({},2)
     if active:
         state["strategy"]=list(strategies)
     for x in shows.values():
@@ -1689,7 +1689,7 @@ def execute(params, context, state):
                                 stage_error=state.get("stage_error") or "115 校验失败 · 等待重试"
                                 errors.append(stage_error)
                                 break
-                            client=drive_client(cfg,context)
+                            client=drive_client(cfg,context,file_delay)
                             staging.validate(client,state["stage"],lambda:save_state(state,context))
                             state.pop("stage_error",None)
                             guard.check(context,provider,submit=True,file=True)
@@ -1738,7 +1738,8 @@ def execute(params, context, state):
                         except Exception:
                             raise RuntimeError("115 暂存提交未确认，请检查任务及目录") from None
                     else:
-                        call(*task)
+                        try:call(*task)
+                        finally:guard.finished(context,provider,submit=True)
                 except guard.Paused as exc:
                     deferred=exc
                     # 暂存账本写入在离线请求之前。建目录前被拦截时可以安全保留排队状态。
@@ -1796,7 +1797,7 @@ def execute(params, context, state):
         holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
     if deferred:
         if waiting and not single:state["continue_queue"]=True
-        if waiting and affected and not deferred.spacing:
+        if waiting and affected and (not deferred.spacing or deferred.wait>5):
             previous=state.get("stage_retry",{})
             limits=previous.get("limits",{})
             if focused and single:
@@ -2474,9 +2475,12 @@ def fetch_series_lane(db,row,shows,cfg,raw=None):
         return False
 
 
-def drive_client(params,context):
+def drive_client(params,context,file_delay=None):
     guard.check(context)
-    try:return guard.Client(context,cloud(params))
+    # 仅在本轮首次写文件时读取整理配置。浏览目录和轮询下载不增加请求。
+    def read_delay():
+        return follow.organize_settings(media_get(params,2))[1]
+    try:return guard.Client(context,cloud(params),file_delay if file_delay is not None else read_delay)
     except Rejected as exc:
         raise guard.pause(context,"115",getattr(exc,"retry_after",None),code="429") from None
 
@@ -3272,11 +3276,12 @@ def _handle(action,payload,context):
         omitted=[]
         if action=="verify_stock" and not result.get("stockPending") and not any((signal.get("plan") or {}).get(k) for k in ("forceSearch","season")):
             omitted=[c["id"] for c in result.get("cards",[]) if c.get("skip") and c.get("skipUntil",float("inf"))>time.time()]
-        if action=="submit_scan" and (result.get("stageBlocked") or result.get("drivePaused")) and not signal["plan"].get("season"):
+        postponed=result.get("drivePaused") or result.get("waitSeconds",0)>5
+        if action=="submit_scan" and (result.get("stageBlocked") or postponed) and not signal["plan"].get("season"):
             state=load_state(context)
             ids=signal["plan"]["ids"]
             if payload["id"] in ids and effective(context["params"],context,state).get("active",True) and not control.blocked(context):
-                offset=0 if result.get("drivePaused") and queued and not payload.get("resumeQueue") else 1
+                offset=0 if postponed and queued and not payload.get("resumeQueue") else 1
                 rest=ids[ids.index(payload["id"])+offset:]
                 state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+rest))
                 save_state(state,context)
