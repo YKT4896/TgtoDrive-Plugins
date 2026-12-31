@@ -88,11 +88,10 @@ if(width===360&&!process.env.RSS_STOCK_UI){
  assert(await busy.locator('#stockCheck').isDisabled());
  assert.strictEqual(await busy.textContent('#error'),'');
  await busy.waitForFunction(()=>window.calls===2,null,{timeout:4500});
- await busy.locator('#extras > summary').click();
- await busy.locator('#stockCheck').click();
+ await busy.locator('#preferences').click();await busy.locator('.settingsNav').getByText('库存管理').click();await busy.getByRole('button',{name:'核对库存',exact:true}).click();
  await busy.getByText(/影视发现 → 库存管理 → 添加服务器/).last().waitFor({timeout:2500});
  await busy.locator('#panelClose').click();
- await busy.locator('#advanced > summary').click();await busy.locator('#connectMikan').click();
+ await busy.locator('#preferences').click();await busy.getByRole('button',{name:'追番说明'}).click();
  await busy.getByText('独立追番说明',{exact:true}).waitFor({timeout:2000});
  assert.strictEqual(await busy.locator('input[type=password]').count(),0);
  await busy.close();
@@ -253,9 +252,11 @@ if(process.env.RSS_PROGRESS_UI){
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.locator('#issue button').getByText(/已完成验证/).click();
  assert(await page.evaluate(()=>window.released.confirmed&&window.released.provider==='115'));
- await page.locator('#extras > summary').click();
- await page.locator('#advanced > summary').click();
- await page.locator('#test').click();
+ await page.locator('#preferences').click();
+ await page.locator('.settingsNav').getByText('后台与限额').click();
+ await page.getByLabel('自动转存总数').waitFor();
+ await page.locator('.settingsNav').getByText('记录与诊断').click();
+ await click('测试本体连接');
  await page.locator('#checks summary').getByText(/测试完成/).waitFor();
  assert.strictEqual(await page.locator('#checks details').evaluate(x=>x.open),false);
  await click('订阅番剧');await page.locator('.discoverBox').waitFor();

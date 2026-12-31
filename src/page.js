@@ -282,18 +282,11 @@ async function testConnections(box){
   if(!current){step.textContent='未能读取设置，请等当前任务结束后重试';return}
   step.remove();
   state={...state,cards:current.cards,connected:current.connected,active:current.active,targets:current.targets,autoDisk:current.autoDisk,pinned:current.pinned,target:current.target,shares:current.shares,autoFill:current.autoFill};
-  const feeds=current.cards.filter(c=>c.enabled&&!c.waitingSite);
   const output=box===$('checks')?el(box,'details'):box;
   const heading=output!==box?el(output,'summary','正在测试本体接口…'):null;
-  if(!feeds.length)el(output,'p','还没有启用的订阅。请先在订阅番剧中选番。');
   await check(output,'TgtoDrive 接口',{api:true});
-  for(const c of feeds){
-   if(!box.isConnected||(box!==$('checks')&&!panel.open))break;
-   if(heading)heading.textContent='测试订阅 '+(feeds.indexOf(c)+1)+'/'+feeds.length;
-   await check(output,c.name==='等待检查'?'订阅 '+(feeds.indexOf(c)+1):c.name,{id:c.id})
-  }
   if(box!==$('checks'))return current;
-  heading.textContent='测试完成 · 本体和 '+feeds.length+' 个订阅，展开查看详情';
+  heading.textContent='本体测试完成，展开查看详情';
   if(state.connected)btn(output,'测试蜜柑公开 RSS',async e=>{const r=await invoke('proxy_test',{},e.currentTarget);if(r)note(r.text,box)});
   btn(output,'收起结果',()=>{box.hidden=true});
  }finally{b.disabled=false;b.textContent='测试连接'}
@@ -2196,13 +2189,41 @@ async function manageSites(){
 $('sites').onclick=manageSites;
 function setup(){
  if(!state){activity('等待读取订阅后再打开追更设置。');return}
- showPanel('追更设置');
- el(body,'h3','1 · 资源站与追番预设');
- const sources=el(body,'div','','tools');
- btn(sources,'管理资源站与预设',manageSites,'primary');
- btn(sources,'订阅番剧',discoverShows);
- el(body,'h3','2 · 转存设置（可选）');
- if(!state.connected)btn(body,'打开基础设置',openSettings);
+ showPanel('设置');panel.classList.add('wide');
+ const layout=el(body,'div','','settingsLayout'),tabs=el(layout,'div','','settingsNav'),content=el(layout,'div');
+ const groups=new Map();
+ function category(name){
+  const box=el(content,'section');el(box,'h3',name);
+  const b=btn(tabs,name,()=>activate(name));
+  groups.set(name,{box,b});return box
+ }
+ function activate(name){
+  for(const [key,{box,b}] of groups){box.hidden=key!==name;b.setAttribute('aria-pressed',String(key===name))}
+  panel.scrollTop=0
+ }
+ const base=category('连接与入门'),policy=category('追更策略'),disk=category('下载与保存'),stock=category('库存管理'),auto=category('后台与限额'),resources=category('资源偏好'),records=category('记录与诊断'),storage=category('数据管理');
+ note('配置本体和网盘，添加资源站，再选择要追的番剧。',base);
+ const sources=el(base,'div','','tools');
+ btn(sources,'基础设置',()=>{panel.close();openSettings()});
+ btn(sources,'选择保存位置',wizard);
+ btn(sources,'管理资源站与预设',manageSites);
+ btn(sources,'订阅番剧',discoverShows,'primary');
+ btn(base,'追番说明',()=>$('connectMikan').click());
+ btn(disk,'保存位置',wizard,'primary');btn(disk,'115 文件命名',stagePanel);
+ note(state.stage?.enabled?'115 中转已开启':'可在此配置网盘目录、暂存和移交。',disk);
+ btn(stock,'核对库存',()=>$('stockCheck').click(),'primary');inventoryHelp(stock);
+ note('按优先级查找资源站和备用 RSS。也可在番剧详情单独调整字幕与画质。',resources);
+ btn(resources,'来源与画质预设',manageSites);btn(resources,'添加备用 RSS',()=>$('backupFeed').click());
+ btn(records,'运行记录',()=>{panel.close();switchPage(true)});
+ btn(records,'测试本体连接',()=>{panel.close();$('test').click()});
+ const backgroundSwitch=btn(auto,'',async e=>{
+  const c=await invoke('control',{op:state.control?.auto===false?'on':'off'},e.currentTarget);
+  if(c){state.control=c;render(state);labelSwitch()}
+ });
+ function labelSwitch(){backgroundSwitch.textContent=state.control?.auto===false?'恢复自动检查':'关闭自动检查和后台移交'}
+ labelSwitch();
+ note('当前检查间隔 '+(state.interval||6)+' 小时。限额与追更方式一起保存。',auto);
+ btn(auto,'调整检查间隔',()=>{panel.close();openSettings()});
  const start=el(body,'div');
  note($('apiSignal').textContent+' · '+(state.connected?(apiResult?.targets||[]).filter(d=>d.ready).map(d=>drive(d.id)+' '+locationText(d)).join(' / ')||'请核对网盘目录':'转存需要在 TTD 设置中填写令牌'),start);
  const tools=el(start,'div','','tools');
@@ -2232,12 +2253,12 @@ function setup(){
   report.value=JSON.stringify({version:TTD.info?.version,inventory:current.inventoryEnabled&&current.connected?current.stock:undefined,network:net,feeds:state.cards.length,failed:state.cards.filter(c=>c.error).length,api:$('apiSignal').dataset.tone,active:state.active,autoFill:state.autoFill,shows:state.totalShows,issues:state.counts?.issues});
   report.onclick=()=>report.select();note('点击选中脱敏诊断信息，可复制给开发者。',r)
  });
- btn(tools,'选择保存位置',wizard);btn(tools,'核对库存',()=>$('stockCheck').click());
+ base.append(start);
  const guide=el(body,'details');el(guide,'summary','在哪里配置 Emby 库存？');inventoryHelp(guide);
  start.append(guide);
- el(body,'h3','3 · 选择定时追更方式');
+ const marker=el(body,'div');
  if(state.reviewPolicy)note('旧版补番与画质升级已暂缓，未提交队列请在任务中心「已保留防重」核对。原设置保留，确认后可选择跟随 TTD 插件设置。');
- const mode=choice(body,'追更方式',[['host','跟随 TTD 插件设置'],['new','仅追新，不补缺'],['fill','追新并补全所有已播集'],['view','仅查看更新']],state.policy||'host');
+ const mode=choice(body,'追更方式',[['host','自定义 · 跟随 TTD 插件设置'],['new','标准追番 · 仅追新，不补缺（推荐）'],['fill','追新并补全所有已播集'],['view','仅查看更新']],state.policy||'host');
  const info=note('');
  mode.onchange=()=>info.textContent=({host:'自定义模式，使用本体的转存、补番和画质升级开关及单番偏好。',new:'仅保存新集，补旧集请手动选择。自动画质升级关闭。',fill:'可能转存大量旧集。库存过期或无法核实会暂缓自动补集。',view:'定时检查不提交新下载，已提交的任务继续处理。'})[mode.value];
  mode.onchange();
@@ -2253,7 +2274,14 @@ function setup(){
   update('workspace',{op:'policy',mode:mode.value,limits:Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,+v.value]))},e)
  },'primary');
  mode.addEventListener('change',()=>{delete save.dataset.ask;save.textContent='保存追更方式'});
- const advanced=el(body,'details');el(advanced,'summary','高级设置与偏好备份');
+ while(marker.nextSibling)policy.append(marker.nextSibling);
+ marker.remove();auto.append(quota);quota.open=true;
+ btn(auto,'保存限额',()=>{if(mode.value==='fill'){activate('追更策略');save.click()}else save.click()},'primary');
+ btn(policy,'调整任务限额',()=>activate('后台与限额'));
+ storage.append(el(storage,'p','用于恢复订阅和单番偏好，导出文件请妥善保管。','muted'));
+ if(state.orphanCount)btn(storage,'清理无来源番剧',()=>$('cleanOrphans').click());
+ const advanced=el(storage,'details');advanced.open=true;el(advanced,'summary','高级设置与偏好备份');
+ activate('连接与入门');
  btn(advanced,'打开 TTD 插件设置',()=>{panel.close();openSettings()});
  btn(advanced,'115 文件命名',stagePanel);
  btn(advanced,'强制重新检索全部订阅',e=>{

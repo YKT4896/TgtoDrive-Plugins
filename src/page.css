@@ -429,3 +429,11 @@ main .compactJob details[open],main .compactJob .warn{grid-column:1/-1}
 main .compactJob small,main .compactJob details{min-width:0;overflow-wrap:anywhere}
 main .pages select{width:auto;max-width:45%}
 @media(max-width:900px){main #secondary .compactJob,main #panelBody .compactJob{grid-template-columns:repeat(2,minmax(0,1fr))}main .compactJob label{grid-column:1/-1}}
+
+.settingsLayout{display:grid;grid-template-columns:165px minmax(0,1fr);gap:18px}
+.settingsNav{display:flex;flex-direction:column;gap:4px;align-items:stretch}
+.settingsNav button{text-align:left;border-color:transparent;padding:10px}
+.settingsNav button[aria-pressed=true]{color:var(--accent);background:var(--soft);font-weight:700}
+.settingsLayout section h3{margin:0 0 14px}
+.settingsLayout section button{margin:4px}
+@media(max-width:650px){.settingsLayout{grid-template-columns:minmax(0,1fr)}.settingsNav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.settingsNav button{text-align:center;font-size:13px;padding:7px 3px}}
