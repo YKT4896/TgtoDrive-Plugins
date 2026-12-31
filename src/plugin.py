@@ -2254,21 +2254,41 @@ def site_action(payload,state,params,context):
             except follow.ERRORS+(OSError,):errors+=1
         sites[host]=dict(host=host,path=path,hits=hits,errors=errors,sampleCount=len(digests),enabled=sites.get(host,{}).get("enabled",True),
                          checked=stamp(),count=count,ms=round((time.monotonic()-start)*1000))
-    elif op=="coverage":
-        if host not in sites or not sites[host].get("enabled"):raise ValueError("请先启用站点")
-        shows=[x for x in state.get("series",{}).values() if x.get("name") and not any(x.get(k) for k in ("stop","alias","unfollowed","archived","source_off"))]
-        offset=max(0,int(payload.get("offset",0)))
-        fingerprint=uid(json.dumps([(x["name"],x.get("season")) for x in shows]))
-        if offset and fingerprint!=payload.get("version"):raise ValueError("订阅已变化，请重新检测")
-        deadline=time.monotonic()+7
-        def check(show):
-            _,rows,_,_=site_results({host:sites[host]},show,dict(params),deadline)[0]
-            if rows is None:return "error"
-            direct=host==animehub.MIKAN and animehub.number(show.get("bangumi"))
-            return "hit" if any(coverage_match(title,show,direct) and any(v[0]=="磁力" for v in links.values()) for title,links,_ in rows) else "empty"
-        sample=shows[offset:offset+2]
-        results=animehub.parallel(check,sample,2)
-        return dict(total=len(shows),offset=offset+len(sample),hits=results.count("hit"),errors=results.count("error"),version=fingerprint)
+    elif op=="health":
+        ids=payload.get("ids")
+        if not isinstance(ids,list) or not 1<=len(ids)<=3 or any(not isinstance(k,str) or k not in sites for k in ids) or len(set(ids))!=len(ids):
+            raise ValueError("每批请选择 1 至 3 个站点")
+        proxy=checked_proxy(params)
+        def check(domain):
+            site=sites[domain]
+            start=time.monotonic()
+            hits=set()
+            status="无有效样本"
+            try:
+                for word in ("芙莉莲","Frieren","柯南"):
+                    left=start+6-time.monotonic()
+                    if left<0.5:raise TimeoutError()
+                    if domain==animehub.MIKAN:
+                        raw=public_mikan("/RSS/Search?searchstr="+quote(word),dict(params,_site_deadline=start+6))
+                    else:
+                        raw=request("https://"+domain+site["path"].replace("{keyword}",quote(word)),proxy,timeout=min(left,2))
+                    for _,links,_ in entries(raw,True):
+                        hits.update(k for k,v in links.items() if v[0]=="磁力")
+                    if hits:
+                        status="可用"
+                        break
+            except follow.ERRORS+(OSError,ET.ParseError) as exc:
+                status="需要验证" if re.search(r"401|403|登录|验证",str(exc)) else "连接或解析失败"
+            return dict(host=domain,status=status,ms=round((time.monotonic()-start)*1000),samples=len(hits))
+        reports=animehub.parallel(check,ids,3)
+        for report in reports:
+            site=sites[report["host"]]
+            site.update(health=report["status"],ms=report["ms"],checked=stamp())
+            if site["health"]=="可用":
+                site.pop("failures",None)
+                site.pop("resume_at",None)
+        save_state(state,context)
+        return dict(reports=reports)
     elif op=="first":sites={host:sites[host],**sites}
     elif op=="toggle":
         sites[host]["enabled"]=not sites[host]["enabled"]

@@ -2108,38 +2108,42 @@ async function manageSites(){
    }
    return {row,selected,bar}
   }
-  const sites=group('site',data.items);
+  const sites=group('site',data.items),healthRows=new Map(),bad=new Set(data.items.filter(x=>x.health&&x.health!=='可用').map(x=>x.host));
+  let testing=false,abort=false;
+  const stop=btn(sites.bar,'停止测试',()=>{abort=true;stop.textContent='正在停止…'});stop.hidden=true;
+  const summary=note('',host);
+  async function testSites(ids){
+   if(testing)return;
+   if(!ids.length){summary.textContent='没有待测站点';return}
+   testing=true;abort=false;stop.hidden=false;
+   let done=0,ok=0;
+   try{
+    for(let i=0;i<ids.length&&!abort&&body.contains(host)&&panel.open;i+=3){
+     summary.textContent='仅测试站点 · '+done+' / '+ids.length;
+     const result=await invoke('sites',{op:'health',ids:ids.slice(i,i+3)});
+     if(!result?.reports)break;
+     for(const r of result.reports){
+      done++;if(r.status==='可用'){ok++;bad.delete(r.host)}else bad.add(r.host);
+      healthRows.get(r.host).textContent=r.status+' · '+r.ms+' ms · 有效样本 '+r.samples
+     }
+    }
+   }finally{summary.textContent=(abort?'已停止 · ':'')+'已测 '+done+' · 可用 '+ok+' · 待核对 '+(done-ok);stop.hidden=true;stop.textContent='停止测试';testing=false}
+  }
+  btn(sites.bar,'测试全部',()=>testSites(data.items.map(x=>x.host)));
+  btn(sites.bar,'测试选中',()=>testSites([...sites.selected]));
+  btn(sites.bar,'重试异常',()=>testSites([...bad]));
   for(const site of data.items){
    const line=sites.row(site);
-   note([site.enabled?'启用中':'已暂停',site.checked&&(site.hits==null?'旧版抽样 '+site.count+' 条 · '+site.checked:'试搜命中 '+site.hits+'/3 · 去重磁链 '+site.sampleCount+' 条 · 请求失败 '+site.errors+' 次 · '+site.checked),site.ms!=null&&site.ms+' ms'].filter(Boolean).join(' · '),line);
+   const output=note([site.enabled?'启用':'已停用',site.health||(site.checked?'已检测':'未检测'),site.ms!=null&&site.ms+' ms'].filter(Boolean).join(' · '),line);
+   healthRows.set(site.host,output);
    const tools=el(line,'div','','tools');
-   if(site.enabled){
-    const output=note('试搜芙莉莲、Frieren、柯南，仅为抽样。测覆盖率将向本站发送在追片名，仅检查同季磁链。',line);
-    let running=false;
-    const coverage=btn(tools,'测订阅覆盖率',async()=>{
-     if(running){running=false;coverage.disabled=true;return}
-     running=true;coverage.textContent='停止检测';
-     let offset=0,hits=0,errors=0,version;
-     try{
-      do{
-       output.textContent='正在检测，已查 '+offset+' 部';
-       const report=await invoke('sites',{op:'coverage',host:site.host,offset,version});
-       if(!report||report.offset==null){output.textContent='检测中断，请重试';break}
-       hits+=report.hits;errors+=report.errors;version=report.version;
-       if(report.offset<=offset&&report.total>offset){output.textContent='检测未推进，请重试';break}
-       offset=report.offset;
-       output.textContent=(offset<report.total?'已查 '+offset+'/'+report.total+' 部 · ':'订阅覆盖 '+hits+'/'+report.total+' · ')+'命中 '+hits+' 部 · 未命中 '+(offset-hits-errors)+' 部 · 失败 '+errors+' 部';
-       if(offset>=report.total)break
-      }while(running&&body.contains(line))
-     }finally{running=false;coverage.disabled=false;coverage.textContent='测订阅覆盖率'}
-    })
-   }
    if(site.lastOK||site.failures)note([site.lastOK&&('上次成功 '+relative(site.lastOK)),site.failures&&('连续失败 '+site.failures+' 次')].filter(Boolean).join(' · '),line);
    if(site.resume_at>Date.now()/1000)note('连续失败，后台暂缓至 '+when(site.resume_at)+'。可立即检测。',line);
    if(site!==data.items[0])btn(tools,'优先使用',e=>change('first',e.currentTarget,{host:site.host}));
    for(const [op,label] of [['test','重新检测'],['toggle',site.enabled?'暂停站点':'启用站点'],['remove','移除站点']]){
     const b=btn(tools,label,()=>{
      if(op==='remove'&&!b.dataset.ask){b.textContent='确认移除';b.dataset.ask='1';return}
+     if(op==='test')return testSites([site.host]);
      change(op,b,{host:site.host})
     })
    }

@@ -78,8 +78,8 @@ class Update(unittest.TestCase):
         feed=("<rss><channel><item><title>Star - 01</title><link>magnet:?xt=urn:btih:"+"a"*40+"</link></item></channel></rss>").encode()
         show=dict(name="星海",season=1,original="Star")
         with patch.object(p,"request",side_effect=[empty,feed]) as req:
-            report=p.site_action(dict(op="coverage",host=host),dict(sites=sites,series={"s":show}),{},self.ctx)
-            self.assertEqual((report["total"],report["hits"],req.call_count),(1,1,2))
+            result=p.site_results(sites,show,{},time.monotonic()+6)
+            self.assertEqual((len(result[0][1]),req.call_count),(1,2))
         page=b'<rss><channel><link rel="next" href="?q=Star&amp;page=2"/></channel></rss>'
         self.assertFalse(p.next_feed(page,"https://example.org/rss?q=Other"))
         with patch.object(p,"request",side_effect=[page,feed]):
@@ -129,18 +129,16 @@ class Update(unittest.TestCase):
             self.assertEqual(len(self.disk.downloads),1)
             self.assertNotIn("progressAt",r.tasks(self.ctx)[key])
 
-    def test_coverage_batches(self):
-        host="example.org"
-        state=dict(sites={host:dict(host=host,path="/rss?q={keyword}",enabled=True)},
-                   series={str(i):dict(name="星海"+str(i),season=1) for i in range(19)})
-        data=dict(op="coverage",host=host)
+    def test_site_health(self):
+        hosts=["a.org","b.org","c.org"]
+        state=dict(history=[],sites={k:dict(host=k,path="/rss?q={keyword}",enabled=True) for k in hosts},
+                   series={"private":dict(name="SecretTitle",season=1)},sources={})
         with patch.object(p,"request",return_value=b"<rss><channel/></rss>") as req:
-            for _ in range(10):
-                report=p.site_action(data,state,{},self.ctx)
-                data.update(offset=report["offset"],version=report["version"])
-            self.assertEqual((data["offset"],req.call_count),(19,19))
-            state["series"].pop("0")
-            with self.assertRaisesRegex(ValueError,"订阅已变化"):p.site_action(data,state,{},self.ctx)
+            data=p.site_action(dict(op="health",ids=hosts),state,{},self.ctx)
+            self.assertEqual(len(data["reports"]),3)
+            self.assertNotIn("SecretTitle",str(req.call_args_list))
+            self.assertEqual(req.call_count,9)
+            with self.assertRaises(ValueError):p.site_action(dict(op="coverage"),state,{},self.ctx)
 
 
 import test_rss_v013 as old

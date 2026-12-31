@@ -117,7 +117,7 @@ if(process.env.RSS_UPDATE_UI){
     if(!p.confirmed)return {token:'preview',count:1,stopped:1,protected:0};
     window.action=p;return {deleted:1,page:{offset:0,count:1,issues:0,rows:[{id:'second',title:'云海',phase:'待改名'}]},tasks:{counts:{}}}
    }
-   if(a==='sites')return p.op==='coverage'?{total:3,offset:p.offset?3:2,hits:1,errors:p.offset?1:0,version:'v'}:{items:[{host:'example.org',enabled:true,hits:2,errors:0,sampleCount:9,checked:'now'}]};
+   if(a==='sites')return p.op==='health'?{reports:p.ids.map(host=>({host,status:'可用',ms:85,samples:2}))}:{items:[{host:'example.org',enabled:true,hits:2,errors:0,sampleCount:9,checked:'now'}]};
    return base(a,p)
   }
  });
@@ -140,8 +140,8 @@ if(process.env.RSS_UPDATE_UI){
  await page.waitForFunction(()=>action.mode==='release'&&action.allowRetry);
  assert.equal(await page.evaluate(()=>window.reads),1);assert.equal(await page.evaluate(()=>action.ids[0]),'second');
  await page.locator('#sites').click();
- await page.getByText(/试搜命中 2/).waitFor();await click('测订阅覆盖率');
- await page.getByText(/命中 2 部 · 未命中 0 部 · 失败 1 部/).waitFor();
+ await click('测试全部');await page.getByText(/已测 1 · 可用 1/).waitFor();
+ assert.equal(await page.getByText('测订阅覆盖率').count(),0);
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  assert.deepStrictEqual(errors,[]);console.log('update UI',width);await page.close();continue
 }
