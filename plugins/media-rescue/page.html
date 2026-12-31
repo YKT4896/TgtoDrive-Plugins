@@ -1,47 +1,88 @@
 <main id="rescue">
-<header><div><small>115 网盘 · 影视整理</small><h2>整理增强</h2></div><small id="status">手动处理</small></header>
-<nav><button data-tab="home">任务管理</button><button data-tab="waiting">待确认</button><button data-tab="all">处理记录</button></nav>
+<header><div><small>115 网盘 · 影视整理</small><h2>整理增强</h2></div><small id="status">加载中…</small></header>
+<nav><button data-tab="home">开始整理</button><button data-tab="waiting">待确认 <span id="waitingBadge"></span></button><button data-tab="all">处理记录</button></nav>
 <p id="message" role="status"></p>
+
 <section id="home">
+<div id="wizard" hidden>
+<article class="quick"><h3>👋 第一次使用，先完成这一步</h3>
+<p>插件需要 TTD 的访问令牌才能读取目录和搜索影片信息。点下面按钮，在打开的设置里填写「TTD OpenAPI Token」并保存，回来刷新即可。目录和模式都有默认推荐，不用先研究。</p>
+<div class="row"><button id="wizardSettings" class="primary">去填写令牌</button><button id="wizardReload">我填好了，刷新</button></div>
+</article></div>
+
+<div id="stats">
+<div><small>待确认</small><strong id="statWaiting">–</strong></div>
+<div><small>已处理</small><strong id="statDone">–</strong></div>
+<div><small>已入库</small><strong id="statArchived">–</strong></div>
+<div><small>上次运行</small><strong id="statLast" style="font-size:15px">–</strong></div>
+<div><small>自动处理</small><strong id="statAuto" style="font-size:15px">未开启</strong></div>
+</div>
+
 <button hidden id="abandon">停止恢复并暂停自动处理</button>
-<article>
-<header><h3>1　选择要检测的文件夹</h3><button id="detect">重新读取</button></header>
-<div class="location"><div><small>监控目录</small><div id="sourceName">跟随 TTD 未识别目录</div></div><button id="pickSource">选择目录</button></div>
+
+<article class="quick">
+<header><h3>第 1 步 · 检测</h3><button id="reload">刷新状态</button></header>
+<div class="location"><div><small>要整理的文件夹</small><div id="sourceName">跟随 TTD 未识别目录</div></div><button id="pickSource">换一个</button></div>
 <div class="modes">
-<label><input type="radio" name="method" id="local" checked> 仅改名</label>
-<label><input type="radio" name="method" id="send"> 改名并移动</label>
+<label><input type="radio" name="method" id="local" checked> 只改名<br><small>留在原文件夹</small></label>
+<label><input type="radio" name="method" id="send"> 改名并移动<br><small>交给 TTD 整理入库</small></label>
 </div>
 <p id="modeHint"></p>
 <div id="destination" hidden>
-<div class="location"><div><small>移动到</small><div id="targetName">跟随 TTD 扫描来源</div></div><button id="pickTarget">选择目录</button></div>
+<div class="location"><div><small>移动到</small><div id="targetName">跟随 TTD 扫描来源</div></div><button id="pickTarget">换一个</button></div>
 <div id="targets" class="row"></div>
 </div>
 <div id="picker" hidden></div>
 <p id="detected"></p>
-<div class="row"><button id="preview" class="primary">立即检测</button><small>只看结果，不修改文件</small></div>
+<div class="row"><button id="preview" class="primary">🔍 立即检测</button><small>只看结果，不修改任何文件</small></div>
+<p id="queueHint"></p>
 </article>
-<article class="quick">
-<header><h3>2　核对文件名</h3><button id="reload">刷新结果</button></header>
-<p id="plan" role="status"></p><button id="openRun" hidden>打开运行窗口</button><p id="summary"></p><div id="examples"></div><div class="row" id="historyCheck" hidden><span id="awaiting"></span><button id="checkHistory">检查入库结果</button></div>
-<div class="row"><button id="apply" disabled>执行改名</button><button id="results">查看全部记录</button><button id="cancel" hidden>取消排队</button></div>
-<small id="execution"></small>
-<div id="confirm" hidden><p id="notice"></p><button id="commitAction" class="primary">获取本次确认码</button> <button id="back">返回</button></div>
-</article>
+
 <article>
-<header><h3>3　自动处理</h3><button id="auto" disabled>开启自动处理</button></header>
+<header><h3>第 2 步 · 确认并执行</h3><button id="results">查看全部记录</button></header>
+<p id="plan" role="status">先点上面的「立即检测」。</p>
+<p id="summary"></p>
+<div id="examples"></div>
+<div class="row" id="historyCheck" hidden><span id="awaiting"></span><button id="checkHistory">检查入库结果</button></div>
+<div class="row"><button id="apply" class="primary" disabled>执行改名</button><button id="openRun" hidden>打开运行窗口立即执行</button><button id="cancel" hidden>取消排队</button></div>
+<small id="execution"></small>
+<div id="confirm" hidden>
+<h3>确认处理下面这些文件？</h3>
+<div id="confirmList"></div>
+<p id="notice"></p>
+<div class="row"><button id="commitAction" class="primary">确认执行</button><button id="back">再想想</button></div>
+<small>确认后任务会排队：点「打开运行窗口」再点「运行」可立即执行；不操作的话，宿主每小时的心跳也会自动执行。页面会自动刷新结果，不用守着。</small>
+</div>
+</article>
+
+<article>
+<header><h3>第 3 步 · 自动处理（可选）</h3><button id="auto" disabled>开启自动处理</button></header>
 <p id="interval"></p>
 </article>
-<details><summary>单个文件名测试</summary>
-<div class="row"><input id="sampleName" aria-label="测试文件名" placeholder="例如 庆余年第二季/01.mkv"><button id="sample">测试文件名</button></div>
+
+<details id="naming"><summary>🏷️ 文件名格式（命名模板）</summary>
+<p>点选一种格式即可，下面的测试会实时预览效果。选「自定义」可以自己写模板。</p>
+<div id="presetCards" class="modes"></div>
+<div id="customTpl" hidden>
+<label for="tplTv">剧集模板</label><div class="row"><input id="tplTv" placeholder="{title}.{year}.S{season:02d}E{episode:02d}.第{episode}集.{resolution}.{codec}{ext}"></div>
+<label for="tplMovie">电影模板</label><div class="row"><input id="tplMovie" placeholder="{title} ({year}) - {resolution}.{codec}{ext}"></div>
+<small>可用变量：{title} 标题、{year} 年份、{season} 季、{episode} 集、{resolution} 分辨率（自动 4K→2160p）、{codec} 编码（AVC→H.264）、{source} 来源、{audio} 音轨、{suffix} 原规格串、{tmdb} TMDB 编号、{ext} 扩展名。{season:02d} 表示补零到两位。缺失的标签会自动省略。</small>
+</div>
+<div class="row"><input id="sampleName" aria-label="测试文件名" placeholder="粘贴一个真实文件名试试，如 [GM-Team][国漫][仙逆][2023][173][AVC][GB][1080P].mp4"><button id="sample">预览效果</button></div>
 <p id="sampleResult" role="status"></p>
+<div class="row"><button id="saveTpl" class="primary">保存文件名格式</button><small>保存后请重新检测，新的格式才会生效</small></div>
 </details>
-<details><summary>高级设置</summary>
-<p>留空会跟随 TTD。检测时会保存当前选择，也可单独保存。</p>
+
+<details><summary>⚙️ 高级设置</summary>
+<p>一般不用改。目录留空会跟随 TTD 配置；检测时会自动保存当前选择。</p>
 <label for="source">监控目录 ID</label><div class="row"><input id="source" inputmode="numeric" placeholder="自动读取未识别目录"></div>
 <div id="targetField" hidden><label for="target">移动目录 ID</label><div class="row"><input id="target" inputmode="numeric" placeholder="自动读取唯一扫描来源"></div></div>
-<div class="row"><button id="save">保存设置</button><button id="settings">连接、间隔与字幕</button></div>
+<div class="row"><button id="save">保存设置</button><button id="settings">连接、间隔与字幕</button><button id="detect">重新读取 TTD 目录</button></div>
 </details>
 </section>
-<section id="history" hidden><header><h3 id="total"></h3><button id="refresh">刷新</button></header><div id="records"></div>
+
+<section id="history" hidden><header><h3 id="total"></h3><button id="refresh">刷新</button></header>
+<div class="row" id="batchBar" hidden><button id="batchIgnore">批量忽略已勾选</button><button id="batchReset">批量重新检查已勾选</button><small id="batchCount"></small></div>
+<div id="records"></div>
 <div class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></section>
 </main>

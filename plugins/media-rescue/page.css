@@ -46,3 +46,8 @@ input[type=radio]{accent-color:var(--accent);min-width:0;vertical-align:middle}
 summary{cursor:pointer}
 #detected:empty,#message:empty{display:none}
 @media(max-width:540px){.comparison{grid-template-columns:1fr;gap:4px}.location button{padding:7px}h3{font-size:16px}}
+#presetCards label small{display:block;font-weight:400;word-break:break-all}
+#confirmList{max-height:320px;overflow:auto}
+#waitingBadge{color:var(--accent);font-weight:700}
+#wizard article{border-color:var(--accent)}
+#queueHint:not(:empty){border-left:3px solid var(--accent);padding:6px 12px}

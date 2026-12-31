@@ -1,4 +1,5 @@
 import inspect
+import re
 import json
 import tempfile
 import time
@@ -9,7 +10,8 @@ from urllib.error import HTTPError
 
 import plugin
 from rescue_api import TTD, Drive, Stop, directories
-from rescue_names import bundle, infer, match, output, parse
+from rescue_names import (PRESETS, bundle, confidence, infer, match, output,
+                          parse, render, specs)
 
 
 def file(fid, name, parent="33", folder=False):
@@ -100,7 +102,7 @@ class Rescue(unittest.TestCase):
                     "tmdb_id": self.id,
                     "media_type": "TV",
                     "season": 2,
-                    "episode": int(body["name"][-6:-4]),
+                    "episode": int(re.search(r"E(\d+)", body["name"])[1]),
                 }
             }
         if path == "organize-history":
@@ -121,10 +123,8 @@ class Rescue(unittest.TestCase):
         return plugin.handle_page_action(action, kw, self.ctx)
 
     def execute(self, mode="preview"):
-        response = self.action("queue", mode=mode)
-        return plugin.run(
-            dict(self.params, approval=response.get("code", "")), self.ctx
-        )
+        self.action("queue", mode=mode)
+        return plugin.run(self.params, self.ctx)
 
     def test_sample_only(self):
         r = self.action("sample", name="庆余年第二季/01.mkv")
@@ -250,17 +250,18 @@ class Rescue(unittest.TestCase):
             ["01.mkv", "01.zh-CN.srt", "03.mkv", "01.en.srt"],
         )
 
-    def test_no_heartbeat_write(self):
+    def test_queued_apply_and_expiry(self):
+        # Page confirmation is the authorization: heartbeat may execute it,
+        # but an expired queue is dropped without writing.
         self.execute("check")
-        code = self.action("queue", mode="apply")["code"]
-        self.assertEqual(len(code), 4)
-        for params in (self.params, dict(self.params, approval="bad")):
-            plugin.run(params, self.ctx)
-        self.assertFalse(self.drive.writes)
-        with patch("time.time", return_value=time.time() + 601):
-            plugin.run(dict(self.params, approval=code), self.ctx)
+        self.action("queue", mode="apply")
+        with patch("time.time", return_value=time.time() + 7201):
+            plugin.run(self.params, self.ctx)
         self.assertFalse(self.drive.writes)
         self.assertFalse(self.action("state")["queued"])
+        self.action("queue", mode="apply")
+        plugin.run(self.params, self.ctx)
+        self.assertTrue(self.drive.writes)
 
     def test_missing_env_forbids_move(self):
         self.env = {}
@@ -329,6 +330,7 @@ class Rescue(unittest.TestCase):
             self.assertRaises(Stop),
         ):
             self.execute("apply")
+        # Move outcome was unconfirmed, so auto stays locked until verified.
         self.assertFalse(self.action("state")["ready"])
         self.assertEqual(self.action("history")["count"], 1)
         self.assertTrue(self.action("state")["ready"])
@@ -338,7 +340,7 @@ class Rescue(unittest.TestCase):
     def test_archive_refresh(self):
         self.execute("check")
         self.execute("apply")
-        self.assertFalse(self.action("state")["ready"])
+        self.assertTrue(self.action("state")["ready"])
         self.assertEqual(self.action("state")["awaiting"], 2)
         self.action("history")
         self.action("history")
@@ -419,11 +421,11 @@ class Rescue(unittest.TestCase):
             ],
         ):
             self.assertEqual(self.action("history")["count"], 0)
-        self.assertFalse(self.action("state")["ready"])
+        self.assertTrue(self.action("state")["ready"])
 
     def test_manifest(self):
         m = json.loads(Path("plugin.json").read_text(encoding="utf8"))
-        self.assertEqual(m["version"], "0.0.3")
+        self.assertEqual(m["version"], "0.1.0")
         self.assertEqual(m["heartbeat"]["cron"], "17 * * * *")
         self.assertEqual(str(inspect.signature(plugin.run)), "(params, context)")
         self.assertFalse(inspect.iscoroutinefunction(plugin.run))
@@ -475,9 +477,7 @@ class Rescue(unittest.TestCase):
         with self.assertRaises(Stop):
             self.action("save", auto=True)
         self.execute("apply")
-        with self.assertRaises(Stop):
-            self.action("save", auto=True)
-        self.action("history")
+        self.assertTrue(self.action("state")["ready"])
         self.drive.data.extend([file("90", "03.mkv"), file("91", "04.mkv")])
         self.action("save", auto=True)
         n = len(self.calls)
@@ -603,6 +603,58 @@ class Rescue(unittest.TestCase):
         api.count = 100
         with self.assertRaises(Stop):
             api.search("A", "movie")
+
+    def test_template_library_and_sample_preview(self):
+        self.action("save", in_place=True, template="library")
+        r = self.action("sample", name="庆余年第二季/01.1080P.AVC.mkv")
+        self.assertEqual(r["new"], "庆余年.2019.S02E01.第1集.1080p.H.264.mkv")
+        self.assertEqual(r["confidence"], "high")
+        # Unsaved custom template previews without persisting.
+        r = self.action("sample", name="庆余年第二季/01.mkv", template="custom",
+                        template_tv="{title} S{season:02d}E{episode:02d}{ext}")
+        self.assertEqual(r["new"], "庆余年 S02E01.mkv")
+        self.assertEqual(self.action("state")["config"]["template"], "library")
+        self.execute("check")
+        self.execute("apply")
+        self.assertEqual(self.drive.data[1]["name"],
+                         "庆余年.2019.S02E01.第1集.mkv")
+
+    def test_undo_in_place(self):
+        self.action("save", in_place=True)
+        self.execute("check")
+        self.execute("apply")
+        rec = [r for r in self.action("state")["records"] if r["id"] == "41"][0]
+        self.assertTrue(rec["undoable"])
+        self.action("undo", id="41")
+        self.assertEqual(plugin.run(self.params, self.ctx), {"撤销": 1})
+        names = {x["id"]: x["name"] for x in self.drive.data}
+        self.assertEqual(names["41"], "01.mkv")
+        self.assertEqual(names["42"], "01.zh-CN.srt")
+
+    def test_undo_move_back(self):
+        self.execute("check")
+        self.execute("apply")
+        self.action("undo", id="43")
+        plugin.run(self.params, self.ctx)
+        f = [x for x in self.drive.data if x["id"] == "43"][0]
+        self.assertEqual((f["parent"], f["name"]), ("33", "02.mkv"))
+
+    def test_batch_waiting_and_stats(self):
+        self.drive.data[0]["name"] = "别名第二季"
+        self.execute("check")
+        state = self.action("state", waiting=True)
+        self.assertEqual(state["stats"]["waiting"], 2)
+        ids = [r["id"] for r in state["records"]]
+        self.assertEqual(self.action("batch_ignore", ids=ids)["count"], 2)
+        self.assertEqual(self.action("state")["stats"]["waiting"], 0)
+        self.assertEqual(self.action("batch_reset", ids=ids)["count"], 2)
+
+    def test_state_plan_for_confirm(self):
+        self.execute("check")
+        state = self.action("state")
+        self.assertEqual(len(state["plan"]), 2)
+        self.assertEqual(state["plan"][0]["confidence"], "high")
+        self.assertIn("library", state["presets"])
 
 
 class Guards(unittest.TestCase):
@@ -747,3 +799,25 @@ class Guards(unittest.TestCase):
         h = parse("庆余年.2024.mkv", [])
         self.assertIsNone(match(API(), DB(), h))
 
+
+
+class Templates(unittest.TestCase):
+    def test_presets_and_cleanup(self):
+        h = parse("[GM-Team][国漫][仙逆][2023][173][AVC][GB][1080P].mp4", [])
+        item = {"title": "仙逆", "year": "2023", "kind": "tv",
+                "id": "223911", "original": ""}
+        self.assertEqual(render(PRESETS["library"]["tv"], "x.mp4", h, item),
+                         "仙逆.2023.S01E173.第173集.1080p.H.264.mp4")
+        self.assertEqual(render(PRESETS["emby"]["tv"], "x.mp4", h, item),
+                         "仙逆 (2023) - S01E173 1080p.mp4")
+        self.assertEqual(specs(parse("a.4K.HEVC.mkv", [])),
+                         {"resolution": "2160p", "codec": "H.265",
+                          "source": "", "audio": ""})
+        movie = {"title": "某电影", "year": "2024", "kind": "movie",
+                 "id": "1", "original": ""}
+        self.assertEqual(
+            render(PRESETS["library"]["movie"], "x.mkv",
+                   parse("某电影.2024.mkv", []), movie), "某电影 (2024).mkv")
+        self.assertEqual(confidence(h, item), "high")
+        self.assertEqual(confidence(dict(h, year="2024"), item), "medium")
+        self.assertEqual(confidence(dict(h, ambiguous=True), item), "low")

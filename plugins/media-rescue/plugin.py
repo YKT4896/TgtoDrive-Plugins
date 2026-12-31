@@ -1,4 +1,4 @@
-"""TgtoDrive 整理增强 0.0.3"""
+"""TgtoDrive 整理增强 0.1.0"""
 
 import json
 import secrets
@@ -8,7 +8,8 @@ from contextlib import closing
 from pathlib import Path
 
 from rescue_api import TTD, Drive, Stop, cid, directories
-from rescue_names import VIDEO, infer, key, match, output, parse, related
+from rescue_names import (PRESETS, VIDEO, confidence, infer, key, match,
+                          output, parse, related, templates_of)
 
 
 class Store:
@@ -180,6 +181,9 @@ def transfer(db, drive, api, env, task):
         if not target:
             rec = task["record"]
             rec["sig"][3] = rec["new"]
+            rec["undo"] = {"parent": source, "target": None,
+                           "group": [{"id": x["id"], "from": x["name"],
+                                      "to": x["new"]} for x in group]}
             remember(db, rec, "已原地改名")
             db.put("pending", None)
             return True
@@ -207,6 +211,9 @@ def transfer(db, drive, api, env, task):
             ):
                 return True
             raise Stop("移动结果尚未确认，请检查入库结果，已保留进度。")
+    task["record"]["undo"] = {"parent": source, "target": target,
+                              "group": [{"id": x["id"], "from": x["name"],
+                                         "to": x["new"]} for x in group]}
     remember(db, task["record"], "已回送")
     db.put("check_history_until", time.time() + 7 * 86400)
     db.put("pending", None)
@@ -216,25 +223,54 @@ def transfer(db, drive, api, env, task):
 def settings(db):
     cfg = db.get("cfg", {})
     if not cfg.get("manual_first"):
-        return {
+        cfg = {
             "source": cfg.get("source", ""),
             "target": cfg.get("target", ""),
             "in_place": True,
             "auto": False,
         }
+    cfg.setdefault("template", "ttd")
+    cfg.setdefault("template_tv", "")
+    cfg.setdefault("template_movie", "")
     return cfg
+
+
+def run_undo(params, db):
+    """Reverse a recorded rename (and move-back) for one file group."""
+    rec = db.get("file:" + str(db.get("undo_id", "")))
+    undo = (rec or {}).get("undo")
+    if not rec or not undo or rec["status"] not in ("已原地改名", "已回送"):
+        db.put("manual_queue", None)
+        return {"状态": "该记录无法撤销（已入库或无撤销信息）。"}
+    api = TTD(params, db)
+    api.ai_off()
+    drive = Drive(api)
+    where = undo["target"] or undo["parent"]
+    _, entries = drive.folder(where)
+    seen = {x["id"]: x for x in entries}
+    for x in undo["group"]:
+        now = seen.get(x["id"])
+        if not now or now["folder"] or now["name"] != x["to"]:
+            raise Stop("文件已变化，撤销已停止，请核对后重试。")
+    db.put("manual_queue", None)
+    drive.invoke("fs_rename", [(x["id"], x["from"]) for x in undo["group"]])
+    if undo["target"]:
+        drive.invoke("fs_move", [x["id"] for x in undo["group"]], undo["parent"])
+    rec["sig"][3] = rec["name"]
+    remember(db, rec, "已撤销", undo=None, new="")
+    db.put("last", {"time": int(time.time()), "counts": {"撤销": 1},
+                    "examples": [], "mode": "undo"})
+    return {"撤销": 1}
 
 
 def run_task(params, db):
     cfg = settings(db)
     mode = db.get("manual_queue")
-    if mode == "apply":
-        request = db.get("approval", {})
-        if time.time() >= request.get("until", 0):
-            db.put("manual_queue", None)
-            return {"状态": "确认码过期，请重新提交。"}
-        if str(params.get("approval", "")).strip() != request["code"]:
-            return {"状态": "等待手动确认，未修改任何文件。"}
+    if mode in ("apply", "undo") and time.time() >= db.get("queued_until", 0):
+        db.put("manual_queue", None)
+        return {"状态": "排队已过期，请在页面重新确认。"}
+    if mode == "undo":
+        return run_undo(params, db)
     hours = int(params.get("hours", "6"))
     if hours not in (1, 3, 6, 12, 24):
         raise Stop("扫描间隔无效。")
@@ -247,7 +283,7 @@ def run_task(params, db):
     if scheduled:
         db.put("due", started + hours * 3600 - 60)
     if mode == "apply":
-        # Approval-gated writes are consumed immediately; preview/check stay
+        # Page-confirmed writes are consumed immediately; preview/check stay
         # queued until validation passes so a cooldown, an AI switch left on,
         # or a transient directory error cannot silently drop the task.
         db.put("manual_queue", None)
@@ -265,7 +301,9 @@ def run_task(params, db):
         target,
         bool(params.get("subs", True)),
         bool(params.get("trigger")) and not local,
+        cfg.get("template"), cfg.get("template_tv"), cfg.get("template_movie"),
     ]
+    templates = templates_of(cfg)
     if write and target and (not env["targets"] or not env["archive"]):
         raise Stop("无法确认 TTD 扫描来源和归档目录，仅允许预览，不会移动。")
     pending = db.get("pending")
@@ -327,6 +365,7 @@ def run_task(params, db):
     visited = set()
     attempts = 0
     candidates = []
+    matched = {}
     while todo:
         parent, parts, entries = todo.pop()
         if parent in visited:
@@ -454,9 +493,13 @@ def run_task(params, db):
             record.update(hint=h, manual=True)
             item = old["item"]
         else:
-            item = match(api, db, h)
-        new = output(f["name"], h, item) if item else ""
-        record.update(new=new, item=item)
+            mk = str(key(h))
+            if mk not in matched:
+                matched[mk] = match(api, db, h)
+            item = matched[mk]
+        new = output(f["name"], h, item, templates) if item else ""
+        conf = confidence(h, item, bool(record.get("manual")))
+        record.update(new=new, item=item, confidence=conf)
         group = related(f, new, entries, params.get("subs", True), original)
         record["members"] = fingerprint(group)
         if locked and (
@@ -465,7 +508,9 @@ def run_task(params, db):
             remember(db, record, "待确认", reason="文件或字幕已变化，请重新检测")
             count["待确认"] += 1
             continue
-        if not new:
+        if scheduled and conf != "high":
+            reason = "识别置信度不足，等待手动确认"
+        elif not new:
             reason = "季集或名称存在歧义" if h["ambiguous"] else "缺少可靠匹配"
         elif len({x["new"].casefold() for x in group}) != len(group):
             reason = "字幕名称冲突"
@@ -525,7 +570,7 @@ def run_task(params, db):
         )
         if isinstance(result, dict) and result.get("started") is False:
             raise Stop("文件已回送，TTD 未启动整理，请核对原生任务。")
-    if write and local and not scheduled and count[completed] > 0:
+    if write and not scheduled and count[completed] > 0:
         db.put("proven", scope)
     if not manual or not db.get("due"):
         db.put("due", started + hours * 3600 - 60)
@@ -578,7 +623,15 @@ def action_call(action, p, params, db):
         batch = db.get("batch")
         awaiting = 0
         eligible = 0
+        plan = []
+        stats = {"waiting": 0, "done": 0, "archived": 0}
         for r in db.records():
+            if r["status"] in ("待确认", "再次退回 · 已暂停"):
+                stats["waiting"] += 1
+            elif r["status"] in ("已原地改名", "已回送"):
+                stats["done"] += 1
+            elif r["status"] == "已入库":
+                stats["archived"] += 1
             if r.get("status") == "已回送" and r.get("scope") == scope:
                 awaiting += 1
             if (
@@ -588,11 +641,18 @@ def action_call(action, p, params, db):
             ):
                 has_selection = True
                 eligible += 1
+                if len(plan) < 50:
+                    plan.append({"id": r["id"], "name": r["name"],
+                                 "path": r.get("path", ""), "new": r.get("new"),
+                                 "confidence": r.get("confidence", "high")})
             if waiting and r["status"] not in ("待确认", "再次退回 · 已暂停"):
                 continue
             if page * 20 <= total < (page + 1) * 20:
                 data.append(
-                    {
+                    dict(
+                        {"undoable": bool(r.get("undo")) and r["status"] in
+                         ("已原地改名", "已回送")},
+                        **{
                         k: r.get(k)
                         for k in (
                             "id",
@@ -603,8 +663,9 @@ def action_call(action, p, params, db):
                             "reason",
                             "hint",
                             "updated",
-                        )
-                    }
+                            "confidence",
+                        )}
+                    )
                 )
             total += 1
         return {
@@ -624,9 +685,10 @@ def action_call(action, p, params, db):
             "needs_history": bool(
                 awaiting or (db.get("pending") or {}).get("dispatched")
             ),
-            "code": db.get("approval", {}).get("code")
-            if db.get("manual_queue") == "apply"
-            else None,
+            "presets": {k: {"label": v["label"], "tv": v["tv"],
+                            "movie": v["movie"]} for k, v in PRESETS.items()},
+            "stats": stats,
+            "plan": plan,
             "preview": bool(db.get("checked_scope")),
             "records": data,
             "total": total,
@@ -660,6 +722,21 @@ def action_call(action, p, params, db):
             db.put("trial", None)
             db.put("proven", None)
             db.put("manual_queue", None)
+        preset = p.get("template", cfg.get("template", "ttd"))
+        if preset not in (*PRESETS, "custom"):
+            raise Stop("命名模板无效。")
+        new["template"] = preset
+        for k in ("template_tv", "template_movie"):
+            v = str(p.get(k, cfg.get(k, "")) or "").strip()
+            if len(v) > 200 or any(c in v for c in '/:*?"<>|'):
+                raise Stop("自定义模板含非法字符或过长。")
+            new[k] = v
+        if any(new[k] != cfg.get(k, "") for k in
+               ("template", "template_tv", "template_movie")):
+            if p.get("auto") is True and cfg.get("auto"):
+                raise Stop("切换命名模板时请先关闭自动处理，保存并重新检测。")
+            db.put("checked_scope", None)
+            db.put("proven", None)
         new["manual_first"] = True
         new["auto"] = p.get("auto") is True
         if not new["auto"] and cfg.get("auto"):
@@ -669,7 +746,7 @@ def action_call(action, p, params, db):
             or db.get("proven") != db.get("checked_scope")
             or db.get("pending")
         ):
-            raise Stop("请先完成手动处理，移动模式还需核实入库。")
+            raise Stop("请先手动检测并成功处理一次，再开启自动处理。")
         db.put("cfg", new)
         return {"ok": True}
     if action == "queue":
@@ -685,18 +762,32 @@ def action_call(action, p, params, db):
             and not db.get("checked_scope")
         ):
             raise Stop("请先完成预览。")
-        if mode == "apply":
-            code = str(1000 + secrets.randbelow(9000))
-            while code in (
-                str(params.get("approval", "")).strip(),
-                db.get("approval", {}).get("code"),
-            ):
-                code = str(1000 + secrets.randbelow(9000))
-            db.put("approval", {"code": code, "until": time.time() + 600})
-            db.put("manual_queue", mode)
-            return {"ok": True, "code": code}
         db.put("manual_queue", mode)
+        db.put("queued_until", time.time() + 7200)
         return {"ok": True}
+    if action == "undo":
+        rec = db.get("file:" + cid(p.get("id")))
+        if not rec or not rec.get("undo") or rec["status"] not in (
+                "已原地改名", "已回送"):
+            raise Stop("该记录无法撤销（已入库或无撤销信息）。")
+        if db.get("manual_queue") or db.get("pending"):
+            raise Stop("有任务排队或未完成，请先处理。")
+        db.put("undo_id", rec["id"])
+        db.put("manual_queue", "undo")
+        db.put("queued_until", time.time() + 7200)
+        return {"ok": True}
+    if action in ("batch_ignore", "batch_reset"):
+        ids = p.get("ids") or []
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
+            raise Stop("请选择要批量处理的文件。")
+        n = 0
+        for raw in ids:
+            r = db.get("file:" + cid(raw))
+            if r and r["status"] in ("待确认", "再次退回 · 已暂停", "已忽略"):
+                remember(db, r, "已忽略" if action == "batch_ignore" else "待复查",
+                         manual=False, reason="")
+                n += 1
+        return {"ok": True, "count": n}
     if action in ("ignore", "choose", "reset"):
         if db.get("manual_queue") == "apply":
             raise Stop("请先取消已提交的任务。")
@@ -723,7 +814,8 @@ def action_call(action, p, params, db):
                 raise Stop("请核对季集号。")
             if r.get("returned"):
                 next_name = output(
-                    r["name"], dict(r["hint"], season=s, episode=e), item
+                    r["name"], dict(r["hint"], season=s, episode=e), item,
+                    templates_of(cfg)
                 )
                 if not next_name or next_name.casefold() == r["previous"].casefold():
                     raise Stop("此名称已被退回，请选择不同的影片或季集。")
@@ -762,7 +854,8 @@ def action_call(action, p, params, db):
                     returned=False,
                     hint=h,
                     reason="",
-                    new=output(other["name"], h, item),
+                    new=output(other["name"], h, item, templates_of(cfg)),
+                    confidence="high",
                 )
         else:
             remember(
@@ -782,10 +875,17 @@ def action_call(action, p, params, db):
         h = parse(name, parents)
         api.limits()
         item = match(api, db, h)
+        preview_cfg = dict(cfg)
+        for k in ("template", "template_tv", "template_movie"):
+            if p.get(k):
+                preview_cfg[k] = str(p[k])[:200]
         return {
             "title": h["title"],
-            "new": output(name, h, item) if item else "",
+            "new": output(name, h, item, templates_of(preview_cfg)) if item else "",
             "tmdb": item["id"] if item else "",
+            "confidence": confidence(h, item),
+            "hint": {k: h[k] for k in ("year", "season", "episode", "kind",
+                                       "suffix", "ambiguous")},
         }
     if action == "resolve":
         folder = cid(p.get("id"))

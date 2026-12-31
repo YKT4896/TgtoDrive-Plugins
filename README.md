@@ -10,7 +10,7 @@
 
 | 分类 | 插件与教程 | 主要用途 | 版本与下载 |
 | --- | --- | --- | --- |
-| 影视整理 | [整理增强](plugins/media-rescue/) | 检测 115 未识别影片，默认手动原地改名。可选移动回送，验证入库后开启自动处理。 | [0.0.3 ZIP](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.0.3/media-rescue-v0.0.3.zip) |
+| 影视整理 | [整理增强](plugins/media-rescue/) | 检测 115 未识别影片，页面内检测、预览、确认执行；支持自定义命名模板、批量确认与撤销改名。 | [0.1.0 ZIP](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.1.0/media-rescue-v0.1.0.zip) |
 | 番剧订阅 | [番剧追更](plugins/rss-follow/src/README.md) | 通过资源站和备用 RSS 追番，核对库存、筛选资源并转存到 115。 | [0.1.21 ZIP](https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.1.21/rss-follow-v0.1.21.zip) |
 
 首次使用番剧追更，请在「资源管理 → 批量导入」添加资源站或 RSS。只想查看结果时，选择「同步订阅」。升级请保留原插件和持久卷。

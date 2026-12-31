@@ -196,8 +196,12 @@ def infer(files, parents):
     known = Counter(
         (h["title"], h["season"]) for h in siblings if h["title"] and h["episode"]
     )
+    years = Counter(h["year"] for h in siblings if h["year"] and h["episode"])
     if len(known) == 1 and sum(known.values()) >= 2:
         title, season = next(iter(known))
+        for h in hints:
+            if h["episode"] and not h["year"] and len(years) == 1:
+                h["year"] = next(iter(years))
         for h, single, entry in zip(hints, siblings, video):
             if single["episode"] and not single["title"]:
                 if (
@@ -256,19 +260,9 @@ def match(api, db, h):
         return next(iter(titled.values()))
 
 
-def output(name, h, item):
-    title = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", item["title"]).strip(" .")
-    if not title:
-        return ""
-    result = f"{title} ({item['year']})"
-    if item["kind"] == "tv":
-        result += f" S{h['season']:02d}E{h['episode']:02d}"
-    if h["suffix"]:
-        result += " " + h["suffix"]
-    result += PurePath(name).suffix
-    if len(result.encode()) <= 240 and not re.search(r'[\\/:*?"<>|\x00-\x1f]', result):
-        return result
-    return ""
+def output(name, h, item, templates=None):
+    templates = templates or PRESETS["ttd"]
+    return render(templates[item["kind"]], name, h, item)
 
 
 def bundle(file, new, files, subs):
@@ -313,3 +307,123 @@ def related(video, new, entries, subs, previous):
                 x for x in additional if x["id"] not in {y["id"] for y in result}
             )
     return result
+
+
+# --- 0.1.0: naming templates, spec normalization, confidence ---
+RESOLUTIONS = {"4k": "2160p", "uhd": "2160p", "8k": "4320p", "2160p": "2160p",
+               "1080p": "1080p", "1080i": "1080i", "720p": "720p",
+               "576p": "576p", "480p": "480p"}
+CODECS = {"avc": "H.264", "h264": "H.264", "h.264": "H.264", "x264": "H.264",
+          "hevc": "H.265", "h265": "H.265", "h.265": "H.265", "x265": "H.265",
+          "av1": "AV1"}
+SOURCES = {"web-dl": "WEB-DL", "webdl": "WEB-DL", "webrip": "WEBRip",
+           "bluray": "BluRay", "blu-ray": "BluRay", "remux": "REMUX", "hdr": "HDR",
+           "hdr10": "HDR10", "hdr10+": "HDR10+", "dv": "DV", "dovi": "DV",
+           "sdr": "SDR"}
+AUDIOS = {"aac", "flac", "opus", "atmos", "dts", "truehd", "ddp", "eac3", "ac3"}
+
+
+def specs(h):
+    """Normalized resolution/codec/source/audio parsed from the raw suffix."""
+    out = {"resolution": "", "codec": "", "source": "", "audio": ""}
+    for token in re.split(r"[\s._-]+", h.get("suffix", "")):
+        t = token.casefold()
+        joined = t.replace(".", "")
+        if not out["resolution"] and t in RESOLUTIONS:
+            out["resolution"] = RESOLUTIONS[t]
+        elif not out["codec"] and (t in CODECS or joined in CODECS):
+            out["codec"] = CODECS.get(t) or CODECS[joined]
+        elif not out["source"] and t in SOURCES:
+            out["source"] = SOURCES[t]
+        elif not out["audio"] and t in AUDIOS:
+            out["audio"] = t.upper()
+    # Tokens like H.265 / WEB-DL are split above; recheck the whole suffix.
+    low = h.get("suffix", "").casefold()
+    if not out["codec"]:
+        for k, v in CODECS.items():
+            if k in low:
+                out["codec"] = v
+                break
+    if not out["source"]:
+        for k, v in SOURCES.items():
+            if k in low:
+                out["source"] = v
+                break
+    return out
+
+
+PRESETS = {
+    "ttd": {"label": "TTD 默认",
+            "tv": "{title} ({year}) S{season:02d}E{episode:02d} {suffix}{ext}",
+            "movie": "{title} ({year}) {suffix}{ext}"},
+    "library": {"label": "影视库格式",
+                "tv": "{title}.{year}.S{season:02d}E{episode:02d}.第{episode}集.{resolution}.{codec}{ext}",
+                "movie": "{title} ({year}) - {resolution}.{codec}{ext}"},
+    "emby": {"label": "Emby / Jellyfin",
+             "tv": "{title} ({year}) - S{season:02d}E{episode:02d} {resolution}{ext}",
+             "movie": "{title} ({year}) {resolution}{ext}"},
+}
+TEMPLATE_VARS = ("title", "original_title", "year", "season", "episode",
+                 "resolution", "codec", "source", "audio", "suffix", "tmdb", "ext")
+
+
+def templates_of(cfg):
+    cfg = cfg or {}
+    preset = cfg.get("template", "ttd")
+    if preset == "custom":
+        base = PRESETS["ttd"]
+        return {"tv": cfg.get("template_tv") or base["tv"],
+                "movie": cfg.get("template_movie") or base["movie"]}
+    return PRESETS.get(preset, PRESETS["ttd"])
+
+
+def _clean(result):
+    result = re.sub(r"\(\s*\)", "", result)          # empty (year)
+    result = re.sub(r"([._-])\1+", r"\1", result)  # doubled separators
+    result = re.sub(r"\s+-\s*(?=\.|$)", "", result)  # dangling " - " before ext
+    result = re.sub(r"([._-])\s*(?=\.)", "", result)
+    result = re.sub(r"\s{2,}", " ", result)
+    stem, dot, ext = result.rpartition(".")
+    if dot and len(ext) <= 5:
+        return stem.strip(" .-_") + "." + ext
+    return result.strip(" .-_")
+
+
+def render(template, name, h, item):
+    title = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", item["title"]).strip(" .")
+    if not title:
+        return ""
+    values = {"title": title, "original_title": item.get("original", ""),
+              "year": item.get("year", ""), "season": h.get("season", 0),
+              "episode": h.get("episode", 0), "suffix": h.get("suffix", ""),
+              "tmdb": item.get("id", ""), "ext": PurePath(name).suffix,
+              **specs(h)}
+
+    def sub(m):
+        var, fmt = m[1], m[2] or ""
+        if var not in values:
+            return ""
+        v = values[var]
+        if fmt and isinstance(v, int):
+            try:
+                return format(v, fmt)
+            except ValueError:
+                return str(v)
+        return str(v)
+
+    result = re.sub(r"\{(\w+)(?::([^{}]+))?\}", sub, template)
+    result = _clean(result)
+    if len(result.encode()) <= 240 and not re.search(r'[\\/:*?"<>|\x00-\x1f]', result):
+        return result
+    return ""
+
+
+def confidence(h, item, manual=False):
+    """high: safe to auto-process; medium: manual ok, auto waits; low: 待确认."""
+    if not item or h.get("ambiguous"):
+        return "low"
+    if manual or (h.get("mid") and h["mid"] == item["id"]):
+        return "high"
+    if norm(h["title"]) in (norm(item["title"]), norm(item.get("original", ""))):
+        return "high" if not h.get("year") or h["year"] == item["year"] else "medium"
+    return "medium"
