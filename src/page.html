@@ -20,7 +20,7 @@
 <li>默认每 6 小时追新，旧集请到「补番中心」勾选确认。可在设置中开启自动补番，每个检查间隔最多一轮。同步订阅先核对库存，再检索资源站和备用 RSS，不下载，检查并转存可单次执行。</li><li>补集前请到 TTD 左侧「影视发现 → 库存管理 → 添加服务器」，测试连接、选择媒体库、配对 STRM 路径并「保存并同步」。完成后回到「设置 → 核对库存」查看已核实的季数。</li></ol>
 </details>
 <nav aria-label="追更管理"><div class="tabs"><button id="wall" aria-pressed="true">追更墙</button><button id="subs" aria-pressed="false">我的订阅</button><button id="refill">补番中心</button><button id="tasks">任务中心</button><button id="logs" aria-pressed="false">运行记录</button><button id="calendar">追番日历</button></div><div id="controls" hidden><button id="hold">暂停</button><button id="halt">停止本次任务</button></div><div id="runTools"><button id="sendNow" title="按规则转存一次，不改变定时设置" disabled>检查并转存</button><button id="all" title="核对库存并检索资源站和备用 RSS，不提交下载" disabled>同步订阅</button><button id="refresh" hidden></button></div></nav>
-<section id="runFeedback"><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
+<div id="background" class="tools"></div><section id="runFeedback"><div id="activity" role="status" aria-live="polite">正在加载追更墙…</div>
 <progress id="runProgress" hidden aria-label="已检查订阅"></progress><small id="runTime" hidden></small></section>
 <details id="matches" hidden></details><section id="secondary" hidden></section><section id="filters"><div id="chips"></div><button hidden id="sourceBatch">批量管理订阅</button><button hidden id="batch">批量管理</button><button hidden id="posters">补全海报</button>
 <select id="sort" aria-label="番剧排序"><option value="default">默认排序</option><option value="recent">最近更新</option><option value="added">最近添加</option><option value="name">名称排序</option><option value="air">即将播出</option><option value="gaps">缺集最多</option><option value="issues">异常优先</option></select><button id="density">紧凑列表</button>

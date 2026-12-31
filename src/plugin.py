@@ -1204,6 +1204,7 @@ def execute(params, context, state):
     with closing(sqlite3.connect(path if active or path.exists() else ":memory:")) as db, closing(catalog(context)) as lib:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS origins(id TEXT PRIMARY KEY,label TEXT);
+            CREATE TABLE IF NOT EXISTS automatic(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS round_jobs(id TEXT PRIMARY KEY,start REAL,kind TEXT,sid TEXT);
             CREATE TABLE IF NOT EXISTS season_sources(scope TEXT, sid TEXT, PRIMARY KEY(scope,sid));
             CREATE TABLE IF NOT EXISTS dedup(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,disk TEXT);
@@ -1600,6 +1601,13 @@ def execute(params, context, state):
                             if not active:
                                 preview_rows[jid]=((jid,clean(title),kind,link,scope),(time.time(),sizes.get(title,0),category))
                                 continue
+                            if status=="queue":
+                                if context.get("_heartbeat") and not cfg.get("_manualBatch") and category not in ("manual","pick"):
+                                    if previous!="queue" and db.execute("SELECT count(*) FROM automatic JOIN jobs USING(id) WHERE status='queue'").fetchone()[0]>=state.get("limits",{}).get("pending",10):
+                                        log(title,"自动队列已满，下一轮重新核对")
+                                        continue
+                                    db.execute("INSERT OR IGNORE INTO automatic VALUES(?)",(jid,))
+                                else:db.execute("DELETE FROM automatic WHERE id=?",(jid,))
                             db.execute("""INSERT INTO selection VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                                 mb=excluded.mb,category=CASE WHEN excluded.category IN ('pick','manual') THEN excluded.category ELSE selection.category END""",
                                 (jid,time.time(),sizes.get(title,0),category))
@@ -2876,11 +2884,33 @@ def hand_back(signal,state,params,context):
     return True
 
 
+def cancel_background(context,request):
+    state=load_state(context)
+    if request["all"]:
+        for name in ("manualQueue","repair","picks"):state.pop(name,None)
+    for name in ("continue_queue","feed_queue","next_attempt","stage_retry","stage_error"):state.pop(name,None)
+    state["autoRound"]=dict(start=time.time(),remaining=[],dispatch=[])
+    path=reconcile.jobs_path(context)
+    if path.exists():
+        with closing(sqlite3.connect(path,timeout=2)) as db,db:
+            tables={x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "jobs" in tables:
+                where="status='queue'"
+                if not request["all"]:
+                    where+=" AND id IN (SELECT id FROM automatic)" if "automatic" in tables else " AND 0"
+                db.execute("UPDATE jobs SET status='absent',link='' WHERE "+where)
+    save_state(state,context)
+    return control.status(context,"clear_cancel",request["id"])
+
+
 def _run(params,context):
     with control.exclusive(context):
         migrate_schedule(context)
         context=dict(context,_heartbeat=True)
         signal=control.status(context)
+        if signal.get("cancel"):
+            cancel_background(context,signal["cancel"])
+            return dict(accepted=0,ui=[dict(type="text",text="后台计划已取消")])
         if signal["mode"]=="stopped":
             control.status(context,"resume")
             state=load_state(context)
@@ -3040,6 +3070,7 @@ def cycle_window(state,feeds,hours,now):
 
 
 def permit_auto(db,window,kind,sid,limits):
+    if db.execute("SELECT count(*) FROM round_jobs WHERE start=?",(window["start"],)).fetchone()[0]>=limits.get("total",10):return False
     if kind=="new":return True
     total,season=db.execute("SELECT count(*),count(CASE WHEN sid=? THEN 1 END) FROM round_jobs WHERE start=? AND kind=?",
                             (sid,window["start"],kind)).fetchone()
@@ -3676,6 +3707,19 @@ def handle_page_action(action, payload, context):
 def _handle(action,payload,context):
     if action=="control":
         op=payload.get("op")
+        if op=="suspend":
+            hours=payload.get("hours")
+            if hours not in (0,1,6,24,-1):raise ValueError("请选择暂停时间")
+            return control.status(context,op,time.time()+hours*3600 if hours>=0 else 253402300799)
+        if op=="cancel":
+            if payload.get("all") and payload.get("confirmed") is not True:raise ValueError("请确认取消全部计划")
+            signal=control.status(context,op,bool(payload.get("all")))
+            try:
+                with control.exclusive(context):
+                    migrate_schedule(context)
+                    return cancel_background(context,signal["cancel"])
+            except RuntimeError:
+                return signal
         if op=="drive_resume":
             if payload.get("provider") not in DRIVES or payload.get("confirmed") is not True:
                 raise ValueError("请先在网盘完成安全验证")
@@ -4507,7 +4551,7 @@ def workspace(payload,state,context,params):
         raw=context["params"]
         if "limits" in payload:
             limits=payload["limits"]
-            if not isinstance(limits,dict) or set(limits)!={"active","season","fill","upgrade"} or any(
+            if not isinstance(limits,dict) or set(limits)-{"total","pending"}!={"active","season","fill","upgrade"} or any(
                     type(n)!=int or not 1<=n<=50 for n in limits.values()):raise ValueError("每项限额请填 1 至 50")
             state["limits"]=limits
         state.pop("legacyAutomation",None)

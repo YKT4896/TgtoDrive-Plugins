@@ -248,4 +248,26 @@ class Changes(unittest.TestCase):
             self.assertEqual(scan.call_count,2)
 
 
+    def test_background_cancel(self):
+        state=p.load_state(self.ctx)
+        state.update(feed_queue=["a"],manualQueue=[{"sid":"b"}],stage_retry={"feeds":["a"]})
+        p.save_state(state,self.ctx)
+        with r.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db,db:
+            db.execute("CREATE TABLE jobs(id,status,link)")
+            db.execute("CREATE TABLE automatic(id)")
+            db.execute("INSERT INTO automatic VALUES('a')")
+            db.executemany("INSERT INTO jobs VALUES(?,?,1)",[("a","queue"),("b","queue"),("c","hold")])
+        def call(**data):return p.handle_page_action("control",data,self.ctx)
+        with p.control.exclusive(self.ctx):self.assertTrue(call(op="cancel")["cancel"])
+        p.run({},self.ctx)
+        state=p.load_state(self.ctx)
+        self.assertTrue(state["manualQueue"])
+        self.assertFalse(state.get("feed_queue"))
+        self.assertTrue(call(op="suspend",hours=6)["until"]>time.time())
+        call(op="cancel",all=True,confirmed=True)
+        self.assertNotIn("manualQueue",p.load_state(self.ctx))
+        with r.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db:
+            self.assertEqual([x[0] for x in db.execute("SELECT status FROM jobs")],["absent","absent","hold"])
+
+
 if __name__=="__main__":unittest.main()

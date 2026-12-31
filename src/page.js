@@ -2154,7 +2154,7 @@ function setup(){
  note('当前 '+$('saveSignal').textContent+' · '+$('fillSignal').textContent+'。更改本体自动转存或补番设置后，请重新核对追更方式。');
  const quota=el(body,'details');el(quota,'summary','每轮自动任务限额');
  const fields={};
- for(const [key,title,value] of [['fill','补番总数',5],['season','单部补番',2],['active','115 中转同时下载',5],['upgrade','画质升级',1]]){
+ for(const [key,title,value] of [['total','自动转存总数',10],['pending','待提交上限',10],['fill','补番总数',5],['season','单部补番',2],['active','115 中转同时下载',5],['upgrade','画质升级',1]]){
   fields[key]=input(title,state.limits?.[key]??value,'number',quota);fields[key].min=1;fields[key].max=50
  }
  note('每项 1–50。手动选集不计入自动补番额度。TTD 直转无法读取实时在途数。',quota);
@@ -2225,7 +2225,30 @@ function subscriptionCard(host,c){
   }
 }
 let foregroundTimer;
+function background(s){
+ const box=$('background'),c=s.control||{};
+ box.replaceChildren();
+ const paused=c.until>Date.now()/1000,waiting=s.remaining||s.manualPending;
+ const text=c.cancel?'正在停止，等待当前操作结束':!c.auto&&c.auto===false?'后台已关闭':paused?'后台已暂停'+(c.until<253402300799?'至 '+when(c.until):''):waiting?'等待检查 '+(s.remaining||0)+' 个订阅 · 手动补番 '+(s.manualPending||0)+' 集':'后台空闲';
+ const details=el(box,'details');el(details,'summary',text);
+ const bar=el(details,'div','','tools');
+ async function command(data,b){
+  const result=await invoke('control',data,b);
+  if(!result)return;
+  s.control=result;
+  if(data.op==='cancel'&&!result.cancel){s.remaining=0;if(data.all)s.manualPending=0;activity('计划已取消，已提交的任务继续跟踪');$('refresh').click()}
+  background(s)
+ }
+ if(waiting&&!c.cancel)btn(box,'取消本轮',e=>command({op:'cancel'},e.currentTarget));
+ btn(bar,paused?'继续后台':'暂停后台',e=>command({op:'suspend',hours:paused?0:-1},e.currentTarget));
+ for(const hours of [1,6,24])btn(bar,'暂停 '+hours+' 小时',e=>command({op:'suspend',hours},e.currentTarget));
+ btn(bar,'取消全部待执行任务',e=>{
+  const b=e.currentTarget;if(!b.dataset.ask){b.dataset.ask='1';b.textContent='确认取消自动和手动计划（不撤回下载）';return}
+  command({op:'cancel',all:true,confirmed:true},b)
+ })
+}
 function renderTimes(s){
+ background(s);
  clearTimeout(foregroundTimer);
  const times=[];
  if(s.control?.auto===false)times.push('后台已暂停');
@@ -2388,7 +2411,7 @@ $('refresh').onclick=async()=>{
   if(!state&&!restorePage?.wall?.length){$('list').replaceChildren();$('summary').textContent='未能读取订阅'}
   activity(state?'刷新失败，已保留上次结果':'加载失败，请重试');$('retryLoad').hidden=false;return
  }
- activity(s.remaining?'后台还有 '+s.remaining+' 个订阅批次，等待下次调度。':'');feedResults.clear();render(s);
+ activity('');feedResults.clear();render(s);
  if(!s.connected)apiResult=null;
  if(restorePage?.mode===s.mode&&Number.isFinite(restorePage?.y))window.scrollTo(0,restorePage.y);
  restorePage=null

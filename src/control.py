@@ -16,7 +16,13 @@ def status(context,op=None,plan=None):
             if op=="lost" and (state["mode"]!="running" or time.time()-state.get("at",0)<60):
                 return state
             if op=="foreground":state["foregroundAt"]=time.time()
+            elif op=="cancel":
+                state["cancel"]=dict(id=str(time.time_ns()),all=plan or state.get("cancel",{}).get("all",False))
+            elif op=="clear_cancel":
+                if state.get("cancel",{}).get("id")==plan:state.pop("cancel",None)
+            elif op=="suspend":state["until"]=plan
             elif op=="start":
+                if state.get("cancel"):raise ValueError("后台正在停止，请稍后再试")
                 if state["mode"]=="paused":
                     raise ValueError("请先继续或停止已暂停的任务")
                 if state["mode"]=="running" and time.time()-state.get("at",0)<60:
@@ -70,7 +76,7 @@ def foreground(state):
 
 def blocked(context):
     state=status(context)
-    if context.get("_heartbeat") and (not state["auto"] or foreground(state)):return True
+    if context.get("_heartbeat") and (state.get("cancel") or not state["auto"] or state.get("until",0)>time.time() or foreground(state)):return True
     if context.get("_maintenance") and state.get("interrupted") and state["mode"]=="paused":
         return False
     return state["mode"] in ("paused","stopped")
