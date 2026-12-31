@@ -2,7 +2,7 @@
 const $=id=>TTD.root.querySelector('#'+id), main=TTD.root.querySelector('main');
 let state, logs='wall', draft, apiResult, scanning=false;
 const feedResults=new Map(),seenAlerts=new Set();
-let rememberTimer,restorePage,refreshTimer,waiting=0,loading=false;
+let rememberTimer,restorePage,refreshTimer,guardTimer,waiting=0,loading=false;
 const inventoryPath='TTD 左侧「影视发现 → 库存管理 → 添加服务器」';
 function inventoryHelp(host){
  const steps=el(host,'ol');
@@ -93,18 +93,30 @@ function signals(){
  if(!state.connected&&feeds.length)problems.push('仅查看更新无需令牌。要转存，请在「设置」填写 OpenAPI 令牌。');
  else if(pass&&!targets.length)problems.push('请在保存位置中选择网盘。');
  else if(state.active&&pass&&!api.targets?.length)problems.push('本体可访问，但未返回网盘配置。请打开保存位置核对目录。');
+ clearTimeout(guardTimer);
+ const pauses=(state.drivePauses||[]).filter(x=>x.manual||x.until>Date.now()/1000);
+ const limited=pauses.some(x=>x.provider==='115');
+ const due=pauses.filter(x=>!x.manual).map(x=>x.until);
+ if(due.length)guardTimer=setTimeout(signals,Math.min(2147483000,Math.max(100,Math.min(...due)*1000-Date.now()+100)));
+ for(const x of pauses)problems.unshift(drive(x.provider)+(x.manual?'已暂停，请先在网盘完成安全验证':'请求受限，已暂停 · '+when(x.until)+' 后可重试'));
  const box=$('issue');box.replaceChildren();box.hidden=!problems.length;
  if(problems.length){
   const [main,...more]=[...new Set(problems)];
   el(box,'div',main);
   const pendingFeeds=state.cards.filter(c=>c.resumeQueue&&c.enabled&&!c.waitingSite);
-  if(state.stageFeeds){
+  if(state.stageFeeds&&!limited){
    const hint=state.stageRetryManual?'请先检查 TTD 授权和 115 登录':state.stageRetryAt!=null&&state.control?.auto!==false?(state.stageRetryAt>Date.now()/1000?'预计重试 '+when(state.stageRetryAt):'等待下次调度'):'等待手动重试';
    el(box,'div',state.stageFeeds+' 个订阅待续传 · '+hint)
   }
   const actions=el(box,'div','','tools');
-  if(pendingFeeds.length)btn(actions,'立即重试',e=>checkNow(pendingFeeds,e.currentTarget,undefined,true));
-  if(state.stageError&&!/授权|登录|凭据/.test(state.stageError))btn(actions,'检查 115 目录',stagePanel);
+  for(const x of pauses.filter(x=>x.manual)){
+   btn(actions,'已完成验证，恢复'+drive(x.provider),async e=>{
+    const r=await invoke('control',{op:'drive_resume',provider:x.provider,confirmed:true},e.currentTarget);
+    if(r){state.drivePauses=r.drivePauses;signals();activity('已更新保护状态，受理结果不明的任务仍需核对')}
+   })
+  }
+  if(!limited&&pendingFeeds.length)btn(actions,'立即重试',e=>checkNow(pendingFeeds,e.currentTarget,undefined,true));
+  if(!limited&&state.stageError&&!/授权|登录|凭据/.test(state.stageError))btn(actions,'检查 115 目录',stagePanel);
   if(fail||!state.connected||state.stageRetryManual)btn(actions,'前往设置',openSettings);
   if(more.length){
    const details=el(box,'details');el(details,'summary','其他提示（'+more.length+'）');
@@ -193,7 +205,10 @@ function requestAction(action,payload={}){
 async function invoke(action,payload={},button){
  const err=$('panel').open?$('panelError'):$('dialogtitle').closest('dialog').open?$('warning'):$('error');
  err.textContent='';if(button){button.disabled=true;button.setAttribute('aria-busy','true')}
- try{const result=await requestAction(action,payload);if(result?.problem){err.textContent=result.problem;return}return result}
+ try{const result=await requestAction(action,payload);if(result?.problem){
+   if(result.drivePauses&&state){state.drivePauses=result.drivePauses;signals()}
+   err.textContent=result.problem;return
+  }return result}
  catch(e){
   if(e.code==='PLUGIN_BUSY'){
    if(action==='status'&&button===$('refresh'))return {busy:true};
@@ -1749,7 +1764,7 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false,fo
  const feedback=$('runFeedback'),clock=$('runTime');
  clearTimeout(watchTimer);feedback.classList.remove('restored');feedback.classList.add('running');clock.hidden=false;
  activity(send?'准备检查并转存…':'准备同步订阅…',true);
- let failed=0,used=0,queued=0,miss=0,stopped=false;
+ let failed=0,used=0,queued=0,miss=0,stopped=false,pausedDrive='';
  try{
   const started=await invoke('control',{op:'start',...savedPlan});
   if(interrupted)return;
@@ -1789,7 +1804,7 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false,fo
    if(!send&&s.skipped?.length)for(const k of s.skipped)skips[k]=(skips[k]||0)+1;
    miss+=s.cards.find(v=>v.id===c.id)?.failedHistory||0;
    if(send&&!stopped){
-    let receipt='',sentHere=0;
+    let receipt='',sentHere=0,deferrals=0;
     while(true){
      if(interrupted)return;
      const resumeQueue=!!c.resumeQueue&&!season&&!forceSearch&&!stockOnly;
@@ -1799,7 +1814,10 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false,fo
      if(interrupted)return;
      if(!r){failed++;stopped=true;break}
      if(r.sourceFailed){failed++;reasons.add(c.name+' · '+r.reason);break}
-     if(r.incomplete&&!r.stageBlocked&&!r.batchError)failed++;
+     if(r.drivePaused){
+      pausedDrive=r.reason;used+=r.accepted;queued+=r.queued||0;stopped=true;break
+     }
+     if(r.incomplete&&!r.waitSeconds&&!r.stageBlocked&&!r.batchError)failed++;
      if(r.stageBlocked||r.batchError){
       failed++;stopped=true;used+=r.accepted;queued+=r.queued||0;
       $('error').textContent=r.reason;break
@@ -1809,6 +1827,15 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false,fo
      used+=r.accepted;sentHere+=r.accepted;
      receipt=(r.scanned?' · 本批扫描 '+r.scanned+' 条':'')+(r.episodes?.length?' · 刚受理第 '+r.episodes.join('、')+' 集':'')+' · 本订阅排队 '+(r.queued||0)+' 项';
      if(r.accepted&&r.queued)meter.value=i+sentHere/(sentHere+r.queued);
+     if(r.accepted)deferrals=0;
+     if(r.waitSeconds&&r.queued){
+      if(++deferrals>3||r.waitSeconds>5){queued+=r.queued;pausedDrive='网盘操作间隔保护';stopped=true;break}
+      for(let left=r.waitSeconds;left>0&&!interrupted;left--){
+       activity(c.name+' · 已受理 '+used+' 项 · 本订阅排队 '+r.queued+' 项 · '+left+' 秒后继续',true);
+       await new Promise(resolve=>setTimeout(resolve,1000))
+      }
+      continue
+     }
      if(!r.accepted||!r.queued){queued+=r.queued||0;break}
     }
     if(stopped)break
@@ -1826,7 +1853,9 @@ async function checkNow(cards,b,season,send=false,episodes=[],stockOnly=false,fo
     (reasons.size?' · '+[...reasons].slice(0,2).join('，'):'')+
     (queued?' · 排队 '+queued:'')+(miss?' · '+miss+' 个栏目历史待核实':'')+
     (stopped?' · 提交中断，请先核对运行记录':'')+(reason?' · '+reason:'');
-  if(reason.includes('115 校验失败')){
+  if(pausedDrive){
+   activity(pausedDrive+' · 已受理 '+used+' 项 · 本订阅排队 '+queued+' 项，进度已保留')
+  }else if(reason.includes('115 校验失败')){
    state.stageError=reason;$('error').textContent='';signals();
    activity('已受理 '+used+' 项 · 排队 '+queued+' 项，未提交任务已保留')
   }else{activity(msg);TTD.notify(msg,failed||miss?'warning':'success')}

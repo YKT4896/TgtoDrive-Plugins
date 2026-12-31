@@ -57,6 +57,9 @@ class Mock(BaseHTTPRequestHandler):
 
 class Test(unittest.TestCase):
     def setUp(self):
+        # 原有批处理用例模拟请求已间隔足够时间。保护专项用例另设可控时钟。
+        import itertools
+        self.enterContext(patch.object(m.guard,"now",side_effect=itertools.count(1800000000,6)))
         srv=self.srv=HTTPServer(("127.0.0.1",0),Mock)
         srv.calls=[]
         srv.fail=False
@@ -1266,6 +1269,16 @@ class Test(unittest.TestCase):
         self.assertTrue(m.future_episode(show,3))
         self.assertEqual(m.series.progress(show,set())["gaps"],[1,2])
 
+    def test_guard_direct_spacing(self):
+        with patch.object(m.guard,"now",return_value=1800000000) as clock:
+            first=self.go(backfill=True)
+            self.assertEqual((first["accepted"],first["queued"],first["waitSeconds"]),(1,1,5))
+            self.assertEqual(self.go()["accepted"],0)
+            self.assertEqual(len(self.srv.calls),1)
+            clock.return_value+=5
+            self.assertEqual(self.go()["accepted"],1)
+            self.assertEqual(len(self.srv.calls),2)
+
     def test_retry_429(self):
         self.feed(1)
         orig=m.request
@@ -1273,8 +1286,12 @@ class Test(unittest.TestCase):
             if url.endswith("/resources/offline"):raise m.Rejected("429")
             return orig(url,*a,**kw)
         with patch.object(m,"request",reject):
-            with self.assertRaisesRegex(RuntimeError,"下轮重试"):self.go(backfill=True)
-        self.assertEqual(self.go()["accepted"],1)
+            result=self.go(backfill=True)
+            self.assertTrue(result["drivePaused"])
+            self.assertEqual(result["queued"],1)
+        self.assertTrue(self.go()["drivePaused"])
+        with patch.object(m.guard,"now",return_value=1800000600):
+            self.assertEqual(self.go()["accepted"],1)
         self.assertEqual(self.go()["accepted"],0)
 
     def test_mikan_same_season(self):

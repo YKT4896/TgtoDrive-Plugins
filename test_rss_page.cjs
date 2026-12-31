@@ -114,6 +114,14 @@ if(process.env.RSS_PROGRESS_UI){
     if(window.verifyFail)return {problem:'暂存目录待核实'};
     return {verified:true,repaired:['暂存'],stage:window.demo.stage,resume:!window.queueWarn,queueWarning:window.queueWarn}
    }
+   if(a==='control'&&p.op==='drive_resume'){
+    window.demo.drivePauses=[];window.released=p;return {drivePauses:[]}
+   }
+   if(a==='submit_scan'&&window.throttle){
+    if(++window.throttle===2)return {waitSeconds:1,queued:1,accepted:0,incomplete:true};
+    window.demo.drivePauses=[{provider:'115',until:Date.now()/1000+7200}];
+    return {drivePaused:true,reason:'115 请求受限，已暂停',accepted:0,queued:1}
+   }
    if(a==='submit_scan'&&p.resumeQueue){
     window.retryPayload=p;
     Object.assign(window.demo,{stageFeeds:0,stageError:'',pollError:''});
@@ -183,6 +191,21 @@ if(process.env.RSS_PROGRESS_UI){
  await page.locator('#issue').getByText('立即重试').click();
  await page.waitForFunction(()=>window.retryPayload?.id==='test'&&!document.querySelector('#sendNow').disabled);
  assert.strictEqual(await page.evaluate(()=>window.batches),2);
+ await page.evaluate(()=>window.throttle=1);
+ await click('检查并转存');
+ await page.locator('#activity').getByText(/1 秒后继续/).waitFor();
+ await page.locator('#issue').getByText(/请求受限.*后可重试/).waitFor();
+ await page.waitForFunction(()=>!document.querySelector('#sendNow').disabled);
+ assert.strictEqual(await page.evaluate(()=>window.throttle),3);
+ assert((await page.textContent('#activity')).includes('进度已保留'));
+ await page.evaluate(async()=>{
+  window.throttle=0;
+  window.demo.drivePauses=[{provider:'115',manual:true}];
+  await document.querySelector('#refresh').onclick()
+ });
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await page.locator('#issue button').getByText(/已完成验证/).click();
+ assert(await page.evaluate(()=>window.released.confirmed&&window.released.provider==='115'));
  await page.locator('#extras > summary').click();
  await page.locator('#advanced > summary').click();
  await page.locator('#test').click();

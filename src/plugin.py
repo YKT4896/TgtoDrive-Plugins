@@ -14,6 +14,7 @@ import follow
 import mikan
 import animehub
 import control
+import drive_guard as guard
 import hashlib
 import json
 import os
@@ -87,6 +88,7 @@ _batch_deadline=ContextVar("batch_deadline",default=None)
 _page_deadline=None
 
 
+_drive_context=ContextVar("drive_context",default=None)
 _network=ContextVar("rss_network",default=None)
 
 
@@ -108,8 +110,10 @@ def network_summary(context,counts=None):
 def measured(fn,context,*args):
     counts={}
     key=_network.set(counts)
+    current=_drive_context.set(context)
     try:return fn(*args,context)
     finally:
+        _drive_context.reset(current)
         _network.reset(key)
         if counts:network_summary(context,counts)
 
@@ -156,7 +160,9 @@ def request(url, proxy="", token="", body=None, timeout=None):
     except HTTPError as exc:
         exc.close()
         if token and body is not None and exc.code==429:
-            raise Rejected("HTTP 429，服务限流") from None
+            error=Rejected("HTTP 429，服务限流")
+            error.retry_after=exc.headers.get("Retry-After") if exc.headers else None
+            raise error from None
         if token and exc.code in (401, 403):
             raise RuntimeError(f"HTTP {exc.code}，本体拒绝访问，请核对 OpenAPI 令牌和权限") from None
         if not token and personal(url) and exc.code in (301,302,303,307,308,401,403):
@@ -191,6 +197,10 @@ def request(url, proxy="", token="", body=None, timeout=None):
     try:
         if mime == "application/json" or mime.endswith("+json"):
             result = json.loads(data)
+            if token and _drive_context.get() and dest.path.endswith(("/api/115/openapi-cookie","/api/media/resources/offline","/api/media/resources/transfer")):
+                provider=(body or {}).get("provider","115")
+                guard.inspect(_drive_context.get(),provider,result)
+                if isinstance(result,dict):guard.inspect(_drive_context.get(),provider,result.get("data"))
             # TTD 8.11.1 的配置和历史接口并非统一的 data 包装。
             if isinstance(result,dict) and not result.get("error") and body is None:
                 if dest.path.endswith("/api/env") and result.get("success",True) is True and isinstance(result.get("sections"),dict):
@@ -1163,6 +1173,7 @@ def execute(params, context, state):
             records.pop(0)
             records.append([clean(title),reason])
     stage_error=""
+    deferred=None
     checked_upgrades=set()
     skipped=[]
     scanned = matched = accepted = baseline = fills = 0
@@ -1622,8 +1633,16 @@ def execute(params, context, state):
                 if time.monotonic() >= deadline-(2 if single else 0):
                     if not single: state["continue_queue"]=True
                     break
+                target_id=jid.rsplit(":",1)[1]
+                # 能从排队记录确定网盘时，冷却期间连预览也省去。
+                known_provider=target_id if target_id in DRIVES else shares[0] if len(shares)==1 else None
+                if known_provider:
+                    try:guard.check(context,known_provider,submit=True)
+                    except guard.Paused as exc:
+                        deferred=exc
+                        break
                 try:
-                    task = prepare(call, title, kind, link, jid.rsplit(":",1)[1], shares)
+                    task = prepare(call, title, kind, link, target_id, shares)
                 except RuntimeError as exc:
                     log(title, "预览校验失败")
                     errors.append(f"预览校验失败 · {exc}")
@@ -1654,6 +1673,10 @@ def execute(params, context, state):
                     log(title,"原任务使用暂存，请核对改名设置")
                     continue
                 if use_stage:
+                    try:guard.check(context,provider,submit=True,file=True)
+                    except guard.Paused as exc:
+                        deferred=exc
+                        break
                     if not parsed or sid not in shows:
                         log(title,"无法确认季集，未提交自动改名任务")
                         continue
@@ -1666,9 +1689,13 @@ def execute(params, context, state):
                                 stage_error=state.get("stage_error") or "115 校验失败 · 等待重试"
                                 errors.append(stage_error)
                                 break
-                            client=cloud(cfg)
+                            client=drive_client(cfg,context)
                             staging.validate(client,state["stage"],lambda:save_state(state,context))
                             state.pop("stage_error",None)
+                            guard.check(context,provider,submit=True,file=True)
+                        except guard.Paused as exc:
+                            deferred=exc
+                            break
                         except Exception as exc:
                             stage_error="115 校验失败 · "+(str(exc) if isinstance(exc,staging.StageError) else "网盘连接异常，请核对两个目录")
                             state["stage_error"]=stage_error
@@ -1690,6 +1717,11 @@ def execute(params, context, state):
                     waiting_feeds=[f for f in state["stage_retry"]["feeds"] if f not in scanning]
                     if waiting_feeds:state["stage_retry"]["feeds"]=waiting_feeds
                     else:state.pop("stage_retry")
+                if not use_stage:
+                    try:guard.check(context,provider,submit=True,reserve=True)
+                    except guard.Paused as exc:
+                        deferred=exc
+                        break
                 ticket = os.urandom(6).hex()
                 with db:
                     if kind=="分享":
@@ -1702,11 +1734,23 @@ def execute(params, context, state):
                             staging.submit(client,context,state["stage"],jid,link,identify(link)[1],
                                 media_name(x),x["season"],ep,title,sid,x.get("target_season"),x.get("offset",0),
                                 confirmed_gap=cfg["inventory"] and ep in follow.missing(x))
+                        except guard.Paused:raise
                         except Exception:
                             raise RuntimeError("115 暂存提交未确认，请检查任务及目录") from None
                     else:
                         call(*task)
+                except guard.Paused as exc:
+                    deferred=exc
+                    # 暂存账本写入在离线请求之前。建目录前被拦截时可以安全保留排队状态。
+                    if use_stage and jid not in reconcile.tasks(context,{jid}):
+                        with db:db.execute("UPDATE jobs SET status='queue',ticket=NULL WHERE id=?",(jid,))
+                        break
+                    # 请求发出后的网盘异常可能已产生副作用，保留 hold，禁止自动重放。
+                    log(title,"提交结果待核对 · "+ticket)
+                    errors.append("提交结果待核对 · "+ticket)
+                    break
                 except Rejected as exc:
+                    deferred=guard.pause(context,provider,getattr(exc,"retry_after",None),code="429")
                     with db:
                         db.execute("INSERT INTO rejected VALUES(?,1) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1",(jid,))
                         attempts=db.execute("SELECT attempts FROM rejected WHERE id=?",(jid,)).fetchone()[0]
@@ -1748,16 +1792,27 @@ def execute(params, context, state):
                 outstanding={shows.get(p[0],{}).get("alias",p[0]) for t in pending_titles if (p:=series.parse(t))}
                 state["repair"]=[sid for sid in wanted if sid in outstanding or (focused and focused!=sid) or
                                  not any(sid in state["checks"].get(uid(f),{}).get("episodes",{}) for f in feeds)]
+        affected=queued_stage_feeds(db) if deferred and deferred.provider=="115" and state.get("stage",{}).get("enabled") else []
         holds = db.execute(f"SELECT title,ticket FROM jobs WHERE status='hold' AND scope IN ({marks}) LIMIT 50", scopes).fetchall()
-    if checked_upgrades and not errors and not waiting and not control.blocked(context):
+    if deferred:
+        if waiting and not single:state["continue_queue"]=True
+        if waiting and affected and not deferred.spacing:
+            previous=state.get("stage_retry",{})
+            limits=previous.get("limits",{})
+            if focused and single:
+                limits[single]=dict(_season=focused,_episodes=sorted(chosen),_stock_only=bool(cfg.get("_stock_only")))
+            state["stage_retry"]=dict(at=deferred.until,limits=limits,
+                                      feeds=list(dict.fromkeys(previous.get("feeds",[])+affected)))
+    if checked_upgrades and not deferred and not errors and not waiting and not control.blocked(context):
         for sid in checked_upgrades:shows[sid]["upgrade_checked"]=time.time()
     summary = f"扫描 {scanned} 条 · 匹配 {matched} 个链接 · 已受理 {accepted} · 队列 {waiting} · 待核对 {len(holds)}" if active else f"只读预览 · 扫描 {scanned} 条 · 匹配 {matched} 个链接 · 未提交"
+    if deferred:summary+=" · "+str(deferred)
     if skipped:summary+=" · 跳过 "+str(len(skipped))+" 部（"+"、".join(dict.fromkeys(skipped))+"）"
     if single or errors or submitted or baseline or not state["history"] or state["history"][0]["text"] != summary:
         state["history"].insert(0, dict(time=stamp(), text=summary, sent=submitted[:100], errors=errors[:4], details=records, holds=holds, reasons=reasons))
     partial=cfg.get("_batch_ids") and any(not state["checks"].get(k,{}).get("error") for k in context["_processed"])
-    batch_error=errors[0] if single and cfg.get("_quick_batch") and accepted and errors else ""
-    if errors and not partial and not (stage_error and (single or cfg.get("_resume_stage"))) and not batch_error:
+    batch_error=errors[0] if single and cfg.get("_quick_batch") and accepted and errors and not deferred else ""
+    if errors and not deferred and not partial and not (stage_error and (single or cfg.get("_resume_stage"))) and not batch_error:
         print(summary, flush=True)
         raise RuntimeError(" / ".join(errors[-4:]))
     ui = [{"type": "heading", "text": summary}]
@@ -1788,7 +1843,15 @@ def execute(params, context, state):
         else:
             reasons=list(dict.fromkeys(r for _,r in records if r not in ("待提交","首次跳过")))
             reason="、".join(reasons[:2]) or ("没有新资源，旧集可手动选择" if scanned else "订阅暂时没有资源")
-    return {"ui": ui, "incomplete":bool(errors), "skipped":skipped, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
+    if not deferred and waiting and accepted and single and len(set(selected+shares))==1:
+        # 返回剩余秒数，让页面在两批之间等待，无需再扫描一次才获知间隔。
+        try:guard.check(context,(selected+shares)[0],submit=True)
+        except guard.Paused as exc:deferred=exc
+    if deferred:
+        reason=str(deferred)+(" · 提交结果待核对" if holds else "")
+    return {"ui": ui, "incomplete":bool(errors or deferred),
+            "waitSeconds":deferred.wait if deferred and deferred.spacing else 0,
+            "drivePaused":bool(deferred and not deferred.spacing), "skipped":skipped, "reason":stage_error or batch_error or reason, "batchError":bool(batch_error),
             "episodes":[part[3] for title,_,_ in submitted[-3:] if (part:=series.parse(title))], "stageBlocked":bool(stage_error), "scanned": scanned, "matched": matched, "accepted": accepted, "queued": waiting, "baseline": baseline, "fills": fills}
 
 
@@ -2411,6 +2474,13 @@ def fetch_series_lane(db,row,shows,cfg,raw=None):
         return False
 
 
+def drive_client(params,context):
+    guard.check(context)
+    try:return guard.Client(context,cloud(params))
+    except Rejected as exc:
+        raise guard.pause(context,"115",getattr(exc,"retry_after",None),code="429") from None
+
+
 def cloud(params):
     try:
         from p115client import P115Client
@@ -2419,6 +2489,7 @@ def cloud(params):
     try:
         base,token=credentials(params)
         result=request(base+"/api/115/openapi-cookie",token=token,body={},timeout=4)
+    except (Rejected,guard.Paused):raise
     except (ValueError,RuntimeError) as exc:
         if str(exc).startswith(("HTTP 401","HTTP 403")):
             raise staging.StageError("TTD 拒绝授权，请检查 OpenAPI 令牌和可信插件权限") from None
@@ -2467,7 +2538,7 @@ def cloud_action(action,payload,context,state,params):
         state.setdefault("stage",{})["enabled"]=False
         save_state(state,context)
         return dashboard(params,state,context)
-    c=cloud(params)
+    c=drive_client(params,context)
     try:
         if action=="folders":
             return staging.browse(c,str(payload.get("id") or "0"))
@@ -2511,7 +2582,7 @@ def cloud_action(action,payload,context,state,params):
             state.pop("stage_error",None)
             resume_stage_queue(context,state,params)
             save_state(state,context)
-    except staging.StageError:raise
+    except (staging.StageError,guard.Paused):raise
     except Exception as exc:
         if isinstance(exc,(RuntimeError,ValueError)) and str(exc).startswith(("已有同名","暂存与","请先确认","目录已","TTD 未","无法唯一","无法确认")):
             raise
@@ -2592,6 +2663,9 @@ def resume_pending(params,context,fid):
     state["last_work"]="resume"
     state.pop("continue_queue",None)
     retry=state.get("stage_retry")
+    if result.get("drivePaused") or result.get("waitSeconds"):
+        save_state(state,context)
+        return result
     if retry and not result.get("stageBlocked") and result.get("incomplete") and not state.get("inventory_cache",{}).get("pending"):
         retry["count"]=retry.get("count",0)+1
         retry["at"]=time.time()+delay(retry["count"])
@@ -2659,11 +2733,16 @@ def run_cycle(params,context):
     # 轮转维护和订阅，每次唤醒仅执行一类网络任务。
     queue=[fid for fid in state.get("feed_queue",[]) if fid in feeds]
     pending_stage=state.get("stage_retry")
+    paused={x["provider"] for x in guard.pauses(context)}
+    paused115="115" in paused
+    targets=set(p.get("_targets") or [state.get("auto_disk") if p.get("_auto") else p.get("target")])
+    targets=(targets|set(p.get("shares",[])))&DRIVES
+    all_paused=p.get("active",True) and bool(targets) and targets<=paused
     blocked_feeds=set()
     if pending_stage and p.get("active",True) and state.get("stage",{}).get("enabled"):
         blocked_feeds={k for k in pending_stage["feeds"] if k in feeds and not any(
             state.get("series",{}).get(state["sources"].get(k,{}).get("sid"),{}).get(f) for f in ("stop","unfollowed"))}
-        if blocked_feeds and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now and state.get("last_work")!="resume":
+        if blocked_feeds and not paused115 and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now and state.get("last_work")!="resume":
             fid=next(k for k in pending_stage["feeds"] if k in blocked_feeds)
             return resume_pending(params,context,fid)
         queue=[k for k in queue if k not in blocked_feeds]
@@ -2697,7 +2776,7 @@ def run_cycle(params,context):
     today="星期"+"一二三四五六日"[time.gmtime(now+28800).tm_wday]
     due.sort(key=lambda fid:state.get("series",{}).get(state["sources"].get(fid,{}).get("sid"),{}).get("weekday")!=today)
     queue=list(dict.fromkeys(queue+due))
-    scan=queue or (fresh and not feeds) or state.get("continue_queue")
+    scan=not all_paused and (queue or (fresh and not feeds) or state.get("continue_queue"))
     maintenance=state.get("last_work")!="handoff" or not scan
     if (not scan or not feeds) and p.get("inventory",True) and connected(p) and state.get("series") and (state.get("stock_requested") or now>=state.get("stock_due",0) or now>=state.get("comparison",{}).get("due",float("inf"))):
         before={k:follow.missing(x) for k,x in state["series"].items()}
@@ -2709,15 +2788,18 @@ def run_cycle(params,context):
         for k,x in state["series"].items():
             if not x.get("stop") and any(auto_fill(x,p,n) or (n in official_aired(x) and n>x.get("stock_start",0)) for n in follow.missing(x)-before.get(k,set())):
                 wake.update(refs.get(k,()))
-        if wake:state["feed_queue"]=[f for f in feeds if f in wake]
+        if wake:state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+[f for f in feeds if f in wake]))
         save_state(state,context)
         return idle(state["stock"])
-    if maintenance and not (blocked_feeds and pending_stage.get("manual")) and now>=state.get("poll_due",0) and (Path(context["data_dir"])/"handoff.sqlite3").exists():
+    if maintenance and not paused115 and not (blocked_feeds and pending_stage.get("manual")) and now>=state.get("poll_due",0) and (Path(context["data_dir"])/"handoff.sqlite3").exists():
         try:
             worked=task_check(context,state,p)
             if state.pop("poll_error",None):worked=True
             state.pop("poll_due",None)
             state.pop("poll_failures",None)
+        except guard.Paused:
+            worked=True
+            state.pop("poll_error",None)
         except Exception as exc:
             worked=True
             state["poll_failures"]=min(5,state.get("poll_failures",0)+1)
@@ -2726,9 +2808,10 @@ def run_cycle(params,context):
         if worked:
             state["last_work"]="handoff"
             save_state(state,context)
-            return idle(state.get("poll_error") or "已分批核对下载与移交")
-    if not scan and blocked_feeds and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now:
+            return idle(state.get("poll_error") or ("网盘请求已暂停，请在侧栏查看原因" if guard.pauses(context) else "已分批核对下载与移交"))
+    if not scan and blocked_feeds and not paused115 and connected(p) and not pending_stage.get("manual") and pending_stage["at"]<=now:
         return resume_pending(params,context,next(k for k in pending_stage["feeds"] if k in blocked_feeds))
+    if not scan and all_paused:return idle("网盘操作已暂停，未提交任务保留，请在侧栏查看原因")
     if not scan:return idle(f"暂无到期任务，基础间隔 {hours} 小时")
     if len(feeds)>100:raise ValueError("独立追番和备用订阅合计不能超过 100 个")
     if not queue and feeds:
@@ -2766,7 +2849,7 @@ def run_cycle(params,context):
                 else:source.pop("retry_count",None)
             if latest["checks"].get(key,{}).get("error") or source.get("failed_sites"):
                 retry_check(latest,key)
-            elif not (result.get("stageBlocked") or latest.get("continue_queue") or latest.get("inventory_cache",{}).get("pending")):
+            elif not (result.get("drivePaused") or result.get("stageBlocked") or latest.get("continue_queue") or latest.get("inventory_cache",{}).get("pending")):
                 complete_checks(latest,[key],time.time())
         latest["feed_queue"]=queue
         save_state(latest,context)
@@ -2972,7 +3055,7 @@ def dashboard(params, state, context, page=0, query="", mode=None):
     page=min(max(0,page),max(0,(len(items)-1)//24))
     stage=state.get("stage",{})
     legacy=any((Path(context["data_dir"])/name).exists() for name in ("binding.enc","binding-login.enc","account.enc"))
-    result=dict(siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
+    result=dict(drivePauses=guard.pauses(context),siteCount=sum(bool(v["enabled"]) for v in hub_sites(state).values()),siteTotal=len(hub_sites(state)),
                 siteHosts=list(hub_sites(state)),trackingCount=counts["live"],orphanCount=sum(x.get("orphan",False) for x in wall_items),alerts=alerts[:100],lastWork=state.get("last_work",""),remaining=len(state.get("feed_queue",[])),stockSynced=state.get("inventory_cache",{}).get("synced"),stockServer=state.get("inventory_cache",{}).get("server_name"),stockDue=state.get("stock_due"),**schedule(state,params),stockPending=bool(state.get("inventory_cache",{}).get("pending")),template=state.get('template'),todayCount=todayCount,inventoryEnabled=params.get("inventory",True),stockReport=stockReport,view=view,undo=bool(state.get("undo")),policy=params.get("_policy","host"),legacyLogin=legacy,network=network_summary(context),control=control.status(context),interval=interval(params),counts=counts,stageError=state.get("stage_error",""),stage={k:stage[k] for k in ("enabled","stage","target") if k in stage},
                 tasks=reconcile.overview(ledger,state.get("series",{})),pollError=state.get("poll_error",""),cards=cards,fillGaps=params.get("fill_gaps",True) and params.get("inventory",True) and params.get("_policy") not in ("new","view"),autoFill=params.get("auto_fill",False),stock=state.get("stock",""),route=state.get("route",""),strategy=state.get("strategy",[]),
                 retained=retained,totalShows=totalShows,query=query,mode=mode,unknownCount=len(unknown_items(state,params)), wizard=params.get("_wizard",False), page=page,wallCount=len(items),wallIds=[x["id"] for x in items] if len(items)<=500 else [],wall=items[page*24:page*24+24], active=params.get("active",True), connected=connected(params),
@@ -3022,13 +3105,18 @@ def preflight(params,state):
 def task_check(context,state,params,force=False,advance=True):
     ledger=reconcile.tasks(context)
     now=time.time()
-    pending=any(t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE and (force or t.get("retry_after",0)<=now) for t in ledger.values())
+    pending=[t for t in ledger.values() if t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE and (force or t.get("retry_after",0)<=now)]
     due=any(t["phase"] in reconcile.ARCHIVE and (force or t.get("next_check",0)<=now) for t in ledger.values())
     reconcile.sync_jobs(context,ledger)
+    if advance and pending and not due and all(t["phase"] in staging.DOWNLOAD for t in pending):
+        next_poll=guard.poll_due(context)
+        if next_poll:
+            if force:raise guard.Paused("115 下载列表",next_poll,spacing=True)
+            return False
     if not due and not (pending and advance):
         return False
     deadline=time.monotonic()+(7 if force else 6)
-    c=cloud(params)
+    c=drive_client(params,context)
     # 两类任务同时积压时轮换优先级，避免慢下载一直占满核对时间。
     first=due and advance and pending and not force and state.get("check_first",False)
     if due and pending and advance and not force:state["check_first"]=not first
@@ -3075,7 +3163,7 @@ def safe_action(action,payload,context,state,params):
             targets={k for k in ids if known.get(k,{}).get("phase") in reconcile.ARCHIVE}
             checked=[]
             if targets:
-                reconcile.check(cloud(params),context,media_get(params,3),time.monotonic()+8,True,targets,checked)
+                reconcile.check(drive_client(params,context),context,media_get(params,3),time.monotonic()+8,True,targets,checked)
             return dict({} if payload.get("brief") else dashboard(params,state,context),checked=len(checked),checkedIds=checked,skippedIds=sorted(set(ids)-targets))
         elif action=="task_check":
             task_check(context,state,params,True,payload.get("advance") is True)
@@ -3084,6 +3172,9 @@ def safe_action(action,payload,context,state,params):
         else:
             return cloud_action(action,payload,context,state,params)
         return dashboard(params,state,context)
+    except guard.Paused as exc:
+        return dict(problem=str(exc)+(f"，请在 {exc.wait} 秒后重试" if exc.wait else "，请处理后恢复"),
+                    drivePauses=guard.pauses(context))
     except ImportError:
         return dict(problem="容器缺少依赖，请检查 p115client")
     except OSError:
@@ -3108,6 +3199,12 @@ def handle_page_action(action, payload, context):
 def _handle(action,payload,context):
     if action=="control":
         op=payload.get("op")
+        if op=="drive_resume":
+            if payload.get("provider") not in DRIVES or payload.get("confirmed") is not True:
+                raise ValueError("请先在网盘完成安全验证")
+            with control.exclusive(context):
+                guard.confirm(context,payload["provider"])
+                return dict(drivePauses=guard.pauses(context))
         if op not in ("start","finish","pause","resume","stop","on","off","status"):
             raise ValueError("无效操作")
         plan=None
@@ -3171,15 +3268,16 @@ def _handle(action,payload,context):
         accepted=result.get("accepted",0)
         queued=result.get("queued",0)
         done=action!="verify_stock" and not (accepted and queued) and not any(
-            result.get(k) for k in ("problem","stageBlocked","batchError"))
+            result.get(k) for k in ("problem","stageBlocked","batchError","drivePaused","waitSeconds"))
         omitted=[]
         if action=="verify_stock" and not result.get("stockPending") and not any((signal.get("plan") or {}).get(k) for k in ("forceSearch","season")):
             omitted=[c["id"] for c in result.get("cards",[]) if c.get("skip") and c.get("skipUntil",float("inf"))>time.time()]
-        if action=="submit_scan" and result.get("stageBlocked") and not signal["plan"].get("season"):
+        if action=="submit_scan" and (result.get("stageBlocked") or result.get("drivePaused")) and not signal["plan"].get("season"):
             state=load_state(context)
             ids=signal["plan"]["ids"]
             if payload["id"] in ids and effective(context["params"],context,state).get("active",True) and not control.blocked(context):
-                rest=ids[ids.index(payload["id"])+1:]
+                offset=0 if result.get("drivePaused") and queued and not payload.get("resumeQueue") else 1
+                rest=ids[ids.index(payload["id"])+offset:]
                 state["feed_queue"]=list(dict.fromkeys(state.get("feed_queue",[])+rest))
                 save_state(state,context)
         success=payload.get("id") if done and action in ("submit_scan","scan") and not (result.get("incomplete") or result.get("resumeIncomplete")) else None
@@ -3409,7 +3507,7 @@ def page_action(action,payload,context):
                 result=resume_pending(cfg,context,fid)
             else:
                 result=run_cycle(cfg,context)
-            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","skipped","incomplete","resumeIncomplete","stageBlocked","batchError","episodes","scanned") if k in result}
+            return {k:result[k] for k in ("accepted","fills","queued","baseline","reason","skipped","incomplete","resumeIncomplete","stageBlocked","drivePaused","waitSeconds","batchError","episodes","scanned") if k in result}
         finally:
             _page_deadline=None
     if action=="discover":

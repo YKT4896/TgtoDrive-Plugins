@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 import series
 import staging
+import drive_guard as guard
 
 FAILED={"下载失败","文件缺失"}
 ARCHIVE={"已入库","已移交","移交待核对","整理失败","待核对"}
@@ -141,6 +142,7 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
             try:
                 inspect_file(c,t,get,now)
                 if checked is not None:checked.append(t["id"])
+            except guard.Paused:raise
             except Exception:
                 t["note"]="115 文件身份暂时无法核实，请检查网盘连接和账号"
             if t.get("note") and not t.get("missing_since"):

@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import hashlib
 import control
+import drive_guard as guard
 import json
 import re
 import sqlite3
@@ -260,11 +261,12 @@ def recover_location(c,loc,label,removed,lookup):
         raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
     try:
         created=create(c,parent,name)
+    except guard.Paused:raise
     except Exception:
         raise StageError("115 "+label+"目录补建结果待核对，请检查同名目录及写入权限") from None
     try:
         new=confirm_created(c,created,parent,name,label)
-    except StageError:raise
+    except (StageError,guard.Paused):raise
     except Exception:
         raise StageError("115 "+label+"目录已创建，暂时无法确认路径，请稍后核对") from None
     if new["path"]!=loc["path"] or new["parent"]!=parent:
@@ -276,6 +278,7 @@ def recover_location(c,loc,label,removed,lookup):
 def validate(c,settings,repair=None):
     try:
         current=account(c)
+    except guard.Paused:raise
     except Exception:
         raise StageError("无法读取 115 账号，请检查登录状态") from None
     if settings.get("account")!=current:
@@ -306,13 +309,13 @@ def validate(c,settings,repair=None):
                     raise StageError("115 "+label+"目录路径与原编号不符，请重新选择")
                 try:new=recover_location(c,loc,label,removed,lookup)
                 except RuntimeError as exc:
-                    if isinstance(exc,StageError):raise
+                    if isinstance(exc,(StageError,guard.Paused)):raise
                     raise StageError("115 "+label+"目录路径与原编号不符，父目录未能核实") from None
                 if new is not loc:
                     settings[key]=new
                     repaired.append(label)
                     repair()
-        except StageError:raise
+        except (StageError,guard.Paused):raise
         except (TimeoutError,ConnectionError):
             raise StageError("115 "+label+"目录连接超时或中断，请稍后重试") from None
         except (ValueError,KeyError,TypeError,IndexError,AttributeError):
@@ -497,6 +500,7 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
     if not names.items()<=current().items():
         raise ValueError("移交前文件名发生变化")
     if blocked():return
+    if isinstance(c,guard.Client):guard.check(c.context,file=True)
     put(db,t,"移交待核对")
     result=c.fs_move(list(names),dest,timeout=5)
     if isinstance(result,dict) and result.get("state") is False:
@@ -509,12 +513,15 @@ def advance(c,db,t,completed,verify=None,blocked=lambda:False,active=None,save=N
         t["note"]="115 已受理移动，目标文件待核对，可能已被 TTD 整理"
 
 
+DOWNLOAD={"下载中","提交待核对","下载待核对"}
+
+
 def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         now=time.time()
         tasks=[t for t in tasks if force or t.get("retry_after",0)<=now]
-        download={"下载中","提交待核对","下载待核对"}
+        download=DOWNLOAD
         # 先处理已下载的文件。离线列表异常不影响已有文件的改名与移交。
         tasks.sort(key=lambda t:t["phase"] in download)
         completed={}
@@ -524,6 +531,7 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
             if time.monotonic()>=deadline or control.blocked(context):
                 break
             if t["phase"] in download and not loaded:
+                if isinstance(c,guard.Client) and guard.poll_due(context,reserve=True):break
                 loaded=True
                 page=1
                 try:
@@ -541,6 +549,7 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
                         if needed<=completed.keys() or page>=int(r.get("page_count",1)):
                             break
                         page+=1
+                except guard.Paused:raise
                 except Exception:
                     unavailable=True
                 if time.monotonic()>=deadline or control.blocked(context):break
@@ -549,8 +558,16 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
             try:
                 if t["phase"] in download and unavailable and t["hash"] not in completed:
                     raise RuntimeError("115 下载列表暂不可读，保留原任务等待重试")
-                advance(c,db,t,completed,verify,lambda:control.blocked(context),active,save)
+                # 下载列表已确认排队或下载中的项目，无需逐项再读三个目录。
+                if t["phase"] not in download or completed.get(t["hash"]) not in (0,1):
+                    advance(c,db,t,completed,verify,lambda:control.blocked(context),active,save)
                 failed=False
+            except guard.Paused as exc:
+                if exc.spacing:
+                    t["retry_after"]=exc.until
+                    put(db,t,t["phase"])
+                    break
+                raise
             except (ValueError,RuntimeError) as exc:
                 tb=exc.__traceback__
                 while tb.tb_next:
@@ -561,7 +578,7 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None):
                 t["note"]="115 操作待核对"
             if failed:
                 t["errors"]=min(6,t.get("errors",0)+1)
-                t["retry_after"]=time.time()+min(3600,120*2**(t["errors"]-1))
+                t["retry_after"]=time.time()+min(3600,300*2**(t["errors"]-1))
             else:
                 t.pop("retry_after",None)
                 t.pop("errors",None)

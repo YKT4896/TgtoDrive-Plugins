@@ -207,8 +207,13 @@ class New(unittest.TestCase):
             if url.endswith("preview"):return dict(items=[dict(share_url=kw["body"]["items"][0]["link"])])
             if url.endswith("offline"):sent.append(kw["body"]["link"])
             return {}
-        with patch.object(p,"request",route):
-            self.assertEqual(p.full_run(params,self.ctx)["accepted"],108)
+        with patch.object(p,"request",route),patch.object(p.guard,"now",return_value=1800000000) as clock:
+            first=p.full_run(params,self.ctx)
+            self.assertEqual((first["accepted"],first["queued"],first["waitSeconds"]),(1,107,5))
+            # 模拟后续网盘操作各自耗时 5 秒，确认余下队列完整且不重复。
+            import itertools
+            clock.side_effect=itertools.count(1800000005,5)
+            self.assertEqual(p.full_run(params,self.ctx)["accepted"],107)
             self.assertEqual(p.full_run(params,self.ctx)["accepted"],0)
             self.assertEqual(len(set(sent)),108)
 

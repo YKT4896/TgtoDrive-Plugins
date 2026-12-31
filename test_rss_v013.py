@@ -8,6 +8,8 @@ import reconcile as r
 
 class Recovery(unittest.TestCase):
     def setUp(self):
+        import itertools
+        self.enterContext(patch.object(p.guard,"now",side_effect=itertools.count(1800000000,301)))
         d=tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.c=Disk()
@@ -22,6 +24,7 @@ class Recovery(unittest.TestCase):
         self.c.fs_file_skim=lambda fid,**kw:dict(state=True,data=[dict(file_id=fid,area_id=self.area)])
         self.c.clouddownload_task_list=lambda *args,**kw:dict(state=True,tasks=[dict(info_hash=d["url"][-40:],status=self.dl) for d in self.c.downloads])
         p.save_state(dict(sources={},history=[],checks={},stage=self.opts),self.ctx)
+        self.original_request=p.request
         self.enterContext(patch.object(p,"request",self.route))
         self.enterContext(patch.object(p,"cloud",return_value=self.c))
 
@@ -156,6 +159,126 @@ class Recovery(unittest.TestCase):
                 db.execute("UPDATE jobs SET status=?",(status,))
                 r.recover_deleted(db,{sid:x},r.tasks(self.ctx) if status=="absent" else {},lambda *_:True)
                 self.assertEqual(db.execute("SELECT count(*) FROM dedup").fetchone()[0],1)
+
+    def test_guard_manual_and_heartbeat(self):
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            self.assertEqual(self.submit(),1)
+            def network(url,*args,**kw):
+                if url==self.feed:
+                    return self.route(url).replace(b"E01",b"E02").replace(b"0001</link>",b"0002</link>")
+                return self.route(url,*args,**kw)
+            with patch.object(p,"request",network):
+                # 首次心跳先维护已受理任务，下一次轮到订阅。
+                self.assertEqual(p.run_cycle(self.params,self.ctx)["accepted"],0)
+                out=p.run_cycle(self.params,self.ctx)
+                self.assertEqual((out["waitSeconds"],out["queued"]),(5,1))
+                self.assertEqual(len(self.c.downloads),1)
+                with p.control.exclusive(self.ctx):pass
+                clock.return_value+=4
+                args=dict(id=p.uid(self.feed),confirmed=True)
+                self.assertEqual(p.handle_page_action("submit_scan",args,self.ctx)["waitSeconds"],1)
+                clock.return_value+=1
+                self.assertEqual(p.handle_page_action("submit_scan",args,self.ctx)["accepted"],1)
+                self.assertEqual(len(self.c.downloads),2)
+
+    def test_guard_file_steps(self):
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            self.assertEqual(self.submit(),1)
+            self.file("原文件.mkv")
+            self.check()
+            self.assertEqual(self.task()["phase"],"待改名")
+            clock.return_value+=2
+            self.check()
+            self.assertEqual(self.task()["phase"],"待移交")
+            self.assertEqual(self.c.moves,0)
+            clock.return_value+=2
+            self.check()
+            self.assertEqual(self.c.moves,1)
+            self.assertEqual(self.task()["phase"],"已移交")
+
+    def test_guard_download_list(self):
+        self.dl=1
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            self.submit()
+            with patch.object(self.c,"clouddownload_task_list",wraps=self.c.clouddownload_task_list) as listing:
+                self.check()
+                clock.return_value+=299
+                with patch.object(p,"cloud",side_effect=AssertionError("不应重新取授权")):
+                    out=p.handle_page_action("task_check",dict(advance=True),self.ctx)
+                    self.assertIn("下载列表",out["problem"])
+                clock.return_value+=1
+                self.check()
+                self.assertEqual(listing.call_count,2)
+
+    def test_guard_persistent_manual(self):
+        with patch.object(p.guard,"now",return_value=1800000000):
+            with patch.object(self.c,"fs_files",return_value=dict(state=False,error="请完成安全验证 secret")):
+                result=p.handle_page_action("submit_scan",dict(id=p.uid(self.feed),confirmed=True),self.ctx)
+            self.assertTrue(result["drivePaused"])
+            self.assertNotIn("secret",str(result))
+            self.assertEqual(result["queued"],1)
+            ctx=dict(self.ctx)
+            with patch.object(p,"cloud",side_effect=AssertionError("禁止再次授权")):
+                self.assertTrue(p.handle_page_action("status",{},ctx)["drivePauses"][0]["manual"])
+                self.assertIn("安全验证",p.handle_page_action("stage_verify",{},ctx)["problem"])
+                self.assertEqual(p.run_cycle(self.params,ctx)["accepted"],0)
+            response=p.handle_page_action("control",dict(op="drive_resume",confirmed=True,provider="115"),ctx)
+            self.assertEqual(response["drivePauses"],[])
+            self.assertEqual(p.run_cycle(self.params,ctx)["accepted"],1)
+
+    def test_guard_retry_after(self):
+        from email.utils import formatdate
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            self.assertEqual(p.guard.retry_at("invalid",clock.return_value),1800000300)
+            self.assertEqual(p.guard.retry_at(formatdate(1800000123,usegmt=True),clock.return_value),1800000123)
+            error=p.Rejected("429")
+            error.retry_after="7200"
+            with patch.object(p,"cloud",side_effect=error):
+                result=p.handle_page_action("submit_scan",dict(id=p.uid(self.feed),confirmed=True),self.ctx)
+            self.assertTrue(result["drivePaused"])
+            self.assertEqual(p.guard.pauses(self.ctx)[0]["until"],1800007200)
+            p.guard.confirm(self.ctx,"115")
+            p.guard.check(self.ctx,"123",submit=True)
+            with self.assertRaises(p.guard.Paused):p.guard.check(self.ctx)
+            clock.return_value+=7200
+            p.guard.check(self.ctx)
+
+    def test_guard_rate_backoff_and_http(self):
+        with patch.object(p.guard,"now",return_value=1800000000) as clock:
+            for seconds in (300,600,1200,1800,3600,3600):
+                blocked=p.guard.pause(self.ctx,"115")
+                self.assertEqual(blocked.wait,seconds)
+                clock.return_value+=seconds
+            from email.message import Message
+            headers=Message()
+            headers["Retry-After"]="7200"
+            with patch.object(p,"build_opener") as opener:
+                opener.return_value.open.side_effect=p.HTTPError("https://example.org",429,"private",headers,None)
+                with self.assertRaises(p.Rejected) as caught:
+                    self.original_request("https://example.org/api/media/resources/offline",token="sample",body={})
+            self.assertEqual(caught.exception.retry_after,"7200")
+            self.assertNotIn("private",str(caught.exception))
+
+    def test_guard_sdk_http_error(self):
+        from types import SimpleNamespace
+        exc=RuntimeError("private")
+        exc.response=SimpleNamespace(status_code=429,headers={"Retry-After":"1200"})
+        with patch.object(p.guard,"now",return_value=1800000000),patch.object(self.c,"fs_files",side_effect=exc):
+            response=p.handle_page_action("stage_verify",{},self.ctx)
+            self.assertEqual(response["drivePauses"][0]["until"],1800001200)
+            self.assertIn("429",response["problem"])
+            self.assertNotIn("private",str(response))
+
+    def test_guard_uncertain_submission(self):
+        with patch.object(self.c,"clouddownload_task_add_url",return_value=dict(state=False,errno=429)):
+            result=p.handle_page_action("submit_scan",dict(id=p.uid(self.feed),confirmed=True),self.ctx)
+        self.assertTrue(result["drivePaused"])
+        self.assertIn("待核对",result["reason"])
+        with p.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db:
+            self.assertEqual(db.execute("SELECT status FROM jobs").fetchone(),("hold",))
+        with patch.object(p.guard,"now",return_value=1800010000):
+            self.assertEqual(self.submit(),0)
+            self.assertEqual(self.c.downloads,[])
 
     def test_stage_resume_after_partial(self):
         self.assertEqual(self.submit(),1)
