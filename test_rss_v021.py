@@ -94,4 +94,26 @@ class Changes(unittest.TestCase):
         self.assertNotIn("stockAlarm",x)
 
 
+    def test_task_pause(self):
+        self.seed(2)
+        key=next(iter(r.tasks(self.ctx)))
+        r.manage(self.ctx,{},[key],"suspend",True)
+        s.poll(self.disk,self.ctx,time.monotonic()+5,force=True)
+        self.assertEqual(self.disk.moves,1)
+        self.assertTrue(r.tasks(self.ctx)[key]["paused"])
+        self.assertEqual(len(r.reservations(r.tasks(self.ctx),{})[0]),2)
+        r.manage(self.ctx,{},[key],"proceed",True)
+        s.poll(self.disk,self.ctx,time.monotonic()+5)
+        self.assertEqual(self.disk.moves,2)
+        self.assertEqual(len(self.disk.downloads),2)
+
+    def test_incomplete_pages(self):
+        self.seed()
+        self.disk.clouddownload_task_list=lambda *a,**kw:dict(state=True,tasks=[],page_count=-1)
+        with patch.object(s,"verify_orphan",side_effect=AssertionError) as probe:
+            s.poll(self.disk,self.ctx,time.monotonic()+5)
+            probe.assert_not_called()
+        self.assertFalse(self.disk.moves)
+
+
 if __name__=="__main__":unittest.main()

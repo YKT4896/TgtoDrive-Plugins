@@ -3400,8 +3400,8 @@ def preflight(params,state):
 def task_check(context,state,params,force=False,advance=True):
     ledger=reconcile.tasks(context)
     now=time.time()
-    pending=[t for t in ledger.values() if t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE and (force or t.get("retry_after",0)<=now)]
-    due=any(t["phase"] in reconcile.ARCHIVE and (force or t.get("next_check",0)<=now) for t in ledger.values())
+    pending=[t for t in ledger.values() if not t.get("paused") and t["phase"] not in reconcile.TERMINAL|reconcile.ARCHIVE and (force or t.get("retry_after",0)<=now)]
+    due=any(not t.get("paused") and t["phase"] in reconcile.ARCHIVE and (force or t.get("next_check",0)<=now) for t in ledger.values())
     reconcile.sync_jobs(context,ledger)
     if advance and pending and not due and all(t["phase"] in staging.DOWNLOAD and not (t.get("confirmedHash")==t.get("hash") and 0<=now-t.get("confirmedAt",0)<1800) for t in pending):
         next_poll=guard.poll_due(context)

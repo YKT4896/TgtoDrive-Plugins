@@ -132,6 +132,7 @@ def check(c,context,get,deadline,force=False,targets=None,checked=None):
         for raw, in rows:
             t=json.loads(raw)
             if targets is not None and t["id"] not in targets:continue
+            if t.get("paused") and targets is None:continue
             if t["phase"] in FAILED:
                 continue
             if t["phase"] not in ARCHIVE or (not force and t.get("next_check",0)>now):
@@ -253,7 +254,7 @@ def overview(known,shows):
         if phase in FAILED and position(t,shows) in active:phase="已换源"
         counts[phase]=counts.get(phase,0)+1
         note=t.get("note")
-        if phase not in TERMINAL|{"已入库"} and elapsed(t)>=21600:
+        if not t.get("paused") and phase not in TERMINAL|{"已入库"} and elapsed(t)>=21600:
             note="超过 6 小时未推进，请核对"+(" · "+note if note else "")
         if phase not in ("已归档","已换源","已忽略") and note and len(rows)<10:
             rows.append([t["stem"],phase,note,t.get("sid",""),t["ep"]])
@@ -276,7 +277,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         ignored=ep in shows.get(sid,{}).get("ignored",[])
         rows.append(dict(id=t["id"],title=t["stem"],original=list(t.get("original",{}).values())[:5],phase=phase,note=t.get("note",""),
                          files=list(t.get("names",{}).values())[:5],events=t.get("events",[]),checkable=t["phase"] in ARCHIVE|staging.DOWNLOAD,ignored=ignored,sid=sid,ep=ep,attempt=t.get("attempt",1),
-                         progressAt=t.get("progressAt"),probeNote=t.get("probeNote"),lastChecked=t.get("lastChecked"),observedName=t.get("observedName"),fileBytes=t.get("fileBytes"),
+                         paused=bool(t.get("paused")),pausable=t["phase"] not in TERMINAL|{"已入库"},progressAt=t.get("progressAt"),probeNote=t.get("probeNote"),lastChecked=t.get("lastChecked"),observedName=t.get("observedName"),fileBytes=t.get("fileBytes"),
                          evidence=t.get("verifiedBy"),nextCheck=t.get("next_check" if t["phase"] in ARCHIVE else "retry_after",0) if t["phase"] not in TERMINAL else 0,
                          issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
     if category=="retained":rows=[]
@@ -316,7 +317,7 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         r["orphan"]=r["sid"] not in shows
         r["name"]=shows.get(r["sid"],{}).get("name","")
         limit=600 if r["phase"] in ("已下载","待改名","改名待核对","待移交","移交待核对") else 3600 if r["phase"]=="已整理，待核实" else 1800
-        age=r["waitingSeconds"]=0 if r["done"] else elapsed(r)
+        age=r["waitingSeconds"]=0 if r["done"] or r.get("paused") else elapsed(r)
         r["stalled"]=age>=limit
         if age>=21600:r["issue"]=True
     rows=[r for r in rows if r["hidden"]==(category=="hidden")]
@@ -469,6 +470,17 @@ def delete_records(context,state,payload):
 
 
 def manage(context,state,ids,op,confirmed,partial=False,wake=None):
+    if op in ("suspend","proceed"):
+        if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
+            raise ValueError("请重新选择任务")
+        selected=tasks(context,ids)
+        if set(selected)!=set(ids) or any(t["phase"] in TERMINAL|{"已入库"} for t in selected.values()):
+            raise ValueError("任务已变化，请刷新")
+        with closing(staging.database(context)) as db,db:
+            for task in selected.values():
+                task["paused"]=op=="suspend"
+                db.execute("UPDATE handoff SET body=? WHERE id=?",(json.dumps(task),task["id"]))
+        return
     if op in ("hide","unhide"):
         if not isinstance(ids,list) or not 1<=len(ids)<=500 or not all(isinstance(k,str) for k in ids):
             raise ValueError("请选择任务记录")

@@ -562,6 +562,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  const fail=r=>['下载失败','文件缺失'].includes(r.phase);
  const eligible=(r,op)=>{
   if(issues==='retained')return false;
+  if(op==='suspend'||op==='proceed')return r.pausable;
   if(op==='check')return r.checkable;
   if(r.orphan&&!['hide','unhide'].includes(op))return false;
   if(op==='hide')return !r.hidden;
@@ -719,6 +720,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   el(label,'span',row.title);if(row.orphan)el(box,'small','失去关联 · 可清理记录','warn');
   if(row.drive)el(box,'small',drive(row.drive)+(row.events?.length?' · 最近变化 '+relative(row.events.at(-1)[0]):''));
   mark(el(box,'small',(row.ignored?'已忽略 · ':'')+row.phase+(row.note?' · '+row.note:''),row.issue?'warn':'muted'),row.issue?'red':/入库/.test(row.phase)?'green':/整理|移交/.test(row.phase)?'purple':/下载|改名/.test(row.phase)?'blue':'gray');
+  if(row.paused)el(box,'small','已暂停插件处理，网盘下载不受影响','warn');
   if(row.waitingSeconds)el(box,'small','本阶段无新进展 '+(row.waitingSeconds<60?'不足 1 分钟':Math.floor(row.waitingSeconds/60)+' 分钟'));
   if(row.stalled)el(box,'small',row.issue?'等待过久，请核对当前阶段':'等待过久，后台将按计划复核','warn');
   if(row.probeNote)el(box,'small',row.probeNote);
@@ -726,6 +728,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   const one=el(menu,'div','','tools');
   const single=fn=>{if(working)return;chosen.clear();chosen.set(row.id,row);reflect();fn()};
   if(issues!=='retained'){
+   if(row.pausable)btn(one,row.paused?'继续此项':'暂停此项',()=>single(()=>run(row.paused?'proceed':'suspend',row.paused?'继续处理':'暂停处理')));
    btn(one,row.hidden?'恢复此项':'隐藏此项',()=>single(()=>run(row.hidden?'unhide':'hide',row.hidden?'恢复显示':'隐藏记录')));
    btn(one,'删除并保留防重',()=>single(()=>deletion('keep')),'danger')
   }

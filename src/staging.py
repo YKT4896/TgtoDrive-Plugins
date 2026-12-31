@@ -587,7 +587,7 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspec
     with closing(database(context)) as db:
         tasks=[json.loads(r[0]) for r in db.execute("SELECT body FROM handoff WHERE phase IN ('提交待核对','下载中','待改名','待移交','移交待核对','改名待核对','下载待核对') ORDER BY updated")]
         now=time.time()
-        tasks=[t for t in tasks if force or t.get("retry_after",0)<=now]
+        tasks=[t for t in tasks if (not t.get("paused") or inspect_ids is not None) and (force or t.get("retry_after",0)<=now)]
         inspecting=inspect_ids is not None
         if inspecting:
             tasks=[t for t in tasks if t["id"] in inspect_ids and t["phase"] in DOWNLOAD]
@@ -636,9 +636,13 @@ def poll(c,context,deadline,verify=None,force=False,active=None,save=None,inspec
                             value=str(row.get("status","")).strip()
                             status=int(value) if re.fullmatch(r"-?[0-9]{1,3}",value) else None
                             completed[digest]=status if completed.get(digest,status)==status else None
-                        if needed<=completed.keys() or page>=int(r.get("page_count",1)):
+                        # 缺页或异常页数不能当作下载记录已经消失。
+                        pages=int(r.get("page_count",1))
+                        if pages<page and not (pages==0 and not rows and page==1):raise ValueError("下载列表分页异常")
+                        if needed<=completed.keys() or page>=pages:
                             break
                         page+=1
+                    else:unavailable=True
                     # 下载完成是单个任务的回执。下一轮仍须核对账号、路径和实际文件。
                     for item in tasks:
                         if (item["phase"] in download and completed.get(item["hash"])==2
