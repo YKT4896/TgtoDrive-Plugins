@@ -141,4 +141,39 @@ class Changes(unittest.TestCase):
             self.assertNotIn("manualQueue",p.load_state(self.ctx))
 
 
+    def test_legacy_queue(self):
+        path=p.Path(self.ctx["data_dir"])/"subscriptions.json"
+        old_state=dict(history=[],checks={},sources={},series={},feed_queue=["old"],stage_retry=dict(feeds=["old"]))
+        path.write_text(p.json.dumps(old_state))
+        with r.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db,db:
+            db.execute("CREATE TABLE jobs(id PRIMARY KEY,title,status,ticket)")
+            db.executemany("INSERT INTO jobs VALUES(?,?,?,NULL)",[(str(i),"星海 S01E0"+str(i),v) for i,v in enumerate(["queue","hold","done"],1)])
+        p.migrate_schedule(self.ctx)
+        p.migrate_schedule(self.ctx)
+        self.assertEqual(p.json.loads((path.parent/"before-v021"/path.name).read_bytes()),old_state)
+        self.assertEqual(r.page(self.ctx,{},category="retained")["count"],1)
+        state=p.load_state(self.ctx)
+        self.assertFalse(state.get("feed_queue") or state.get("stage_retry"))
+        with r.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db:
+            self.assertEqual([x[0] for x in db.execute("SELECT status FROM jobs ORDER BY id")],["legacy","hold","done"])
+
+    def test_large_page(self):
+        with r.closing(p.sqlite3.connect(r.jobs_path(self.ctx))) as db,db:
+            db.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY,title,status,ticket)")
+            db.executemany("INSERT INTO jobs VALUES(?,?,'done',NULL)",[(str(i)+":115",f"星海{i//20} S01E{i%20+1:02}") for i in range(5000)])
+        start=time.perf_counter()
+        page=r.page(self.ctx,{},offset=4990,limit=10)
+        self.assertEqual((page["count"],len(page["rows"])),(5000,10))
+        self.assertLess(len(p.json.dumps(page)),30000)
+        for n in (1,100):
+            before=time.perf_counter()
+            data=dict(ids=[str(i)+":115" for i in range(1 if n==100 else 0,101 if n==100 else 1)],mode="keep",op="delete")
+            plan=p.handle_page_action("task_change",data,self.ctx)
+            result=p.handle_page_action("task_change",dict(data,token=plan["token"],stopTracking=True,confirmed=True,view=dict(limit=10)),self.ctx)
+            self.assertEqual(result["deleted"],n)
+            self.assertEqual(len(result["page"]["rows"]),10)
+            print("delete",n,round((time.perf_counter()-before)*1000),"ms")
+        self.assertEqual(result["page"]["count"],4899)
+
+
 if __name__=="__main__":unittest.main()

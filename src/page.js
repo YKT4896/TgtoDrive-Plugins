@@ -520,6 +520,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  if(!body.contains(busy))return;
  if(!list){busy.textContent='暂未读取到任务。';btn(body,'重新读取任务',()=>tasksPanel(offset,issues,sid,episodes,chosen,query,group,summary,disk));return}
  busy.remove();
+ if(Number.isInteger(list.offset))offset=list.offset;
  const again=(n=offset,selected=chosen,result='',page=null)=>tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk,page);
  if(offset&&!list.rows.length)return again(0,chosen,summary);
  const filters=el(body,'details','','taskFilters');filters.open=!!(query||disk);el(filters,'summary','搜索与筛选'+(query?' · '+query:'')+(disk?' · '+drive(disk):''));
@@ -2135,7 +2136,7 @@ function setup(){
  const guide=el(body,'details');el(guide,'summary','在哪里配置 Emby 库存？');inventoryHelp(guide);
  start.append(guide);
  el(body,'h3','3 · 选择定时追更方式');
- if(state.reviewPolicy)note('旧版补番与画质升级已暂缓。原设置保留，确认后可选择跟随 TTD 插件设置。');
+ if(state.reviewPolicy)note('旧版补番与画质升级已暂缓，未提交队列请在任务中心「已保留防重」核对。原设置保留，确认后可选择跟随 TTD 插件设置。');
  const mode=choice(body,'追更方式',[['host','跟随 TTD 插件设置'],['new','仅追新，不补缺'],['fill','追新并补全所有已播集'],['view','仅查看更新']],state.policy||'host');
  const info=note('');
  mode.onchange=()=>info.textContent=({host:'自定义模式，使用本体的转存、补番和画质升级开关及单番偏好。',new:'仅保存新集，补旧集请手动选择。自动画质升级关闭。',fill:'可能转存大量旧集。库存过期或无法核实会暂缓自动补集。',view:'定时检查不提交新下载，已提交的任务继续处理。'})[mode.value];

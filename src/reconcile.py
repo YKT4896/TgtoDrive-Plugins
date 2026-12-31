@@ -264,8 +264,10 @@ def overview(known,shows):
 def page(context,state,offset=0,issues=False,category=None,season=None,episodes=None,query="",group=False,all_ids=False,drive="",compact=False,limit=30,known=None):
     shows=state.get("series",{})
     rows=[]
+    if category=="retained":known={}
     if known is None:known=tasks(context)
     providers={}
+    direct_count=None
     replaced={position(t,shows) for t in known.values() if t["phase"] not in TERMINAL}
     for t in known.values():
         sid,ep=position(t,shows)
@@ -280,15 +282,24 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
                          paused=bool(t.get("paused")),pausable=t["phase"] not in TERMINAL|{"已入库"},progressAt=t.get("progressAt"),probeNote=t.get("probeNote"),lastChecked=t.get("lastChecked"),observedName=t.get("observedName"),fileBytes=t.get("fileBytes"),
                          evidence=t.get("verifiedBy"),nextCheck=t.get("next_check" if t["phase"] in ARCHIVE else "retry_after",0) if t["phase"] not in TERMINAL else 0,
                          issue=phase!="已换源" and bool(t.get("note") or phase in FAILED|{"整理失败","改名待核对","提交待核对","移交待核对"})))
-    if category=="retained":rows=[]
     if jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone():
-                providers=dict(db.execute("SELECT id,provider FROM job_targets"))
+            # 无库存重排、隐藏或混合任务时，直转列表可在 SQL 中分页。
+            fast=not (known or category or drive or season or query or group or issues or compact or all_ids or
+                      state.get("hidden_jobs") or any(x.get("ignored") or follow.verified(x) for x in shows.values()))
+            if fast and db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
+                direct_count=db.execute("SELECT count(*) FROM jobs WHERE status IN ('done','hold','failed','queue')").fetchone()[0]
+                if offset>=direct_count:offset=max(0,((direct_count-1)//limit)*limit)
             if category=="retained":
                 rows=[dict(id=key,sid=shows.get(k,{}).get("alias",k),ep=ep,title=title,phase="已停止跟踪",issue=False,ignored=False)
                       for key,(k,ep,title) in locks(db).items()]
             jobs=db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold','failed','queue') ORDER BY rowid DESC") if category!="retained" and db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() else ()
+            if direct_count is not None:
+                direct_bad=db.execute("SELECT count(*) FROM jobs WHERE status IN ('hold','failed')").fetchone()[0]
+                jobs=db.execute("SELECT id,title,status FROM jobs WHERE status IN ('done','hold','failed','queue') ORDER BY status IN ('hold','failed') DESC,rowid DESC LIMIT ? OFFSET ?",(limit,offset)).fetchall()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='job_targets'").fetchone():
+                if direct_count is None:providers=dict(db.execute("SELECT id,provider FROM job_targets"))
+                elif jobs:providers=dict(db.execute("SELECT id,provider FROM job_targets WHERE id IN ("+",".join("?" for _ in jobs)+")",[j[0] for j in jobs]))
             for jid,title,status in jobs:
                 if jid in known:
                     continue
@@ -316,9 +327,9 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
         r["hidden"]=r["id"] in hidden and r["phase"]!="已停止跟踪"
         r["orphan"]=r["sid"] not in shows
         r["name"]=shows.get(r["sid"],{}).get("name","")
-        limit=600 if r["phase"] in ("已下载","待改名","改名待核对","待移交","移交待核对") else 3600 if r["phase"]=="已整理，待核实" else 1800
+        threshold=600 if r["phase"] in ("已下载","待改名","改名待核对","待移交","移交待核对") else 3600 if r["phase"]=="已整理，待核实" else 1800
         age=r["waitingSeconds"]=0 if r["done"] or r.get("paused") else elapsed(r)
-        r["stalled"]=age>=limit
+        r["stalled"]=age>=threshold
         if age>=21600:r["issue"]=True
     rows=[r for r in rows if r["hidden"]==(category=="hidden")]
     rows.sort(key=lambda r:(r["name"],r["ep"] or 0) if group else (not r["issue"],r["done"],r["ignored"]))
@@ -355,14 +366,35 @@ def page(context,state,offset=0,issues=False,category=None,season=None,episodes=
             if r.get("events"):v["events"]=[r["events"][-1][:1]]
             return v
         return dict(rows=[short(r) for r in rows[offset:offset+500]],count=len(rows),issues=bad,offset=offset)
-    visible=rows[offset:offset+limit]
+    if direct_count is None and offset>=len(rows) and offset:offset=max(0,((len(rows)-1)//limit)*limit)
+    visible=rows if direct_count is not None else rows[offset:offset+limit]
     if visible and jobs_path(context).exists():
         with closing(sqlite3.connect(jobs_path(context))) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='origins'").fetchone():
                 marks=",".join("?" for _ in visible)
                 origins=dict(db.execute(f"SELECT id,label FROM origins WHERE id IN ({marks})",[x["id"] for x in visible]))
                 for item in visible:item["origin"]=origins.get(item["id"])
+    if direct_count is not None:return dict(rows=visible,count=direct_count,issues=direct_bad,offset=offset)
     return dict(rows=visible,count=len(rows),issues=bad,offset=offset)
+
+
+def protect_legacy(context):
+    """旧队列没有可靠的自动或手动来源。仅冻结未提交记录，保留原链接及状态备份。"""
+    path=jobs_path(context)
+    if not path.exists():return
+    with closing(sqlite3.connect(path,timeout=2)) as db,db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():return
+        legacy=db.execute("SELECT id,title FROM jobs WHERE status='queue'").fetchall()
+        if not legacy:return
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS stopped_jobs(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,title TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS dedup(id TEXT PRIMARY KEY,sid TEXT,ep INTEGER,disk TEXT)")
+        for key,title in legacy:
+            part=series.parse(title)
+            sid,ep=(part[0],part[3]) if part else (None,None)
+            db.execute("INSERT OR IGNORE INTO stopped_jobs VALUES(?,?,?,?)",(key,sid,ep,"旧版未提交 · "+title))
+            db.execute("INSERT OR IGNORE INTO dedup VALUES(?,?,?,?)",(key,sid,ep,key.rsplit(":",1)[-1]))
+            db.execute("UPDATE jobs SET status='legacy' WHERE id=? AND status='queue'",(key,))
 
 
 def locks(db):

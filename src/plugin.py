@@ -1213,6 +1213,7 @@ def execute(params, context, state):
             CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, scope TEXT, title TEXT, kind TEXT, link TEXT, status TEXT, ticket TEXT);
+            CREATE INDEX IF NOT EXISTS jobs_status_scope ON jobs(status,scope);
         """)
         recover=active and not cfg.get("_resume_stage") and cfg["inventory"] and db.execute("SELECT 1 FROM dedup LIMIT 1").fetchone()
         refs=linked_feeds(state,cfg,lib) if recover else {}
@@ -1971,6 +1972,7 @@ def load_state(context):
         state=json.loads(path.read_text(encoding="utf8"))
         if "automationVersion" not in state:
             state["legacyAutomation"]=True
+            state["legacyMigration"]=True
         for show in state.get("series",{}).values():
             if show.get("poster") and not (mikan.cover(show["poster"]) or animehub.cover(show["poster"])):
                 show.pop("poster",None)
@@ -1997,8 +1999,42 @@ def load_state(context):
         raise RuntimeError("订阅记录无法读取，请检查插件数据目录和备份") from None
 
 
+def migrate_schedule(context):
+    root=Path(context["data_dir"])
+    source=root/"subscriptions.json"
+    if not source.exists():return
+    with source.open("rb") as stream:
+        if stream.read(25).startswith(b'{"automationVersion": 21,'):return
+    state=load_state(context)
+    if state.get("automationVersion")==21 and not state.get("legacyMigration"):return
+    # 仅在持有执行锁时迁移。先完整备份，失败则不进入派发。
+    backup=root/"before-v021"
+    backup.mkdir(exist_ok=True)
+    for path in (source,reconcile.jobs_path(context),root/"handoff.sqlite3"):
+        dest=backup/path.name
+        if dest.exists() or not path.exists():continue
+        tmp=dest.with_suffix(".tmp")
+        if path==source:tmp.write_bytes(path.read_bytes())
+        else:
+            deadline=time.monotonic()+10
+            def progress(status,remaining,total):
+                if status!=sqlite3.SQLITE_DONE and time.monotonic()>deadline:
+                    raise RuntimeError("备份超时，未启动自动任务，请稍后重试")
+            with closing(sqlite3.connect(path,timeout=2)) as db,closing(sqlite3.connect(tmp)) as copy:
+                db.backup(copy,pages=256,progress=progress)
+        tmp.replace(dest)
+    reconcile.protect_legacy(context)
+    for key in ("continue_queue","stage_retry","feed_queue","next_attempt"):state.pop(key,None)
+    for x in state.get("series",{}).values():
+        if x.get("latest") and not x.get("alias"):
+            x["stock_start"]=max(x["latest"],x.get("stock_start",0))
+    state.pop("legacyMigration",None)
+    state["autoRound"]=dict(start=time.time(),remaining=[],dispatch=[])
+    save_state(state,context)
+
+
 def save_state(state, context):
-    state["automationVersion"]=21
+    if not state.get("legacyMigration"):state["automationVersion"]=21
     state["history"] = state["history"][:40]
     for x in state.get("series",{}).values():
         if x.get("independent") and follow.verified(x):
@@ -2006,7 +2042,7 @@ def save_state(state, context):
             x["missing_since"]={str(ep):old.get(str(ep),time.time()) for ep in follow.missing(x)}
     path = Path(context["data_dir"]) / "subscriptions.json"
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf8")
+    tmp.write_text(json.dumps(state if state.get("legacyMigration") else {"automationVersion":21,**state}, ensure_ascii=False), encoding="utf8")
     tmp.replace(path)
 
 
@@ -2830,6 +2866,7 @@ def hand_back(signal,state,params,context):
 
 def _run(params,context):
     with control.exclusive(context):
+        migrate_schedule(context)
         context=dict(context,_heartbeat=True)
         signal=control.status(context)
         if signal["mode"]=="stopped":
@@ -3658,6 +3695,7 @@ def _handle(action,payload,context):
     if action in ("status","browse","show_info","calendar","libraries","task_list","probe","preview","log","wall_page") or (action=="workspace" and payload.get("op") in ("show","preview","export")):
         return page_action(action,payload,context)
     with control.exclusive(context):
+        migrate_schedule(context)
         if action in ("scan","discover","submit_scan","stage_poll") or (action=="task_check" and payload.get("advance")):
             if control.blocked(context):return dict(problem="任务已暂停或停止")
             if action=="stage_poll" or action=="task_check":control.status(context,"touch")

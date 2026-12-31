@@ -75,6 +75,7 @@ def contents(c,root,metadata=None):
 def database(context):
     db=sqlite3.connect(Path(context["data_dir"])/"handoff.sqlite3")
     db.execute("CREATE TABLE IF NOT EXISTS handoff(id TEXT PRIMARY KEY,updated REAL,phase TEXT,body TEXT)")
+    db.execute("CREATE INDEX IF NOT EXISTS handoff_phase_updated ON handoff(phase,updated)")
     return db
 
 
