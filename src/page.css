@@ -437,3 +437,10 @@ main .pages select{width:auto;max-width:45%}
 .settingsLayout section h3{margin:0 0 14px}
 .settingsLayout section button{margin:4px}
 @media(max-width:650px){.settingsLayout{grid-template-columns:minmax(0,1fr)}.settingsNav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.settingsNav button{text-align:center;font-size:13px;padding:7px 3px}}
+
+main #toTop{position:fixed;right:calc(18px + var(--ttd-safe-right,0px));bottom:calc(86px + var(--ttd-safe-bottom,0px));z-index:12;border:1px solid var(--line);border-radius:50%;background:var(--surface);color:var(--accent);box-shadow:0 3px 15px #0003;width:44px;height:44px;padding:0;font-size:22px}
+#secondary .taskActions{position:sticky;top:52px;z-index:6;background:var(--surface);max-height:40vh;overflow:auto;padding:6px 0}
+#runFeedback.running{top:55px}
+#panelBody .taskRow .tools strong{overflow-wrap:anywhere;min-width:0}
+#panelBody textarea{max-width:100%;box-sizing:border-box}
+@media(max-width:640px){#secondary .taskActions{top:auto;bottom:var(--ttd-safe-bottom,0px)}#secondary .tools{flex-wrap:wrap}#secondary button{font-size:13px}#secondary .tools select{max-width:100%}}

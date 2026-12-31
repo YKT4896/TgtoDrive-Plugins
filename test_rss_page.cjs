@@ -2,7 +2,7 @@ const {chromium}=require('playwright'),assert=require('assert'),fs=require('fs')
 (async()=>{
 const b=await chromium.launch({channel:'chrome',headless:true});
 try{
-for(const width of (process.env.RSS_UPDATE_UI||process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI||process.env.RSS_PROGRESS_UI?[360,1280]:[360,1280,1680,2100])){
+for(const width of (process.env.RSS_LAYOUT_UI?[360,768,1280,1920,2560]:process.env.RSS_UPDATE_UI||process.env.RSS_STOCK_UI||process.env.RSS_RECOVERY_UI||process.env.RSS_PROGRESS_UI?[360,1280]:[360,1280,1680,2100])){
 const page=await b.newPage({viewport:{width,height:780}});
 page.setDefaultTimeout(3500);
 const errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -104,6 +104,26 @@ assert.deepStrictEqual(errors,[]);await page.evaluate(()=>window.ready());
 await page.locator('#retryLoad').click();
 await page.locator('.ghost').first().waitFor({state:'detached'});
 const click=t=>page.getByRole('button',{name:t,exact:true}).click();
+if(process.env.RSS_LAYOUT_UI){
+ const fits=async()=>assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth&&[...document.querySelectorAll('dialog[open]')].every(d=>d.scrollWidth<=d.clientWidth+1)),String(width));
+ await page.evaluate(()=>{
+  const call=window.TTD.call;
+  window.TTD.call=async(a,p)=>{
+   if(a==='task_list')return {rows:Array.from({length:p.limit},(_,i)=>({sid:'s'+i,name:'番剧'+i,title:'测试资源'.repeat(40),id:''+i,ep:i+1,phase:'待提交',drive:'115'})),count:50,issues:0};
+   if(a==='sites')return {items:Array.from({length:30},(_,i)=>({host:'long-example-'+i+'.example.org',enabled:true})),rss:[]};
+   return call(a,p)
+  }
+ });
+ await page.locator('#tasks').click();await page.getByLabel('每页任务数').selectOption('50');
+ await page.waitForFunction(()=>document.querySelectorAll('.compactJob').length===50);
+ await fits();
+ await page.evaluate(()=>window.scrollTo(0,1450));await page.locator('#toTop').click();await page.waitForFunction(()=>window.scrollY===0);
+ await page.locator('#sites').click();await page.locator('#panel .taskRow').first().waitFor();await fits();
+ await page.evaluate(()=>document.querySelector('#panel').scrollTop=1000);
+ await page.locator('#panelTop').click();await page.waitForFunction(()=>document.querySelector('#panel').scrollTop===0);
+ await click('关闭面板');await page.locator('#preferences').click();await fits();
+ assert.deepStrictEqual(errors,[]);console.log('layout',width);await page.close();continue
+}
 if(process.env.RSS_UPDATE_UI){
  await page.evaluate(()=>{
   const base=window.TTD.call;

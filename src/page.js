@@ -406,6 +406,7 @@ panel.oncancel=e=>{if(!canLeave())e.preventDefault()};
 function showPanel(title){
  dirty=false;
  panel.classList.remove('wide','detail','subscribe');panel.scrollTop=0;
+ $('panelTop').hidden=true;
  $('panelTitle').textContent=title;body.replaceChildren();$('panelError').textContent='';
  if(!panel.open)panel.showModal();
 }
@@ -415,6 +416,10 @@ function input(label,value='',type='text',parent=body){
  if(type==='checkbox')field.checked=!!value;else field.value=value;
  field.autocomplete='off';return field;
 }
+$('toTop').onclick=()=>window.scrollTo(0,0);
+function topButton(){$('toTop').hidden=window.scrollY<Math.min(480,innerHeight*.75)}
+window.addEventListener('scroll',topButton,{passive:true});
+window.addEventListener('resize',topButton);
 $('panelTop').onclick=()=>{panel.scrollTop=0};
 panel.addEventListener('scroll',()=>{$('panelTop').hidden=panel.scrollTop<240},{passive:true});
 // 只挂载当前页。选择和筛选数据保留在列表外，收起不清空。
@@ -525,7 +530,14 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
  if(!list){busy.textContent='暂未读取到任务。';btn(body,'重新读取任务',()=>tasksPanel(offset,issues,sid,episodes,chosen,query,group,summary,disk,null,origin,wait));return}
  busy.remove();
  if(Number.isInteger(list.offset))offset=list.offset;
- const again=(n=offset,selected=chosen,result='',page=null)=>tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk,page,origin,wait);
+ const again=async(n=offset,selected=chosen,result='',page=null)=>{
+  const y=sid?panel.scrollTop:window.scrollY;
+  const expanded=new Set([...body.querySelectorAll('.taskGroup[open]')].map(d=>d.dataset.key));
+  await tasksPanel(n,issues,sid,episodes,selected,query,group,result,disk,page,origin,wait);
+  if(!present())return;
+  if(n===offset)for(const d of body.querySelectorAll('.taskGroup'))if(expanded.has(d.dataset.key))d.open=true;
+  if(sid)panel.scrollTop=n===offset?y:0;else window.scrollTo(0,n===offset?y:0)
+ };
  if(offset&&!list.rows.length)return again(0,chosen,summary);
  const filters=el(body,'details','','taskFilters');filters.open=!!(query||disk||origin||wait);el(filters,'summary','搜索与筛选'+(query?' · '+query:'')+(disk?' · '+drive(disk):''));
  const controls=el(filters,'div','','tools');
@@ -720,7 +732,7 @@ async function tasksPanel(offset=0,issues=false,sid="",episodes=[],chosen=new Ma
   if(group&&last!==(row.sid||row.name||'_')){
    last=row.sid||row.name||'_';
    const members=list.rows.filter(x=>(x.sid||x.name||'_')===last);
-   section=el(body,'details','','taskGroup');section.open=members.length<=3||!!sid;
+   section=el(body,'details','','taskGroup');section.dataset.key=last;section.open=members.length<=3||!!sid;
    const done=members.filter(x=>x.done).length,bad=members.filter(x=>x.issue).length;
    el(section,'summary',(row.name||'未识别番剧')+(row.season?' · 第 '+row.season+' 季':'')+' · 本页 '+members.length+' 项 · 完成 '+done+(bad?' · 异常 '+bad:''));
    if(row.sid)btn(section,'选择本季全部匹配项',()=>select(r=>r.sid===row.sid));
