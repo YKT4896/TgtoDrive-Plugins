@@ -147,18 +147,31 @@ def transfer(db, drive, api, env, task):
     return True
 
 
-def run_task(params, db):
+def settings(db):
     cfg = db.get("cfg", {})
-    mode = db.get("queued")
+    if not cfg.get("manual_first"):
+        return {
+            "source": cfg.get("source", ""),
+            "target": cfg.get("target", ""),
+            "in_place": True,
+            "auto": False,
+        }
+    return cfg
+
+
+def run_task(params, db):
+    cfg = settings(db)
+    mode = db.get("manual_queue")
     hours = int(params.get("hours", "6"))
     if hours not in (1, 3, 6, 12, 24):
         raise Stop("扫描间隔无效。")
-    if not mode:
+    scheduled = not mode
+    if scheduled:
         if not cfg.get("auto") or time.time() < db.get("due", 0):
             return {"状态": "未到扫描时间或未开启自动处理"}
         mode = "apply"
     started = int(time.time())
-    db.put("queued", None)
+    db.put("manual_queue", None)
     write = mode == "apply"
     manual = mode == "check"
     local = bool(cfg.get("in_place"))
@@ -178,11 +191,17 @@ def run_task(params, db):
     if pending and not write:
         raise Stop("上次操作中断，请先恢复任务或在任务管理中停止恢复。")
     if write:
-        if db.get("preview") != scope:
+        if scheduled and db.get("proven") != scope:
+            raise Stop("目录或设置有变化，请先手动检测并完成一次处理。")
+        if db.get("checked_scope") != scope:
             raise Stop("首次使用或目录、设置已变化，请重新预览。")
         api.ai_off()
     else:
-        db.put("preview", None)
+        if db.get("proven") != scope:
+            db.put("proven", None)
+            if cfg.get("auto"):
+                db.put("cfg", dict(cfg, auto=False))
+        db.put("checked_scope", None)
     drive = Drive(api)
     path, files = drive.folder(root)
     dest, targets = drive.folder(target) if target else ([], [])
@@ -207,6 +226,7 @@ def run_task(params, db):
             raise Stop("上次任务未完成，请核对原目录和同名冲突。")
         count[completed] += 1
         files = drive.folder(root)[1]
+    examples = []
     limits_loaded = False
     occupied = {x["name"].casefold() for x in targets}
     todo = [(root, [], files)]
@@ -316,8 +336,11 @@ def run_task(params, db):
                 for x in group
             ):
                 reason = "目标同名"
-            elif not manual and any(
-                x["stamp"] and time.time() - x["stamp"] < 600 for x in group
+            elif (
+                not manual
+                and any(x["stamp"] and time.time() - x["stamp"] < 600 for x in group)
+                or local
+                and all(x["name"] == x["new"] for x in group)
             ):
                 count["跳过"] += 1
                 continue
@@ -337,6 +360,10 @@ def run_task(params, db):
                     continue
                 reason = "同名冲突"
             else:
+                if len(examples) < 5:
+                    examples.append(
+                        {"old": "/".join([*parts, f["name"]])[-600:], "new": new}
+                    )
                 remember(db, record, "已预览")
                 occupied.update(x["new"].casefold() for x in group)
                 count["预览"] += 1
@@ -344,7 +371,7 @@ def run_task(params, db):
             remember(db, record, "待确认", reason=reason)
             count["待确认"] += 1
     if not write:
-        db.put("preview", scope)
+        db.put("checked_scope", scope)
     if not local and count["已回送"] and params.get("trigger"):
         api.ai_off()
         result = api.call(
@@ -352,6 +379,8 @@ def run_task(params, db):
         )
         if isinstance(result, dict) and result.get("started") is False:
             raise Stop("文件已回送，TTD 未启动整理，请核对原生任务。")
+    if write and not scheduled and count[completed] > 0:
+        db.put("proven", scope)
     if not manual or not db.get("due"):
         db.put("due", started + hours * 3600 - 60)
     db.put(
@@ -359,6 +388,7 @@ def run_task(params, db):
         {
             "time": int(time.time()),
             "counts": count,
+            "examples": examples,
             "mode": mode,
             "source": root,
             "target": target,
@@ -378,13 +408,17 @@ def run(params, context):
 
 
 def action_call(action, p, params, db):
-    cfg = db.get("cfg", {})
+    cfg = settings(db)
     if action == "state":
         page = max(0, int(p.get("page", 0)))
         waiting = p.get("waiting")
         data = []
         total = 0
+        has_selection = False
+        scope = db.get("checked_scope")
         for r in db.records():
+            if r["status"] == "已指定" and r.get("scope") == scope:
+                has_selection = True
             if waiting and r["status"] not in ("待确认", "再次退回 · 已暂停"):
                 continue
             if page * 20 <= total < (page + 1) * 20:
@@ -406,11 +440,17 @@ def action_call(action, p, params, db):
             total += 1
         return {
             "config": cfg,
+            "has_selection": has_selection,
+            "ready": bool(
+                db.get("checked_scope")
+                and db.get("proven") == db.get("checked_scope")
+                and not db.get("pending")
+            ),
             "last": db.get("last"),
             "due": db.get("due"),
             "pending": bool(db.get("pending")),
-            "queued": db.get("queued"),
-            "preview": bool(db.get("preview")),
+            "queued": db.get("manual_queue"),
+            "preview": bool(db.get("checked_scope")),
             "records": data,
             "total": total,
             "hours": params.get("hours", "6"),
@@ -421,9 +461,10 @@ def action_call(action, p, params, db):
         if task:
             remember(db, task["record"], "中断 · 已暂停", returned=True)
             db.put("pending", None)
-            db.put("queued", None)
+            db.put("manual_queue", None)
             db.put("cfg", dict(cfg, auto=False))
-            db.put("preview", None)
+            db.put("checked_scope", None)
+            db.put("proven", None)
         return {"ok": True}
     if action == "save":
         if p.get("in_place", cfg.get("in_place", False)) is True:
@@ -437,13 +478,19 @@ def action_call(action, p, params, db):
                 raise Stop("切换模式或目录时请先关闭自动处理，保存并重新检测。")
             if db.get("pending"):
                 raise Stop("请先恢复任务或停止恢复。")
-            db.put("preview", None)
-            db.put("queued", None)
+            db.put("checked_scope", None)
+            db.put("proven", None)
+            db.put("manual_queue", None)
+        new["manual_first"] = True
         new["auto"] = p.get("auto") is True
         if not new["auto"] and cfg.get("auto"):
-            db.put("queued", None)
-        if new["auto"] and not db.get("preview"):
-            raise Stop("请先保存并完成手动检测，再开启自动处理。")
+            db.put("manual_queue", None)
+        if new["auto"] and (
+            not db.get("checked_scope")
+            or db.get("proven") != db.get("checked_scope")
+            or db.get("pending")
+        ):
+            raise Stop("请先在当前目录和处理方式下手动成功处理至少一个视频。")
         db.put("cfg", new)
         return {"ok": True}
     if action == "queue":
@@ -451,15 +498,15 @@ def action_call(action, p, params, db):
         if mode in ("preview", "check") and db.get("pending"):
             raise Stop("请先完成中断恢复或停止恢复。")
         if mode == "cancel":
-            db.put("queued", None)
+            db.put("manual_queue", None)
             return {"ok": True}
         if (
             mode not in ("preview", "check", "apply")
             or mode == "apply"
-            and not db.get("preview")
+            and not db.get("checked_scope")
         ):
             raise Stop("请先完成预览。")
-        db.put("queued", mode)
+        db.put("manual_queue", mode)
         return {"ok": True}
     if action in ("ignore", "choose", "reset"):
         r = db.get("file:" + cid(p.get("id")))
@@ -549,6 +596,20 @@ def action_call(action, p, params, db):
             "new": output(name, h, item) if item else "",
             "tmdb": item["id"] if item else "",
         }
+    if action == "resolve":
+        folder = cid(p.get("id"))
+        data = api.call(
+            "directory-selector/resolve", {"provider": "115", "folder_id": folder}
+        )
+        info = data.get("folder", data)
+        actual = info.get("folder_id") or info.get("cid") or info.get("id")
+        if actual is not None and str(actual) != folder:
+            raise Stop("返回的文件夹与选择不符。")
+        for field in ("path", "full_path", "folder_path", "name", "folder_name"):
+            value = info.get(field)
+            if isinstance(value, str) and value.strip():
+                return {"name": value.strip()[:512]}
+        return {"name": ""}
     if action == "detect":
         return directories(api.call("env"))
     if action == "folders":

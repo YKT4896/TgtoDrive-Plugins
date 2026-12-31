@@ -74,6 +74,7 @@ class Rescue(unittest.TestCase):
         self.start(patch.object(plugin, "Drive", return_value=self.drive))
         self.start(patch.object(TTD, "call", side_effect=self.request))
         self.start(patch("time.sleep"))
+        self.action("save", in_place=False)
 
     def start(self, p):
         self.addCleanup(p.stop)
@@ -190,6 +191,52 @@ class Rescue(unittest.TestCase):
         self.assertEqual(self.execute("apply")["已原地改名"], 2)
         self.assertEqual(self.drive.writes, ["fs_rename", "fs_rename"])
 
+    def test_old_queue_is_inert(self):
+        db = plugin.Store(self.ctx)
+        db.put("cfg", {"auto": True, "source": "11", "target": "22"})
+        db.put("queued", "apply")
+        db.put("preview", ["old"])
+        db.close()
+        self.assertIn("状态", plugin.run(self.params, self.ctx))
+        state = self.action("state")
+        self.assertTrue(state["config"]["in_place"])
+        self.assertFalse(state["config"]["auto"])
+        self.assertFalse(state["queued"])
+        self.assertFalse(state["ready"])
+        self.assertEqual(self.calls, [])
+
+    def test_first_run_local(self):
+        db = plugin.Store(self.ctx)
+        db.put("cfg", {})
+        db.close()
+        self.assertTrue(self.action("state")["config"]["in_place"])
+        self.execute("check")
+        self.assertEqual(len(self.action("state")["last"]["examples"]), 2)
+        self.id = 999
+        self.execute("apply")
+        self.assertFalse(self.action("state")["ready"])
+        self.id = 9
+        self.execute("check")
+        self.execute("apply")
+        self.assertEqual(self.drive.writes, ["fs_rename", "fs_rename"])
+        self.assertTrue(self.action("state")["ready"])
+        self.assertFalse(self.action("state")["config"]["auto"])
+        self.action("save", auto=True)
+        self.action("save", in_place=False)
+        self.assertFalse(self.action("state")["ready"])
+        self.assertFalse(self.action("state")["config"]["auto"])
+
+    def test_directory_names(self):
+        with patch.object(
+            TTD, "call", return_value={"path": "/影视/未识别", "cid": "11"}
+        ) as get:
+            self.assertEqual(self.action("resolve", id="11")["name"], "/影视/未识别")
+            get.assert_called_once_with(
+                "directory-selector/resolve", {"provider": "115", "folder_id": "11"}
+            )
+            with self.assertRaises(Stop):
+                self.action("resolve", id="22")
+
     def test_manifest(self):
         m = json.loads(Path("plugin.json").read_text(encoding="utf8"))
         self.assertEqual(m["version"], "0.0.2")
@@ -227,13 +274,17 @@ class Rescue(unittest.TestCase):
     def test_schedule(self):
         self.params.update(trigger=True, subs=False)
         self.execute()
+        with self.assertRaises(Stop):
+            self.action("save", auto=True)
+        self.execute("apply")
+        self.drive.data.extend([file("90", "03.mkv"), file("91", "04.mkv")])
         self.action("save", auto=True)
         n = len(self.calls)
         self.assertIn("状态", plugin.run(self.params, self.ctx))
         self.assertEqual(len(self.calls), n)
         with patch("time.time", return_value=time.time() + 21600):
             self.assertEqual(plugin.run(self.params, self.ctx)["已回送"], 2)
-        self.assertEqual(self.calls.count("organize-history/run"), 1)
+        self.assertEqual(self.calls.count("organize-history/run"), 2)
         self.assertEqual(self.drive.data[2]["parent"], "33")
 
     def test_empty(self):
