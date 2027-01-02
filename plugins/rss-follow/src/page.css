@@ -38,3 +38,6 @@
 .zf-folder-list li{padding:12px;border:1px solid rgba(128,128,128,.3);border-radius:10px;margin:6px 0;cursor:pointer;font-size:16px}
 .zf-empty{padding:36px;text-align:center;opacity:.75;font-size:17px}
 @media (max-width:640px){.zf{padding:8px}.zf-cards{grid-template-columns:1fr}.zf-head-btns .zf-btn{flex:1}}
+.zf-hint{font-size:14px;opacity:.8;margin:6px 0}
+.zf-site{border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;margin:10px 0;display:flex;flex-direction:column;gap:8px}
+.zf-site-main{word-break:break-all}

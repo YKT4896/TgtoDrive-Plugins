@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.3.2",
-      "description": "订阅番剧：RSS（蜜柑）与番剧资源站双来源，卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
+      "version": "0.3.3",
+      "description": "订阅番剧：蜜柑与番剧资源站双来源（顶部「资源站设置」可加站、批量导入），卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.2/mikan-rss-v0.3.2.zip",
-      "sha256": "943682a5a34ecee444859039e2e6f7d987ab6c93755b0a6b67521a1d498342fb",
-      "size": 20304,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.3/mikan-rss-v0.3.3.zip",
+      "sha256": "6db1ba0a861a640a348ca0c6bfb586bd682fd17d9615f725e825886b96f61f8d",
+      "size": 23651,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.3.2：插件改名为「自动追番」（id 不变，数据保留）；修复页面加载失败（TTD.action 不存在，改用官方 TTD.call 桥接），并全接口审计修复转存来源、超时与删除确认等问题。"
+      "notice": "0.3.3：新增顶部「资源站设置」入口——内置蜜柑计划可开关，可添加/编辑/删除自定义资源站（地址模板 {keyword} 代表番名），支持一行一个批量导入（名称|地址或纯地址，重复自动去重）；检查时已启用资源站自动合并去重选源。"
     }
   ]
 }

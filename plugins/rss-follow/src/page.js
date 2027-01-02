@@ -4,6 +4,7 @@ const $ = (s) => root.querySelector(s);
 const byId = (id) => root.querySelector("#" + id);
 let DATA = null;
 let pendingDelete = "";
+let pendingSiteDelete = "";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 async function call(action, payload) {
@@ -176,8 +177,9 @@ function subForm(sub) {
     <div class="zf-field"><label>第几季</label><input id="f-season" type="number" min="1" value="${s.season || 1}"></div>
     <div class="zf-field"><label>总集数（不知道填 0）</label><input id="f-total" type="number" min="0" value="${s.total_eps || 0}"></div>
   </div>
-  <div class="zf-field"><label>资源来源 RSS 地址（蜜柑/资源站）</label>
-    <input id="f-feed" value="${esc(s.feed_url || "")}" placeholder="https://mikanani.me/RSS/Search?searchstr=番名"></div>
+  <div class="zf-field"><label>这部番自己的 RSS 地址（可留空）</label>
+    <input id="f-feed" value="${esc(s.feed_url || "")}" placeholder="搜番订阅会自动填好；手动订阅可填资源站的 RSS">
+    <p class="zf-hint">来源有三种：上面搜番（蜜柑）自动填、这里手动填 RSS、顶部「资源站设置」里启用的资源站检查时自动一起查，不用每部番重复填。</p></div>
   <div class="zf-field"><label>搜索关键词（留空用番剧名）</label><input id="f-keyword" value="${esc(s.keyword || "")}"></div>
   ${storageFields("f", s.storage)}
   <div class="zf-row"><button class="zf-btn zf-primary" id="f-save">保存</button></div>`;
@@ -194,6 +196,7 @@ function readSubForm() {
 }
 function openAdd() {
   openModal("添加番剧", `
+    <p class="zf-hint">三种来源都会查：搜番（蜜柑）、手动填的 RSS、以及「资源站设置」里已启用的资源站。</p>
     <div class="zf-field"><label>先搜一下（蜜柑）</label>
       <div class="zf-row"><input id="s-keyword" placeholder="输入番剧名"><button class="zf-btn" id="s-go">搜索</button></div>
       <div id="s-results"></div></div>
@@ -257,6 +260,88 @@ async function openStorage() {
     catch (e) { notice("重试失败：" + (e.message || e)); }
   };
 }
+function openSites() {
+  const sites = (DATA && DATA.sites) || [];
+  openModal("资源站设置", `
+    <p class="zf-hint">检查每部番时，已启用的资源站都会一起查，合并去重后选最好的源。地址模板里写 <b>{keyword}</b> 代表番名，检查时自动替换；不写就当固定 RSS 源。</p>
+    <div id="site-list">${sites.map((x) => `
+      <div class="zf-site">
+        <div class="zf-site-main">
+          <b>${esc(x.name)}</b>${x.builtin ? ' <span class="zf-tag">内置</span>' : ""}
+          <span class="zf-tag ${x.enabled ? "zf-tag-ok" : ""}">${x.enabled ? "已启用" : "已停用"}</span>
+          <div class="zf-storage">${esc(x.template)}</div>
+        </div>
+        <div class="zf-row">
+          <button class="zf-btn" data-site-toggle="${esc(x.id)}">${x.enabled ? "停用" : "启用"}</button>
+          ${x.builtin ? "" : `<button class="zf-btn" data-site-edit="${esc(x.id)}">编辑</button>
+          <button class="zf-btn" data-site-del="${esc(x.id)}">删除</button>`}
+        </div>
+      </div>`).join("")}</div>
+    <hr>
+    <h3 id="site-form-title">添加资源站</h3>
+    <div class="zf-field"><label>名称</label><input id="site-name" placeholder="例如：动漫花园"></div>
+    <div class="zf-field"><label>RSS 地址模板</label>
+      <input id="site-template" placeholder="https://example.org/rss?search={keyword}">
+      <p class="zf-hint">{keyword} 会换成番名；没有 {keyword} 就每次都查这个固定地址。</p></div>
+    <div class="zf-row"><button class="zf-btn zf-primary" id="site-save">添加</button></div>
+    <hr>
+    <h3>批量导入（一行一个）</h3>
+    <div class="zf-field"><label>粘贴多个资源站，一口气导入</label>
+      <textarea id="site-import" rows="6" placeholder="动漫花园|https://example.org/rss?search={keyword}&#10;https://another.example/feed.xml"></textarea>
+      <p class="zf-hint">一行一个：可以写「名称|地址模板」，也可以只写地址（自动用域名当名称）。空行跳过，重复地址自动去重。</p></div>
+    <div class="zf-row"><button class="zf-btn zf-primary" id="site-import-go">批量导入</button></div>`);
+  let editingId = "";
+  const rerender = (data, msg) => { render(data); openSites(); if (msg) notice(msg); };
+  root.querySelectorAll("button[data-site-toggle]").forEach((b) => {
+    b.onclick = async () => {
+      try { rerender(await call("site_toggle", {id: b.dataset.siteToggle})); }
+      catch (e) { notice("操作失败：" + (e.message || e)); }
+    };
+  });
+  root.querySelectorAll("button[data-site-edit]").forEach((b) => {
+    b.onclick = () => {
+      const x = sites.find((v) => v.id === b.dataset.siteEdit);
+      if (!x) return;
+      editingId = x.id;
+      $("#site-name").value = x.name;
+      $("#site-template").value = x.template;
+      $("#site-form-title").textContent = "编辑资源站";
+      $("#site-save").textContent = "保存修改";
+    };
+  });
+  root.querySelectorAll("button[data-site-del]").forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.siteDel;
+      if (pendingSiteDelete !== id) {
+        pendingSiteDelete = id;
+        notice("再点一次「删除」确认删掉这个资源站，订阅和网盘文件不受影响。");
+        return;
+      }
+      pendingSiteDelete = "";
+      try { rerender(await call("site_delete", {id}), "资源站已删除"); }
+      catch (e) { notice("删除失败：" + (e.message || e)); }
+    };
+  });
+  $("#site-save").onclick = async () => {
+    const payload = {name: $("#site-name").value.trim(), template: $("#site-template").value.trim()};
+    try {
+      const data = editingId
+        ? await call("site_edit", {id: editingId, ...payload})
+        : await call("site_add", payload);
+      rerender(data, editingId ? "资源站已保存" : "资源站已添加，检查时会自动一起查");
+    } catch (e) { notice("保存失败：" + (e.message || e)); }
+  };
+  $("#site-import-go").onclick = async () => {
+    const text = $("#site-import").value;
+    if (!text.trim()) { notice("先粘贴资源站，一行一个"); return; }
+    try {
+      const data = await call("site_import", {text});
+      const r = data.import_result || {};
+      rerender(data, `批量导入完成：新增 ${r.added || 0} 个，跳过 ${r.skipped || 0} 个（重复或格式不对）`);
+    } catch (e) { notice("导入失败：" + (e.message || e)); }
+  };
+}
+$("#btn-sites").onclick = openSites;
 $("#btn-add").onclick = openAdd;
 $("#btn-storage").onclick = openStorage;
 $("#btn-check").onclick = async () => {

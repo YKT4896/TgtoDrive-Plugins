@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.3.2 —— TgtoDrive 插件。
+"""自动追番 0.3.3 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -24,6 +24,8 @@ PROVIDER_LABELS = {"115": "115", "guangya": "光鸭", "123": "123"}
 FINISH_BUFFER_HOURS = 24
 MAX_TIMELINE = 300
 MAX_RETRIES = 5
+MIKAN_SITE_ID = "mikan"
+MIKAN_TEMPLATE = "https://mikanani.me/RSS/Search?searchstr={keyword}"
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -116,6 +118,8 @@ def default_state():
     return {
         "version": 3,
         "subscriptions": [],
+        "sites": [],
+        "mikan_enabled": True,
         "global_storage": {"provider": "115", "folder_id": "", "folder_path": ""},
         "seen_links": [],
         "jobs": [],
@@ -132,6 +136,8 @@ def _migrate_legacy(raw):
         return state
     if raw.get("version") == 3 and isinstance(raw.get("subscriptions"), list):
         state.update({k: raw[k] for k in state if k in raw})
+        state["sites"] = normalize_sites(state.get("sites"))
+        state["mikan_enabled"] = bool(state.get("mikan_enabled", True))
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -183,6 +189,82 @@ def save_state(state, context):
 def add_event(state, kind, text, sub_id=""):
     state["timeline"].insert(0, {"ts": _now(), "kind": kind, "text": _clean_text(text, 300), "sub_id": sub_id})
     del state["timeline"][MAX_TIMELINE:]
+
+
+# ---------------------------------------------------------------- 资源站
+
+def normalize_sites(raw):
+    sites = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        name = _clean_text(item.get("name"), 60)
+        template = _clean_text(item.get("template") or item.get("url") or "", 1000)
+        if not name or not template:
+            continue
+        sites.append({
+            "id": str(item.get("id") or _uid("site")),
+            "name": name,
+            "template": template,
+            "enabled": bool(item.get("enabled", True)),
+            "builtin": False,
+        })
+    return sites
+
+
+def sites_view(state):
+    """内置蜜柑预设 + 用户自定义资源站。"""
+    builtin = {"id": MIKAN_SITE_ID, "name": "蜜柑计划", "template": MIKAN_TEMPLATE,
+               "enabled": bool(state.get("mikan_enabled", True)), "builtin": True}
+    return [builtin] + normalize_sites(state.get("sites"))
+
+
+def new_site(data):
+    name = _clean_text((data or {}).get("name"), 60)
+    template = _clean_text((data or {}).get("template"), 1000)
+    if not name:
+        raise ValueError("请填写资源站名称")
+    if not template.lower().startswith(("http://", "https://")):
+        raise ValueError("RSS 地址模板要以 http:// 或 https:// 开头")
+    return {"id": _uid("site"), "name": name, "template": template,
+            "enabled": bool((data or {}).get("enabled", True)), "builtin": False}
+
+
+def parse_site_lines(text, existing_templates=()):
+    """批量导入解析：一行一个资源站，「名称|地址模板」或只写地址。
+
+    只写地址时用域名当名称；空行跳过；与已有/本次重复的地址去重。
+    返回 (新站点列表, 跳过数量)。
+    """
+    seen = {str(t).strip() for t in existing_templates}
+    sites, skipped = [], 0
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "|" in line:
+            name, _, template = line.partition("|")
+            name, template = name.strip(), template.strip()
+        else:
+            name, template = "", line
+        if not template.lower().startswith(("http://", "https://")):
+            skipped += 1
+            continue
+        if template in seen:
+            skipped += 1
+            continue
+        seen.add(template)
+        if not name:
+            name = urllib.parse.urlparse(template).netloc or "资源站"
+        sites.append({"id": _uid("site"), "name": _clean_text(name, 60),
+                      "template": _clean_text(template, 1000),
+                      "enabled": True, "builtin": False})
+    return sites, skipped
+
+
+def site_url(site, keyword):
+    """模板里的 {keyword} 换成番名（URL 编码）；没有占位符就是固定 RSS 源。"""
+    return site["template"].replace("{keyword}", urllib.parse.quote(str(keyword or "")))
 
 
 # ---------------------------------------------------------------- 订阅模型
@@ -563,29 +645,49 @@ def submit_transfer(params, title, link, storage):
 
 # ---------------------------------------------------------------- 检查引擎
 
-def fetch_items(sub, params, fetcher=None):
-    """拉这部番的资源列表：订阅自己的 RSS/资源站 + 全局附加 RSS。"""
+def fetch_items(sub, params, fetcher=None, sites=None):
+    """拉这部番的资源列表：自己的 RSS + 已启用资源站 + 设置里的附加 RSS。
+
+    串行逐个查（单请求超时由 http_get 的 10 秒上限保证）；某个站失败
+    只记错误、不影响其他源。结果按链接/标题去重合并。
+    """
     fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or "")))
-    urls = []
+    keyword = sub.get("keyword") or sub["title"]
+    sources = []  # (来源名, url)
     if sub.get("feed_url"):
-        urls.append(sub["feed_url"])
+        sources.append(("这部番的 RSS", sub["feed_url"]))
+    for site in sites or []:
+        if site.get("enabled", True):
+            sources.append((f"资源站「{site['name']}」", site_url(site, keyword)))
     for line in str(params.get("feeds") or "").splitlines():
         line = line.strip()
         if line:
-            urls.append(line.replace("{keyword}", urllib.parse.quote(sub.get("keyword") or sub["title"])))
-    items, errors = [], []
-    for url in urls:
+            sources.append(("附加 RSS", line.replace("{keyword}", urllib.parse.quote(keyword))))
+    items, errors, seen_urls, seen_items = [], [], set(), set()
+    for label, url in sources:
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
         try:
-            items.extend(parse_feed(fetcher(url)))
+            found = parse_feed(fetcher(url))
         except Exception as exc:
-            errors.append(f"{url[:60]}：{exc}")
+            errors.append(f"{label}读取失败：{_clean_text(exc, 120)}")
+            continue
+        for item in found:
+            key = link_hash(item["links"][0]) if item.get("links") else normalize_title(item["title"])
+            if key in seen_items:
+                continue
+            seen_items.add(key)
+            items.append(item)
     return items, errors
 
 
 def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False):
     """检查一部番：找新集/缺集 -> 去重 -> 转存（或只报告）。返回本轮摘要。"""
     submitter = submitter or submit_transfer
-    items, errors = fetch_items(sub, params, fetcher)
+    items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state))
+    for err in errors:
+        add_event(state, "error", f"《{sub['title']}》{err}", sub["id"])
     candidates = pick_candidates(sub, items, params)
     wanted = wanted_episodes(sub, candidates, params)
     storage = resolve_storage(state, sub, params)
@@ -724,6 +826,7 @@ def dashboard(state, params):
         "version": VERSION,
         "subscriptions": subs,
         "global_storage": state.get("global_storage") or {},
+        "sites": sites_view(state),
         "providers": [{"id": p, "label": PROVIDER_LABELS[p]} for p in PROVIDERS],
         "timeline": state.get("timeline", [])[:50],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
@@ -824,6 +927,68 @@ def handle_page_action(action, payload, context):
         result = run_retries(state, params, force=True)
         save_state(state, context)
         return {**dashboard(state, params), "retries": result}
+    if action == "site_add":
+        site = new_site(payload)
+        if any(normalize_title(x["name"]) == normalize_title(site["name"])
+               for x in sites_view(state)):
+            raise ValueError("已经有同名的资源站了")
+        state["sites"] = normalize_sites(state.get("sites")) + [site]
+        add_event(state, "site", f"已添加资源站「{site['name']}」")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "site_edit":
+        site_id = str(payload.get("id") or "")
+        if site_id == MIKAN_SITE_ID:
+            raise ValueError("蜜柑计划是内置资源站，只能启用/停用")
+        sites = normalize_sites(state.get("sites"))
+        target = next((x for x in sites if x["id"] == site_id), None)
+        if not target:
+            raise ValueError("没找到这个资源站，可能已被删除")
+        updated = new_site(payload)
+        updated["id"] = site_id
+        updated["enabled"] = target["enabled"]
+        sites[sites.index(target)] = updated
+        state["sites"] = sites
+        add_event(state, "site", f"已更新资源站「{updated['name']}」")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "site_delete":
+        site_id = str(payload.get("id") or "")
+        if site_id == MIKAN_SITE_ID:
+            raise ValueError("蜜柑计划是内置资源站，不能删除，可以停用")
+        sites = normalize_sites(state.get("sites"))
+        target = next((x for x in sites if x["id"] == site_id), None)
+        if not target:
+            raise ValueError("没找到这个资源站，可能已被删除")
+        state["sites"] = [x for x in sites if x["id"] != site_id]
+        add_event(state, "site", f"已删除资源站「{target['name']}」")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "site_toggle":
+        site_id = str(payload.get("id") or "")
+        if site_id == MIKAN_SITE_ID:
+            state["mikan_enabled"] = not bool(state.get("mikan_enabled", True))
+            add_event(state, "site", f"蜜柑计划已{'启用' if state['mikan_enabled'] else '停用'}")
+        else:
+            sites = normalize_sites(state.get("sites"))
+            target = next((x for x in sites if x["id"] == site_id), None)
+            if not target:
+                raise ValueError("没找到这个资源站，可能已被删除")
+            target["enabled"] = not target["enabled"]
+            state["sites"] = sites
+            add_event(state, "site", f"资源站「{target['name']}」已{'启用' if target['enabled'] else '停用'}")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "site_import":
+        existing = [x["template"] for x in sites_view(state)]
+        new_sites, skipped = parse_site_lines(payload.get("text", ""), existing)
+        if not new_sites and not skipped:
+            raise ValueError("请粘贴资源站，一行一个")
+        state["sites"] = normalize_sites(state.get("sites")) + new_sites
+        add_event(state, "site", f"批量导入资源站 {len(new_sites)} 个，跳过 {skipped} 个（重复或格式不对）")
+        save_state(state, context)
+        return {**dashboard(state, params),
+                "import_result": {"added": len(new_sites), "skipped": skipped}}
     if action == "settings_view":
         safe = {k: v for k, v in params.items() if k != "token"}
         safe["token_set"] = bool(str(params.get("token") or "").strip())
@@ -852,7 +1017,7 @@ def search_resources(query, params, context):
     for sub in state["subscriptions"]:
         if keyword and not title_matches(sub, keyword) and normalize_title(keyword) not in normalize_title(sub["title"]):
             continue
-        found, _errors = fetch_items(sub, params)
+        found, _errors = fetch_items(sub, params, sites=sites_view(state))
         for item in found[:20]:
             for link in item["links"][:1]:
                 kind = link_kind(link)

@@ -1,6 +1,6 @@
 {
   "author": "一颗糖",
-  "description": "订阅番剧：RSS（蜜柑）与番剧资源站双来源，卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
+  "description": "订阅番剧：蜜柑与番剧资源站双来源（顶部「资源站设置」可加站、批量导入），卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
   "entry": "plugin.py",
   "heartbeat": {
     "cron": "*/5 * * * *"
@@ -154,8 +154,8 @@
     },
     {
       "default": "",
-      "help": "选填。每行一个 RSS/Atom 地址，作为番剧资源站的补充来源。",
-      "label": "附加 RSS 地址",
+      "help": "选填。每行一个 RSS/Atom 地址，检查时一起查。更方便的管法：侧栏「自动追番」顶部「资源站设置」，可添加/开关/批量导入。这里已填的继续生效。",
+      "label": "附加 RSS 地址（也可在侧栏「资源站设置」里管）",
       "name": "feeds",
       "type": "textarea"
     },
@@ -200,6 +200,11 @@
       "storage_set_global",
       "storage_verify",
       "retry_failed",
+      "site_add",
+      "site_edit",
+      "site_delete",
+      "site_toggle",
+      "site_import",
       "settings_view"
     ],
     "icon": "📺",
@@ -309,5 +314,5 @@
     ],
     "width": "wide"
   },
-  "version": "0.3.2"
+  "version": "0.3.3"
 }
