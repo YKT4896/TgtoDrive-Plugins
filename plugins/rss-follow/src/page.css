@@ -143,3 +143,15 @@
 .zf-rec-detail summary{cursor:pointer}
 .zf-card-body{cursor:pointer}
 .zf-card-btns{grid-template-columns:1.4fr 1fr 44px}
+.zf-pipe-line{font-size:14px;font-weight:600;opacity:.92;display:flex;gap:6px;align-items:center;overflow-wrap:anywhere}
+.zf-log-sub{min-height:40px;border-radius:999px;padding:7px 12px;font-size:15px;max-width:220px}
+.zf-log-day{margin:18px 0}
+.zf-log-day h2{font-size:18px;margin:0 0 8px}
+.zf-log-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid rgba(128,128,128,.28);border-radius:13px;margin:8px 0}
+.zf-log-row time{opacity:.65;font-size:13px;white-space:nowrap;padding-top:2px}
+.zf-log-kind{flex:none;font-size:12px;font-weight:700;border-radius:999px;padding:3px 9px;background:rgba(37,99,235,.16);color:#2563eb}
+.zf-kind-transfer{background:rgba(22,163,74,.16);color:#16a34a}
+.zf-kind-error{background:rgba(220,38,38,.15);color:#dc2626}
+.zf-log-text{font-size:15px;line-height:1.5;overflow-wrap:anywhere;min-width:0}
+.zf-log-sub-name{display:block;opacity:.65;font-size:13px;margin-top:2px}
+@media (max-width:640px){.zf-log-row{gap:7px;padding:9px}.zf-log-sub{max-width:150px}.zf-hero-btns{flex-wrap:wrap}}

@@ -65,8 +65,16 @@ function render(data) {
   const st = data.stats || {};
   $("#summary").textContent =
     `共 ${st.total || 0} 部 · 追更中 ${st.active || 0} 部` +
-    (st.gaps ? ` · 缺 ${st.gaps} 集` : "") +
-    (st.transferring ? ` · 转存中 ${st.transferring} 集` : "");
+    (st.gaps ? ` · 缺 ${st.gaps} 集` : "");
+  const pipe = $("#pipeline");
+  if (pipe) {
+    const bits = [];
+    bits.push(st.searching ? `查找：${st.searching} 部正在查` : "查找：空闲");
+    bits.push(st.transfer_queued
+      ? `转存：还剩 ${st.transfer_queued} 集，${st.transfer_eta || ""}`
+      : "转存：没有排队的");
+    pipe.textContent = bits.join(" · ") + "（两件事同时进行，互不等待）";
+  }
   const cards = $("#cards");
   const filter = DATA._subFilter || "all";
   const kw = (DATA._subKw || "").trim();
@@ -92,7 +100,7 @@ function render(data) {
         ? `<input id="sub-search" placeholder="搜我追的番" value="${esc(kw)}"><button class="zf-btn zf-search-toggle" id="sub-search-close" aria-label="关闭搜索">✕</button>`
         : `<button class="zf-btn zf-search-toggle" id="sub-search-open" aria-label="搜索我追的番">🔍</button>`);
     bar.querySelectorAll("button[data-filter]").forEach((b) => {
-      b.onclick = () => { DATA._subFilter = b.dataset.filter; DATA._batch = {}; render(DATA); };
+      b.onclick = () => { DATA._subFilter = b.dataset.filter; DATA._batch = {}; DATA._cardLimit = 24; render(DATA); };
     });
     const open = bar.querySelector("#sub-search-open");
     if (open) open.onclick = () => { DATA._searchOpen = true; render(DATA); const n = $("#sub-search"); if (n) n.focus(); };
@@ -135,7 +143,9 @@ function render(data) {
     cards.innerHTML = `<div class="zf-empty">这个分类里还没有番。</div>`;
   } else {
     const checking = DATA._checking || {};
-    cards.innerHTML = visible.map((s) => {
+    const pageSize = 24;  // 很多追番也不卡：先显示24张，点加载更多
+    const shown = visible.slice(0, DATA._cardLimit || pageSize);
+    cards.innerHTML = shown.map((s) => {
       const p = s.progress || {};
       const owned = (p.owned || []).length;
       const transferring = (p.transferring || []).length;
@@ -152,8 +162,8 @@ function render(data) {
           <h3>${esc(s.title)}${s.year ? ` <span class="zf-year">${esc(s.year)}</span>` : ""}</h3>
           <div class="zf-line zf-card-line">${esc(s.card_line || "")}</div>
           ${p.total ? `<div class="zf-progress"><i style="width:${pct}%"></i></div>` : ""}
-          ${isChecking ? `<div class="zf-check-step"><span class="zf-spin"></span>${esc(step)}
-            <div class="zf-progress zf-check-bar"><i style="width:${s.check_pct || 8}%"></i></div></div>` : ""}
+          <div class="zf-line zf-pipe-line">${isChecking ? '<span class="zf-spin"></span>' : ""}${esc(s.search_line || ("查找：" + (step || "空闲")))}</div>
+          <div class="zf-line zf-pipe-line">${esc(s.transfer_line || "转存：没有要转的")}</div>
           ${s.cooldown_text && !isChecking ? `<div class="zf-line">${esc(s.cooldown_text)}</div>` : ""}
           ${s.inventory_note ? `<div class="zf-line">${esc(s.inventory_note)}</div>` : ""}
           ${s.user_error ? `<div class="zf-error">${esc(s.user_error)}</div>` : ""}
@@ -165,6 +175,14 @@ function render(data) {
         </div>
       </article>`;
     }).join("");
+  }
+  const moreEl = $("#cards-more");
+  if (moreEl) {
+    const limit = DATA._cardLimit || 24;
+    moreEl.innerHTML = visible.length > limit
+      ? `<div class="zf-row" style="justify-content:center"><button class="zf-btn zf-big" id="cards-more-btn">加载更多（还有 ${visible.length - limit} 部）</button></div>` : "";
+    const mb = $("#cards-more-btn");
+    if (mb) mb.onclick = () => { DATA._cardLimit = limit + 24; render(DATA); };
   }
   cards.querySelectorAll("button[data-act]").forEach((b) => {
     b.onclick = () => cardAction(b.dataset.act, b.dataset.id);
@@ -201,9 +219,8 @@ function render(data) {
         mb.onclick = () => {
           menu.remove();
           if (mb.dataset.m === "records") {
-            DATA._recScope = sub.id; render(DATA);
-            const panel = $("#records-panel");
-            if (panel) panel.scrollIntoView({behavior: "smooth", block: "start"});
+            DATA._recScope = sub.id; DATA._logLimit = 50;
+            showView("log"); render(DATA);
           } else cardAction(mb.dataset.m, sub.id);
         };
       });
@@ -228,7 +245,8 @@ function openDetail(id) {
       ${s.next_ep_text ? `<div class="zf-line">${esc(s.next_ep_text)}</div>` : ""}
       ${s.inventory_note ? `<div class="zf-line">${esc(s.inventory_note)}</div>` : ""}
       ${s.user_error ? `<div class="zf-error">${esc(s.user_error)}</div>` : ""}
-      ${isChecking ? `<div class="zf-check-step"><span class="zf-spin"></span>${esc(s.check_step || "排队中，马上开始…")}</div>` : ""}
+      <div class="zf-line zf-pipe-line">${esc(s.search_line || "")}</div>
+      <div class="zf-line zf-pipe-line">${esc(s.transfer_line || "")}</div>
       </div></div>
     <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="detail-check" ${isChecking ? "disabled" : ""}>${isChecking ? "检查中…" : "立即检查这部"}</button></div>
     <h3>最近记录</h3>
@@ -237,59 +255,66 @@ function openDetail(id) {
   if (btn) btn.onclick = () => { closeModal(); cardAction("check", id); };
 }
 function renderRecords(data) {
+  // 追更记录单开一页：按天分组、一句话一条、类型+按番筛选、分页不卡
   const tlFilter = DATA._tlFilter || "all";
   const scope = DATA._recScope || "";
-  const scopeSub = scope ? (data.subscriptions || []).find((s) => s.id === scope) : null;
-  const scopeEl = $("#records-scope");
-  if (scopeEl) scopeEl.innerHTML = scopeSub
-    ? `只看《${esc(scopeSub.title)}》 <button class="zf-btn" id="rec-clear" style="min-height:36px;padding:5px 12px">看全部</button>` : "";
-  const clear = $("#rec-clear");
-  if (clear) clear.onclick = () => { DATA._recScope = ""; render(DATA); };
+  const kindOf = (e) => e.kind === "transfer" ? "transfer"
+    : e.kind === "error" ? "error" : "check";
+  const kindLabel = {transfer: "转存", check: "查找", error: "出错"};
   let rows = (data.timeline || []).filter((e) => !scope || e.sub_id === scope);
-  rows = rows.filter((e) =>
-    tlFilter === "all" || (tlFilter === "transfer" ? e.kind === "transfer" : e.kind !== "transfer"));
+  rows = rows.filter((e) => tlFilter === "all" || kindOf(e) === tlFilter);
+  const subsWithLog = [...new Set((data.timeline || []).map((e) => e.sub_id).filter(Boolean))]
+    .map((id) => (data.subscriptions || []).find((s) => s.id === id)).filter(Boolean);
+  const filtersEl = $("#log-filters");
+  if (filtersEl) {
+    filtersEl.innerHTML =
+      `<div class="zf-tl-filters">${[["all", "全部"], ["transfer", "转存"], ["check", "查找"], ["error", "出错"]]
+        .map(([k, label]) => `<button class="zf-btn ${tlFilter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}
+      <select id="log-sub" class="zf-log-sub" aria-label="按番筛选">
+        <option value="">全部番剧</option>
+        ${subsWithLog.map((s) => `<option value="${s.id}" ${scope === s.id ? "selected" : ""}>${esc(s.title)}</option>`).join("")}
+      </select></div>`;
+    filtersEl.querySelectorAll("button[data-tl]").forEach((b) => {
+      b.onclick = () => { DATA._tlFilter = b.dataset.tl; DATA._logLimit = 50; render(DATA); };
+    });
+    const sel = $("#log-sub");
+    if (sel) sel.onchange = () => { DATA._recScope = sel.value; DATA._logLimit = 50; render(DATA); };
+  }
+  const limit = DATA._logLimit || 50;
+  const shown = rows.slice(0, limit);
   const groups = [];
-  const byKey = {};
-  rows.forEach((e) => {
-    const day = new Date(e.ts * 1000).toLocaleDateString("zh-CN");
-    const sub = (data.subscriptions || []).find((s) => s.id === e.sub_id);
-    const title = sub ? sub.title : "全部订阅";
-    const key = title + "|" + day;
-    if (!byKey[key]) { byKey[key] = {title, day, items: []}; groups.push(byKey[key]); }
-    byKey[key].items.push(e);
+  const byDay = {};
+  shown.forEach((e) => {
+    const d = new Date(e.ts * 1000);
+    const today = new Date(); const yest = new Date(Date.now() - 86400000);
+    const same = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const day = same(d, today) ? "今天" : same(d, yest) ? "昨天"
+      : d.toLocaleDateString("zh-CN", {month: "long", day: "numeric", weekday: "short"});
+    if (!byDay[day]) { byDay[day] = {day, items: []}; groups.push(byDay[day]); }
+    byDay[day].items.push(e);
   });
-  const expanded = DATA._recOpen || {};
-  $("#timeline").innerHTML =
-    `<div class="zf-tl-filters">${[["all", "全部"], ["transfer", "已转存"], ["attention", "需关注"]]
-      .map(([k, label]) => `<button class="zf-btn ${tlFilter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}</div>`
-    + (groups.map((g, gi) => {
-        const transfers = g.items.filter((e) => e.kind === "transfer").length;
-        const errors = g.items.filter((e) => e.kind === "error").length;
-        const sum = [transfers ? `转存 ${transfers} 条` : "", errors ? `出错 ${errors} 条` : "",
-          !transfers && !errors ? "没转存（原因看下面）" : ""].filter(Boolean).join(" · ");
-        const open = expanded[gi] !== false && gi === 0 ? true : !!expanded[gi];
-        return `<div class="zf-rec">
-          <div class="zf-rec-head" data-rec="${gi}"><b>${esc(g.title)}</b><time>${esc(g.day)}</time>
-            <span class="zf-rec-sum">${esc(sum)}</span><span>${open ? "▾" : "▸"}</span></div>
-          ${open ? `<div class="zf-rec-body">${g.items.map((e) =>
-            `<div><time>${fmtTime(e.ts)}</time>${esc(shortText(e.text))}` +
-            (e.detail || e.text.length > 90
-              ? `<details class="zf-rec-detail"><summary>详情</summary>${esc(e.detail || e.text)}</details>` : "") +
-            `</div>`).join("")}</div>` : ""}
-        </div>`;
-      }).join("") || `<div class="zf-rec">暂无记录</div>`);
-  root.querySelectorAll("button[data-tl]").forEach((b) => {
-    b.onclick = () => { DATA._tlFilter = b.dataset.tl; render(DATA); };
-  });
-  root.querySelectorAll("[data-rec]").forEach((h) => {
-    h.onclick = () => {
-      DATA._recOpen = DATA._recOpen || {};
-      const gi = h.dataset.rec;
-      const cur = DATA._recOpen[gi] !== false && gi === "0" ? true : !!DATA._recOpen[gi];
-      DATA._recOpen[gi] = !cur;
-      render(DATA);
-    };
-  });
+  const tlEl = $("#timeline");
+  if (tlEl) tlEl.innerHTML = groups.map((g) => `
+    <section class="zf-log-day"><h2>${esc(g.day)}</h2>
+      ${g.items.map((e) => {
+        const sub = (data.subscriptions || []).find((s) => s.id === e.sub_id);
+        return `<div class="zf-log-row">
+          <time>${fmtTime(e.ts).split(" ").pop()}</time>
+          <span class="zf-log-kind zf-kind-${kindOf(e)}">${kindLabel[kindOf(e)]}</span>
+          <div class="zf-log-text">${esc(shortText(e.text))}
+            ${sub && !scope ? `<span class="zf-log-sub-name">${esc(sub.title)}</span>` : ""}
+            ${e.detail || e.text.length > 90
+              ? `<details class="zf-rec-detail"><summary>详情</summary>${esc(e.detail || e.text)}</details>` : ""}
+          </div></div>`;
+      }).join("")}
+    </section>`).join("") || `<div class="zf-rec">暂无记录。点「立即追更」后，查找和转存的记录会出现在这里。</div>`;
+  const moreEl = $("#log-more");
+  if (moreEl) {
+    moreEl.innerHTML = rows.length > limit
+      ? `<div class="zf-row" style="justify-content:center"><button class="zf-btn zf-big" id="log-more-btn">加载更多（还有 ${rows.length - limit} 条）</button></div>` : "";
+    const mb = $("#log-more-btn");
+    if (mb) mb.onclick = () => { DATA._logLimit = limit + 50; render(DATA); };
+  }
 }
 let pollTimer = null;
 // 轮询别太勤：TTD 同一插件任务串行，心跳检查占着时页面动作会排队，
@@ -298,9 +323,9 @@ const POLL_MS = 5000; // 检查中 5 秒轮询只读状态（dashboard 不联网
 function maybePoll(data) {
   const task = data && data.check_task;
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-  if (task && task.active) {
+  if ((task && task.active) || (data.stats && data.stats.transfer_queued > 0)) {
     DATA._wasChecking = true;
-    if (task.progress_text) notice(task.progress_text);
+    if (task && task.progress_text) notice(task.progress_text);
     pollTimer = setTimeout(refresh, POLL_MS);
   } else if (DATA && DATA._wasChecking) {
     DATA._wasChecking = false;
@@ -910,6 +935,15 @@ function openSettings() {
   $("#set-rss").onclick = openRss;
   $("#set-calendar").onclick = openCalendar;
 }
+function showView(name) {
+  DATA._view = name;
+  const home = $("#home-view"), log = $("#log-view");
+  if (home) home.hidden = name !== "home";
+  if (log) log.hidden = name !== "log";
+  window.scrollTo(0, 0);
+}
+$("#btn-log").onclick = () => { DATA._recScope = ""; DATA._logLimit = 50; showView("log"); render(DATA); };
+$("#btn-log-back").onclick = () => { showView("home"); render(DATA); };
 $("#btn-settings").onclick = openSettings;
 $("#btn-add").onclick = openAdd;
 $("#btn-check").onclick = async () => {

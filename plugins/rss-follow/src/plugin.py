@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.9 —— TgtoDrive 插件。
+"""自动追番 0.4.13 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.11"
+VERSION = "0.4.13"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -183,6 +183,10 @@ def default_state():
         "cooldown_source": "",
         "pending_fill": 0,
         "check_task": None,
+        "check_queue": [],
+        "transfer_queue": [],
+        "transfer_window": {},
+        "last_transfer_sub": "",
     }
 
 
@@ -245,6 +249,16 @@ def _migrate_legacy(raw):
             state["jobs"] = []
         if not isinstance(state.get("check_task"), dict):
             state["check_task"] = None
+        # 0.4.13 流水线：查找队列与转存队列分开持久化，重启续跑不丢
+        if not isinstance(state.get("check_queue"), list):
+            state["check_queue"] = []
+        state["check_queue"] = [x for x in state["check_queue"] if isinstance(x, str)][:200]
+        if not isinstance(state.get("transfer_queue"), list):
+            state["transfer_queue"] = []
+        state["transfer_queue"] = [x for x in state["transfer_queue"]
+                                   if isinstance(x, dict) and x.get("link")][:1000]
+        if not isinstance(state.get("transfer_window"), dict):
+            state["transfer_window"] = {}
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -519,6 +533,9 @@ def new_subscription(data):
         "last_error": _clean_text(data.get("last_error"), 300),
         "last_check_summary": _clean_text(data.get("last_check_summary"), 500),
         "check_progress": _clean_text(data.get("check_progress"), 200),
+        "search_state": _clean_text(data.get("search_state"), 200),
+        "transfer_done": max(0, int(data.get("transfer_done") or 0)),
+        "transfer_total": max(0, int(data.get("transfer_total") or 0)),
     }
 
 
@@ -572,6 +589,9 @@ def progress_of(sub, state=None):
         inflight = {int(j.get("ep") or 0) for j in state.get("jobs") or []
                     if j.get("sub_id") == sub.get("id") and j.get("status") == "pending"
                     and int(j.get("ep") or 0) > 0}
+        # 0.4.13 转存队列里排队的集也算转存中，不重复找、不算缺集
+        inflight |= {int(j.get("ep") or 0) for j in state.get("transfer_queue") or []
+                     if j.get("sub_id") == sub.get("id") and int(j.get("ep") or 0) > 0}
     transferring = (submitted | inflight) - inventory if known else set()
     owned = inventory if known else submitted
     total = int(sub.get("total_eps") or 0)
@@ -698,9 +718,33 @@ def sub_view(state, sub, params):
     elif sub["id"] in queue:
         ahead = queue.index(sub["id"])
         step = f"排队中，前面还有 {ahead} 部" if ahead else "排队中，马上开始"
+    # 0.4.13 两行分清同时进行：查找一行、转存一行，各跑各的
+    tq = [j for j in state.get("transfer_queue") or [] if j.get("sub_id") == sub["id"]]
+    tq_all = len(state.get("transfer_queue") or [])
+    limits = rate_limits(effective_params(state, params, sub))
+    if step:
+        search_line = "查找：" + step
+    elif sub.get("search_state"):
+        search_line = "查找：" + sub["search_state"]
+    elif checked:
+        search_line = "查找：已找完，等下一轮"
+    else:
+        search_line = "查找：还没查，点「立即检查」"
+    if tq:
+        done_n = int(sub.get("transfer_done") or 0)
+        transfer_line = (f"转存：已转 {done_n} 集，还剩 {len(tq)} 集，"
+                         f"{fill_eta_text(tq_all, limits)}")
+    elif int(sub.get("transfer_total") or 0) and int(sub.get("transfer_done") or 0) >= int(sub.get("transfer_total") or 0):
+        transfer_line = f"转存：{int(sub['transfer_done'])} 集都转完了，整理好就进库"
+    elif prog["transferring"]:
+        transfer_line = f"转存：{len(prog['transferring'])} 集整理中，整理好就进库"
+    else:
+        transfer_line = "转存：没有要转的"
     return {**sub, "progress": prog, "storage_resolved": storage, "status": status,
             "next_ep_text": next_text, "cooldown_text": cooldown_text,
             "card_line": card, "gap_text": ep_ranges(prog["gaps"]),
+            "search_line": search_line, "transfer_line": transfer_line,
+            "transfer_queued": len(tq),
             "inventory_note": _inventory_note(sub, prog),
             "user_error": _user_error(state, sub),
             "check_step": step, "check_pct": pct, "queue_ahead": ahead,
@@ -1155,19 +1199,14 @@ def rate_limits(params):
 
 
 def fill_eta_minutes(remaining, limits):
-    """预计补完分钟数：每批一分钟心跳；超过每轮上限要等续补间隔。"""
+    """预计补完分钟数（0.4.13 流水线）：转存队列每分钟心跳交一批，
+    不再等查找；超过单轮总量上限才加续补等待。"""
     remaining = int(remaining or 0)
     if remaining <= 0:
         return 0
-    per = max(1, limits["per_sub"]); batch = max(1, limits["batch"])
-    rounds = -(-remaining // per)
-    minutes = 0
-    left = remaining
-    for r in range(rounds):
-        take = min(per, left); left -= take
-        minutes += -(-take // batch)
-        if r < rounds - 1:
-            minutes += max(1, round(limits["refill"] / 60))
+    batch = max(1, limits["batch"]); total = max(1, limits["total"])
+    minutes = -(-remaining // batch)
+    minutes += ((remaining - 1) // total) * max(1, round(limits["refill"] / 60))
     return minutes
 
 
@@ -2372,7 +2411,7 @@ def check_diagnostics(sub, items, params, candidates, sources):
 
 
 def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False, budget=None,
-                       prefetched=None):
+                       prefetched=None, enqueue_only=False):
     """检查一部番：找新集/缺集 -> 去重 -> 限速转存 -> 洗版（优先级最低）。
     budget 为全轮共享额度 {left, interval}，防补齐一次提交太多触发风控。"""
     submitter = submitter or submit_transfer
@@ -2423,13 +2462,15 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     queue += [(ep, washes[ep], True) for ep in sorted(washes)]
     storage = resolve_storage(state, sub, params)
     seen = set(state.get("seen_links") or [])
-    done, washed, failed, skipped = [], [], [], []
+    done, washed, failed, skipped, queued_eps = [], [], [], [], []
     remaining = 0
     submitted_here = 0
     cooled = False
     sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
     inflight_eps = {int(j.get("ep") or 0) for j in state.get("jobs") or []
                     if j.get("sub_id") == sub["id"] and j.get("status") == "pending"}
+    inflight_eps |= {int(j.get("ep") or 0) for j in state.get("transfer_queue") or []
+                     if j.get("sub_id") == sub["id"]}
     for idx, (ep, item, is_wash) in enumerate(queue):
         link = item["links"][0]
         digest = link_hash(link)
@@ -2443,6 +2484,16 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             continue
         if dry_run:
             (washed if is_wash else done).append(ep)
+            continue
+        if enqueue_only:
+            # 流水线：找到就入转存队列，查找立刻继续下一部，转存独立推进
+            if _enqueue_transfer(state, sub, ep, item, storage, wash=is_wash):
+                queued_eps.append(ep)
+            else:
+                skipped.append(ep)
+            for more in extra.get(ep, []):
+                if _enqueue_transfer(state, sub, ep, more, storage, wash=is_wash):
+                    queued_eps.append(ep)
             continue
         if submitted_here >= limits["per_sub"] or budget["left"] <= 0:
             remaining += len(queue) - idx
@@ -2560,28 +2611,182 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     sub["check_progress"] = ""
     # 来源换站等内部事只进记录详情，不上卡片吓用户
     sub["last_error"] = "；".join(f"第{f['ep']}集转存失败：{f['error']}" for f in failed)[:300]
-    outcome = (f"找到并转存 {len(done)} 集" if done else "没找到新集")
+    if enqueue_only:
+        outcome = (f"找到 {len(queued_eps)} 集，已排队转存" if queued_eps else "没找到新集")
+    else:
+        outcome = (f"找到并转存 {len(done)} 集" if done else "没找到新集")
     if not done and skipped and not remaining and not failed:
         outcome = "要补的集都已在转存，整理好就进库，不用重复点"
     if washed:
         outcome += f"，换了 {len(washed)} 集更好的版本"
-    if remaining:
+    if remaining and not enqueue_only:
         outcome += f"，还剩 {remaining} 集，{fill_eta_text(remaining, limits)}"
     if failed:
         outcome += f"，{len(failed)} 集没转成，会自动再试"
     if cooled:
         outcome += "，先休息 15 分钟防限流"
     sub["last_check_summary"] = outcome
+    sub["search_state"] = "已找齐" if queued_eps or done else "已找完，没新集"
     add_event(state, "check", f"《{sub['title']}》{outcome}。", sub["id"],
               detail=diagnostics["summary"] + ("；" + "；".join(errors) if errors else ""))
-    if check_finished(sub, params) and not remaining:
+    if check_finished(sub, params) and not remaining and not queued_eps:
         sub["finished"] = True
         sub["enabled"] = False
         add_event(state, "finished", f"《{sub['title']}》已收齐，自动停追", sub["id"])
     return {"sub_id": sub["id"], "title": sub["title"], "found": sorted(candidates),
             "transferred": done, "washed": washed, "remaining": remaining,
+            "queued": queued_eps,
             "failed": failed, "skipped": skipped, "errors": errors,
             "diagnostics": diagnostics, "summary": sub["last_check_summary"]}
+
+
+# ---------------------------------------------------------------- 转存队列（0.4.13 流水线）
+# 参考老版并发模型：老版也不是真并行——心跳每分钟只做一类网络任务
+# （库存/查找/转存/维护轮转），查找时选出的集进 jobs 队列、转存另轮
+# 推进，队列持久化。我们对齐这个思路并交错得更细：单批心跳内
+# 「提交1集→查一个来源→提交1集」交错，查找不等转存、转存不等查找；
+# TTD 同插件任务串行下这是能做到的同时进行，页面两行分别显示。
+
+TRANSFER_QUEUE_MAX = 1000
+
+
+def _enqueue_transfer(state, sub, ep, item, storage, wash=False):
+    """找到一集入转存队列。防重：同链接/同部同集（非洗版）不重复入队。"""
+    link = item["links"][0]
+    digest = link_hash(link)
+    queue = state.setdefault("transfer_queue", [])
+    if len(queue) >= TRANSFER_QUEUE_MAX:
+        return False
+    for j in queue:
+        if link_hash(j.get("link") or "") == digest:
+            return False
+        if not wash and j.get("sub_id") == sub["id"] and int(j.get("ep") or 0) == ep \
+                and not j.get("wash"):
+            return False
+    queue.append({"id": _uid("tq"), "sub_id": sub["id"], "ep": int(ep),
+                  "title": item["title"], "link": link, "storage": storage,
+                  "wash": bool(wash), "range": item.get("_range"),
+                  "old_spec": item.get("_old_spec") or "",
+                  "new_spec": item.get("_new_spec") or "",
+                  "wash_reason": item.get("_wash_reason") or "",
+                  "pick_reason": pick_reason(item), "created_at": _now()})
+    # 本轮转存计数：队列从空到有才重置，已转数不清零免得卡片跳变
+    if int(sub.get("transfer_total") or 0) <= int(sub.get("transfer_done") or 0):
+        sub["transfer_done"] = 0
+        sub["transfer_total"] = 0
+    sub["transfer_total"] = int(sub.get("transfer_total") or 0) + 1
+    state["pending_fill"] = len(queue)
+    return True
+
+
+def _transfer_window(state, limits):
+    """单轮总量封顶：窗口内提交达上限先停，等续补间隔再开新窗口。"""
+    win = state.setdefault("transfer_window", {})
+    now = _now()
+    if not win.get("start") or now - int(win["start"]) >= limits["refill"] \
+            and int(win.get("count") or 0) >= limits["total"]:
+        win.update(start=now, count=0, per_sub={})
+    return win
+
+
+def _pick_transfer(state, limits):
+    """公平轮转：优先没超每部上限、且不是上一部刚交过的番，不饿死后面的。"""
+    queue = state.get("transfer_queue") or []
+    if not queue:
+        return None
+    win = _transfer_window(state, limits)
+    if int(win.get("count") or 0) >= limits["total"]:
+        return None
+    per_sub = win.get("per_sub") or {}
+    eligible = [j for j in queue
+                if int(per_sub.get(j.get("sub_id")) or 0) < limits["per_sub"]]
+    if not eligible:
+        return None
+    last = state.get("last_transfer_sub") or ""
+    # 本轮交得最少的番优先（同数时避开刚交过的），多部轮着交不饿死
+    return min(eligible, key=lambda j: (
+        int(per_sub.get(j.get("sub_id")) or 0),
+        1 if j.get("sub_id") == last else 0,
+        queue.index(j)))
+
+
+def submit_one_transfer(state, params, submitter=None):
+    """从转存队列交一集。返回 True=交了一集（成功或失败都算推进）。"""
+    submitter = submitter or submit_transfer
+    limits = rate_limits(effective_params(state, params))
+    job = _pick_transfer(state, limits)
+    if job is None:
+        return False
+    state["transfer_queue"].remove(job)
+    subs = {s["id"]: s for s in state["subscriptions"]}
+    sub = subs.get(job.get("sub_id"))
+    win = _transfer_window(state, limits)
+    win["count"] = int(win.get("count") or 0) + 1
+    win.setdefault("per_sub", {})[job["sub_id"]] = \
+        int(win["per_sub"].get(job["sub_id"]) or 0) + 1
+    state["last_transfer_sub"] = job["sub_id"]
+    state["pending_fill"] = len(state["transfer_queue"])
+    digest = link_hash(job["link"])
+    ep = int(job.get("ep") or 0)
+    title = job["title"]
+    storage = job.get("storage") or {}
+    seen = set(state.get("seen_links") or [])
+    if digest in seen or ledger_blocks(state, digest):
+        return True  # 已交过，跳过不重复提交
+    ledger_record(state, digest, "submitted", job["sub_id"], ep, title, storage)
+    try:
+        result = submitter(params, title, job["link"], storage)
+    except Exception as exc:
+        if is_already_exists(exc):
+            result = {"submitted_count": 1, "already_exists": True}
+        else:
+            ledger_record(state, digest,
+                          "unknown" if _ambiguous_error(exc) else "failed",
+                          job["sub_id"], ep, title, storage)
+            if sub:
+                _queue_retry(state, sub, ep, {"title": title, "links": [job["link"]]},
+                             storage, str(exc), wash=bool(job.get("wash")))
+                add_event(state, "error",
+                          f"《{sub['title']}》第 {ep} 集转存失败：{friendly_error(exc)}，会自动再试",
+                          sub["id"])
+            if is_rate_limited(exc):
+                state["cooldown_until"] = _now() + 900
+                state["cooldown_source"] = "TTD转存接口"
+                add_event(state, "error",
+                          "遇到限流（429/770004），转存先停 15 分钟冷却，队列保留不丢")
+            return True
+    ledger_record(state, digest, "confirmed", job["sub_id"], ep, title,
+                  storage, receipt=_receipt_summary(result))
+    seen.add(digest)
+    state["seen_links"] = sorted(seen)[-5000:]
+    if sub:
+        rng = job.get("range")
+        add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
+        sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {e for e in add_eps if e > 0})
+        record_spec(sub, ep, title, wash=bool(job.get("wash")))
+        sub["last_episode_at"] = _now()
+        sub["transfer_done"] = int(sub.get("transfer_done") or 0) + 1
+        if job.get("wash"):
+            add_event(state, "transfer",
+                      f"《{sub['title']}》第 {ep} 集换了更好的版本"
+                      f"（{job.get('old_spec')}→{job.get('new_spec')}）；只转存新版，旧文件没删",
+                      sub["id"])
+        else:
+            add_event(state, "transfer",
+                      f"《{sub['title']}》第 {ep} 集已转存到"
+                      f"{PROVIDER_LABELS.get(storage.get('provider'), '')} TTD默认目录"
+                      f"（选它因为：{job.get('pick_reason') or '符合全局选择'}）",
+                      sub["id"])
+    return True
+
+
+def transfer_queue_view(state, params):
+    queue = state.get("transfer_queue") or []
+    limits = rate_limits(effective_params(state, params))
+    return {"queued": len(queue),
+            "eta_text": fill_eta_text(len(queue), limits) if queue else "",
+            "progress_text": (f"转存队列：还剩 {len(queue)} 集，"
+                              f"{fill_eta_text(len(queue), limits)}") if queue else ""}
 
 
 def _queue_retry(state, sub, ep, item, storage, error, wash=False):
@@ -2850,15 +3055,24 @@ def enqueue_check(state, only_id="", reason="manual", force_retries=False):
         for sub in state["subscriptions"]:
             sub["check_progress"] = ""
         queue.clear()
-    subs = sorted(state["subscriptions"], key=lambda x: int(x.get("last_check") or 0))
     if only_id:
-        subs = [s for s in subs if s["id"] == only_id]
+        subs = [s for s in state["subscriptions"] if s["id"] == only_id]
         for job in state.get("jobs", []):
             if job.get("sub_id") == only_id and job["status"] == "pending":
                 job["next_at"] = 0
     else:
-        subs = [s for s in subs if s.get("enabled") and not s.get("finished")
-                and not s.get("archived")]
+        # 很多追番调度（0.4.13）：今天放送的优先，其次最久没查的；
+        # 已收齐的降频到一周查一次，不占查找队列。公平轮转不饿死。
+        today_wd = time.gmtime(_now() + 8 * 3600).tm_wday + 1  # 周一=1..周日=7
+        def _due(s):
+            if not s.get("enabled") or s.get("finished") or s.get("archived"):
+                return False
+            if progress_of(s, state)["complete"]:
+                return _now() - int(s.get("last_check") or 0) >= 7 * 86400
+            return True
+        subs = [s for s in state["subscriptions"] if _due(s)]
+        subs.sort(key=lambda x: (0 if int(x.get("air_weekday") or 0) == today_wd else 1,
+                                 int(x.get("last_check") or 0)))
     task = {
         "id": _uid("task"), "only_id": only_id, "reason": reason,
         "status": "queued", "phase": "subs",
@@ -2973,26 +3187,43 @@ BATCH_SECONDS = 10  # 心跳单批封顶秒数：TTD 同一插件任务串行不
 
 def advance_check_task(state, params, context=None, fetcher=None, submitter=None,
                        time_budget=BATCH_SECONDS):
-    """心跳推进检查任务：每批只做一小步（查一个来源或提交 1 集），步步落盘。
+    """心跳推进流水线（0.4.13）：查找与转存交错同时进行。
 
-    单批封顶约 10 秒就返回，把插件让给页面动作；下分钟心跳继续。
-    每批按速度档提交多集，批内串行留小间隔（参考老版约5秒落盘）。
-    返回任务状态摘要 dict；没有任务时返回 None。
+    单批封顶约 10 秒：交一集转存→查一个来源→再交一集，提交间隔
+    期间不干等、拿来查找；查找找到集就入转存队列立刻查下一部，
+    转存队列独立按限速节奏推进。没有查找任务时只推进转存队列。
+    步步落盘，重启续跑。返回任务 dict；没活时返回 None。
     """
     task = state.get("check_task")
-    if not _task_active(task):
-        return None
     deadline = time.time() + time_budget
-    # 请求层总时长也压进本批预算，代理逐个试不能拖出批次
     params = {**params, "_fetch_deadline": deadline}
     fetcher = fetcher or make_fetcher(params, timeout=2)
-    if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
-        mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
-        task["progress_text"] = f"先休息 {mins} 分钟防限流，到点自动继续"
-        task["updated_at"] = _now()
+    limits0 = rate_limits(effective_params(state, params))
+    sleep_fn = params.get("_sleep") or (time.sleep if submitter is None
+                                        or submitter is submit_transfer
+                                        else (lambda _: None))
+    cooled = int(state.get("cooldown_until") or 0) > _now() and not params.get("_force")
+    if not _task_active(task):
+        if not state.get("transfer_queue") or cooled:
+            return None
+        # 只剩转存队列：本批按速度档交几集，间隔串行
+        done_n = 0
+        while done_n < limits0["batch"] and time.time() < deadline:
+            if done_n:
+                wait = min(limits0["interval"], max(0, deadline - time.time()))
+                if wait <= 0:
+                    break
+                sleep_fn(wait)
+            if not submit_one_transfer(state, params, submitter):
+                break
+            done_n += 1
+            if int(state.get("cooldown_until") or 0) > _now():
+                break
+        state["pending_fill"] = len(state.get("transfer_queue") or [])
         if context:
             save_state(state, context)
-        return task
+        return {"status": "transferring",
+                "progress_text": transfer_queue_view(state, params)["progress_text"]}
     task["status"] = "running"
     limits = rate_limits(effective_params(state, params))
     if task.get("budget_left") is None:
@@ -3010,7 +3241,23 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
         if context:
             save_state(state, context)
 
+    next_submit_at = 0.0
     while time.time() < deadline:
+        # 流水线交错：转存到点先交一集，再去查找；间隔期间查找不干等
+        if (state.get("transfer_queue") and budget["batch_left"] > 0
+                and not cooled and time.time() >= next_submit_at):
+            if submit_one_transfer(state, params, submitter):
+                budget["batch_left"] -= 1
+                budget["batch_submitted"] += 1
+                budget["submitted"] += 1
+                next_submit_at = time.time() + limits["interval"]
+                task["progress_text"] = (
+                    f"查找和转存同时进行中：转存还剩 "
+                    f"{len(state['transfer_queue'])} 集")
+                persist()
+                if int(state.get("cooldown_until") or 0) > _now():
+                    cooled = True
+                continue
         if task["phase"] == "subs":
             if task["sub_pos"] >= len(task["sub_ids"]):
                 task["phase"] = "retries" if task.get("only_id") else "rss"
@@ -3085,10 +3332,10 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 continue
             # 来源查完：选源+限速转存（dry_run 语义与旧 check_all 一致）
             try:
+                dry = not params.get("active", True) and not task.get("only_id")
                 result = check_subscription(
                     state, sub, params, fetcher, submitter,
-                    dry_run=not params.get("active", True) and not task.get("only_id"),
-                    budget=budget,
+                    dry_run=dry, budget=budget, enqueue_only=not dry,
                     prefetched=(_dedupe_items(task["items"]), task["errors"],
                                 task["source_labels"]))
             except Exception as exc:
@@ -3098,29 +3345,18 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                           f"《{sub['title']}》检查出错：{friendly_error(exc)}（详情：{_clean_text(exc, 200)}）",
                           sub["id"])
                 result = {"title": sub["title"], "transferred": [], "washed": [],
-                          "remaining": 0, "summary": friendly_error(exc)}
+                          "queued": [], "remaining": 0, "summary": friendly_error(exc)}
             if task.get("early_stop"):
                 add_event(state, "check", f"《{sub['title']}》早停：{task['early_stop']}", sub["id"])
                 task["early_stop"] = ""
-            moved_here = len(result.get("transferred") or []) + len(result.get("washed") or [])
-            task["sub_submitted"] = int(task.get("sub_submitted") or 0) + moved_here
-            task["sub_washed"] = int(task.get("sub_washed") or 0) + len(result.get("washed") or [])
-            remaining = int(result.get("remaining") or 0)
-            if (remaining and budget["left"] > 0
-                    and task["sub_submitted"] < limits["per_sub"]
-                    and int(state.get("cooldown_until") or 0) <= _now()):
-                # 本批额度用完（防占住插件），这部番还没转完：
-                # 保留已查到的候选，下分钟心跳接着提交下一集，不用重查来源
-                sub["check_progress"] = (f"转存中：已转 {task['sub_submitted']} 集，"
-                                         f"还剩 {remaining} 集，{fill_eta_text(remaining, limits)}")
-                task["progress_text"] = f"《{sub['title']}》" + sub["check_progress"]
-                persist()
-                break
+            queued_here = len(result.get("queued") or [])
             task["results"].append({"title": result["title"],
-                                    "transferred": task["sub_submitted"] - task["sub_washed"],
-                                    "washed": task["sub_washed"],
-                                    "remaining": remaining,
+                                    "transferred": len(result.get("transferred") or []),
+                                    "washed": len(result.get("washed") or []),
+                                    "queued": queued_here,
+                                    "remaining": int(result.get("remaining") or 0),
                                     "summary": result.get("summary") or ""})
+            sub["check_progress"] = ""
             task["sub_pos"] += 1
             task["sub_submitted"] = 0
             task["sub_washed"] = 0
@@ -3128,9 +3364,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
             task["items"] = []
             task["errors"] = []
             persist()
-            if int(state.get("cooldown_until") or 0) > _now():
-                break
-            break  # 一部番处理完就返回本批，让页面动作插队
+            continue  # 这部查完立刻查下一部，转存在交错中独立推进
         if task["phase"] == "rss":
             monitors = [m for m in normalize_rss_monitors(state.get("rss_monitors"))
                         if m.get("enabled")]
@@ -3153,7 +3387,16 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                     add_event(state, "error",
                               f"RSS监控「{monitor['name']}」检查出错：{friendly_error(exc)}")
             persist()
-            break  # 一条 RSS 监控一批，让页面动作插队
+            continue
+        # 查找都做完了：本批剩余时间先交转存队列，交不完下分钟心跳继续
+        # （转存队列独立推进，不拖住查找任务收尾）
+        if state.get("transfer_queue") and budget["batch_left"] > 0 and not cooled:
+            wait = next_submit_at - time.time()
+            if wait > 0:
+                if time.time() + wait >= deadline:
+                    break
+                sleep_fn(wait)
+            continue
         # retries 阶段：失败队列（受同一限速额度）
         try:
             run_retries(state, params, submitter,
@@ -3171,16 +3414,19 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
 def _finish_check_task(state, task, params):
     results = task.get("results") or []
     rss_results = task.get("rss_results") or []
-    moved = sum(r["transferred"] for r in results)
-    washed = sum(r["washed"] for r in results)
+    moved = sum(r.get("transferred", 0) for r in results)
+    queued = sum(r.get("queued", 0) for r in results)
+    washed = sum(r.get("washed", 0) for r in results)
     rss_moved = sum(r["transferred"] for r in rss_results)
     state["last_check"] = _now()
-    state["pending_fill"] = sum(r["remaining"] for r in results)
+    state["pending_fill"] = len(state.get("transfer_queue") or [])
     if len(results) == 1:
-        summary = f"《{results[0]['title']}》检查完成"
+        summary = f"《{results[0]['title']}》查找完成"
     else:
-        summary = f"检查完成：共 {len(results)} 部"
-    if moved:
+        summary = f"查找完成：共 {len(results)} 部"
+    if queued:
+        summary += f"，找到 {queued} 集排队转存"
+    elif moved:
         summary += f"，转存 {moved} 集"
     elif results:
         summary += "，没找到新集"
@@ -3189,7 +3435,7 @@ def _finish_check_task(state, task, params):
     if rss_moved:
         summary += f"，备用网址转存 {rss_moved} 条"
     if state["pending_fill"]:
-        summary += (f"，还剩 {state['pending_fill']} 集，"
+        summary += (f"；转存还剩 {state['pending_fill']} 集，"
                     f"{fill_eta_text(state['pending_fill'], rate_limits(effective_params(state, params)))}")
     summary += "。"
     state["last_result"] = summary
@@ -3228,6 +3474,7 @@ def check_task_view(state):
             "progress_text": progress, "summary": task.get("summary") or "",
             "active": _task_active(task), "queue_ahead": ahead,
             "only_id": task.get("only_id") or "",
+            "transfer_queued": len(state.get("transfer_queue") or []),
             "finished_at": int(task.get("finished_at") or 0)}
 
 
@@ -3880,7 +4127,7 @@ def dashboard(state, params):
         "rules_summary": rules_summary(state, params),
         "global_storage_set": bool((state.get("global_storage") or {}).get("folder_id")
                                    or (state.get("global_storage") or {}).get("folder_path")),
-        "timeline": state.get("timeline", [])[:50],
+        "timeline": state.get("timeline", [])[:200],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
         "check_task": check_task_view(state),
         "last_check": state.get("last_check", 0),
@@ -3896,6 +4143,10 @@ def dashboard(state, params):
             "transferring": sum(len(s["progress"]["transferring"]) for s in subs if not s.get("archived")),
             "finished": sum(1 for s in subs if s["finished"]),
             "archived": sum(1 for s in subs if s.get("archived")),
+            "searching": sum(1 for s in subs if s.get("checking")),
+            "transfer_queued": len(state.get("transfer_queue") or []),
+            "transfer_eta": fill_eta_text(len(state.get("transfer_queue") or []),
+                                          rate_limits(effective_params(state, params))),
         },
     }
 
@@ -4336,7 +4587,8 @@ def run(params, context):
     manual = bool(params.get("manual"))
     elapsed = _now() - int(state.get("last_check") or 0)
     _refill = rate_limits(effective_params(state, params))["refill"]
-    pending = int(state.get("pending_fill") or 0) > 0 and elapsed >= _refill
+    # 转存队列独立推进：不靠重新查找续补，队列在就每分钟交一批
+    pending = bool(state.get("transfer_queue"))
     retry_due = any(j.get("status") == "pending"
                     and int(j.get("next_at") or 0) <= _now()
                     for j in state.get("jobs") or [])
@@ -4346,7 +4598,7 @@ def run(params, context):
         elif elapsed >= interval and state.get("subscriptions"):
             enqueue_check(state, reason="schedule")
         elif pending:
-            enqueue_check(state, reason="fill")
+            pass  # 只推进转存队列，不重新查找
         elif retry_due:
             enqueue_check(state, reason="retry")
         else:
@@ -4362,6 +4614,8 @@ def run(params, context):
     task = advance_check_task(state, params, context=context)
     save_state(state, context)
     summary = (task or {}).get("summary") or (task or {}).get("progress_text") or ""
+    if state.get("transfer_queue"):
+        summary = transfer_queue_view(state, params)["progress_text"]
     print(summary)
     return {"summary": summary, "check_task": check_task_view(state)}
 

@@ -1,26 +1,38 @@
 <div id="app" class="zf">
-  <header class="zf-hero">
-    <div class="zf-hero-main">
-      <h1>我的追番</h1>
-      <p id="summary" class="zf-hero-sub">正在加载…</p>
-    </div>
-    <div class="zf-hero-btns">
-      <button id="btn-add" class="zf-hero-btn">＋ 添加订阅</button>
-      <button id="btn-check" class="zf-hero-btn">立即追更</button>
-      <button id="btn-settings" class="zf-hero-btn">设置</button>
-    </div>
-  </header>
   <div id="notice" class="zf-notice" hidden></div>
-  <div id="filter-bar"></div>
-  <div id="batch-bar"></div>
-  <section id="cards" class="zf-cards"></section>
-  <section class="zf-panel" id="records-panel">
-    <div class="zf-panel-head">
-      <h2>追更记录</h2>
-      <span id="records-scope" class="zf-hint"></span>
-    </div>
-    <div id="timeline"></div>
-  </section>
+  <div id="home-view">
+    <header class="zf-hero">
+      <div class="zf-hero-main">
+        <h1>我的追番</h1>
+        <p id="summary" class="zf-hero-sub">正在加载…</p>
+        <p id="pipeline" class="zf-hero-sub"></p>
+      </div>
+      <div class="zf-hero-btns">
+        <button id="btn-add" class="zf-hero-btn">＋ 添加订阅</button>
+        <button id="btn-check" class="zf-hero-btn">立即追更</button>
+        <button id="btn-log" class="zf-hero-btn">追更记录</button>
+        <button id="btn-settings" class="zf-hero-btn">设置</button>
+      </div>
+    </header>
+    <div id="filter-bar"></div>
+    <div id="batch-bar"></div>
+    <section id="cards" class="zf-cards"></section>
+    <div id="cards-more"></div>
+  </div>
+  <div id="log-view" hidden>
+    <header class="zf-hero">
+      <div class="zf-hero-main">
+        <h1>追更记录</h1>
+        <p class="zf-hero-sub">查找和转存发生了什么，一句话一条</p>
+      </div>
+      <div class="zf-hero-btns">
+        <button id="btn-log-back" class="zf-hero-btn">← 返回我的追番</button>
+      </div>
+    </header>
+    <div id="log-filters"></div>
+    <section id="timeline"></section>
+    <div id="log-more"></div>
+  </div>
   <div id="modal" class="zf-modal" hidden>
     <div class="zf-modal-box">
       <div class="zf-modal-head"><h2 id="modal-title"></h2><button id="modal-close" class="zf-btn" aria-label="关闭">✕</button></div>
