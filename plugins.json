@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.3.4",
+      "version": "0.3.5",
       "description": "订阅番剧：先搜你的资源站找新集，查不到再用 RSS 备用。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.4/mikan-rss-v0.3.4.zip",
-      "sha256": "c204654644050d8c6534f68005d96468ffb411aeb489461b2f787d5a000264f4",
-      "size": 38943,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.5/mikan-rss-v0.3.5.zip",
+      "sha256": "a81319262cc62dfaf275c2ac62fb75600a42fef643dc564d3f603df3df876de7",
+      "size": 42941,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.3.4：资源站为主、RSS备用——添加资源站只填网址自动全站搜索，搜番海报卡片点选、模糊匹配译名差异；全局选择规则（分辨率/字幕/编码/字幕组/全部都要/合集）；一部番可挂多个备用RSS；海报自动补齐；全部页面新手化简化。"
+      "notice": "0.3.5：参考 AutoBangumi 功能按本插件定位补齐——每番/全局必须包含与不要包含规则、集数/季数偏移、归档与状态筛选搜索、放送日历与下一集更新日、资源站/RSS 连接状态、合集区间补全；海报只用放行域名（蜜柑/Bangumi）自动换源补齐；页面全面优化适配手机与电脑、主操作突出。资源站为主 RSS 备用、不改名、存放目录手动选不变。"
     }
   ]
 }

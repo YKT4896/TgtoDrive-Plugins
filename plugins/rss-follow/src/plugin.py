@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.3.4 —— TgtoDrive 插件。
+"""自动追番 0.3.5 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -26,6 +26,14 @@ MAX_TIMELINE = 300
 MAX_RETRIES = 5
 MIKAN_SITE_ID = "mikan"
 MIKAN_TEMPLATE = "https://mikanani.me/RSS/Search?searchstr={keyword}"
+# 海报只用 TTD 页面放行的域名（与老版插件一致：蜜柑 + Bangumi 封面）。
+# 资源站自己的图床不在放行名单里，显示会裂图，一律换 Bangumi 封面兜底。
+POSTER_HOSTS = ("mikanani.me", "mikanime.tv", "lain.bgm.tv")
+
+
+def poster_allowed(url):
+    host = urllib.parse.urlparse(str(url or "")).netloc.lower()
+    return any(host == h or host.endswith("." + h) for h in POSTER_HOSTS)
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -215,6 +223,9 @@ def normalize_sites(raw):
             "enabled": bool(item.get("enabled", True)),
             "builtin": False,
             "search_pattern": _clean_text(item.get("search_pattern"), 1000),
+            "last_status": _clean_text(item.get("last_status"), 20),
+            "last_error": _clean_text(item.get("last_error"), 200),
+            "last_check": int(item.get("last_check") or 0),
         })
     return sites
 
@@ -290,6 +301,9 @@ def normalize_rss_monitors(raw):
             "id": str(item.get("id") or _uid("rss")),
             "name": name, "url": url,
             "keywords": _clean_text(item.get("keywords"), 300),
+            "exclude_keywords": _clean_text(item.get("exclude_keywords"), 300),
+            "last_status": _clean_text(item.get("last_status"), 20),
+            "last_count": int(item.get("last_count") or 0),
             "enabled": bool(item.get("enabled", True)),
             "transfer_existing": bool(item.get("transfer_existing", False)),
             "initialized": bool(item.get("initialized", False)),
@@ -321,11 +335,13 @@ def new_rss_monitor(data):
 
 
 def rss_keyword_match(monitor, title):
-    words = [w.strip().lower() for w in re.split(r"[,，]", monitor.get("keywords") or "") if w.strip()]
-    if not words:
-        return True
+    """规则：必须包含任一关键词（留空不限），且不含任一排除词。"""
     low = str(title or "").lower()
-    return any(w in low for w in words)
+    for w in re.split(r"[,，]", monitor.get("exclude_keywords") or ""):
+        if w.strip() and w.strip().lower() in low:
+            return False
+    words = [w.strip().lower() for w in re.split(r"[,，]", monitor.get("keywords") or "") if w.strip()]
+    return not words or any(w in low for w in words)
 
 
 # ---------------------------------------------------------------- 订阅模型
@@ -354,6 +370,13 @@ def new_subscription(data):
         "finished": bool(data.get("finished", False)),
         "owned_eps": sorted({int(e) for e in (data.get("owned_eps") or []) if str(e).isdigit() and int(e) > 0}),
         "next_ep_date": _clean_text(data.get("next_ep_date"), 32),
+        "archived": bool(data.get("archived", False)),
+        "ep_offset": max(-2000, min(2000, int(data.get("ep_offset") or 0))),
+        "season_offset": max(-20, min(20, int(data.get("season_offset") or 0))),
+        "must_include": _clean_text(data.get("must_include"), 300),
+        "exclude_words": _clean_text(data.get("exclude_words"), 300),
+        "air_weekday": int(data.get("air_weekday") or 0) if str(data.get("air_weekday") or "").isdigit() else 0,
+        "last_episode_at": int(data.get("last_episode_at") or 0),
         "storage": {
             "provider": provider,
             "folder_id": str(storage.get("folder_id") or ""),
@@ -398,7 +421,9 @@ def progress_of(sub):
 def sub_view(state, sub, params):
     prog = progress_of(sub)
     storage = resolve_storage(state, sub, params)
-    if sub.get("finished"):
+    if sub.get("archived"):
+        status = "已归档"
+    elif sub.get("finished"):
         status = "已完结"
     elif not sub.get("enabled"):
         status = "已暂停"
@@ -410,7 +435,12 @@ def sub_view(state, sub, params):
         status = "追更中"
     else:
         status = "待首集"
-    return {**sub, "progress": prog, "storage_resolved": storage, "status": status}
+    weekday = int(sub.get("air_weekday") or 0)
+    next_text = sub.get("next_ep_date") or ""
+    if not next_text and weekday and not sub.get("finished") and not sub.get("archived"):
+        next_text = "周" + "一二三四五六日"[weekday - 1] + "更新"
+    return {**sub, "progress": prog, "storage_resolved": storage, "status": status,
+            "next_ep_text": next_text}
 
 # ---------------------------------------------------------------- 资源解析与选源
 
@@ -489,6 +519,17 @@ def score_release(title, params, sub=None):
         word = word.strip()
         if word and word.lower() in low:
             return None
+    # 规则过滤：全局 + 这部番自己的「必须包含 / 不要包含」
+    must = [w.strip().lower() for w in re.split(r"[,，]", str(params.get("must_include") or "")) if w.strip()]
+    if sub:
+        must += [w.strip().lower() for w in re.split(r"[,，]", sub.get("must_include") or "") if w.strip()]
+    if must and not any(w in low for w in must):
+        return None
+    ban = [w.strip().lower() for w in re.split(r"[,，]", str(params.get("exclude_words") or "")) if w.strip()]
+    if sub:
+        ban += [w.strip().lower() for w in re.split(r"[,，]", sub.get("exclude_words") or "") if w.strip()]
+    if any(w in low for w in ban):
+        return None
     if not params.get("allow_collection") and any(w in text for w in ("合集", "全集", "01-12", "1-12")):
         # 合集默认不要（exclude 里通常也有「合集」，这里兜底区间合集）
         if re.search(r"\[\s*\d{1,3}\s*[-~]\s*\d{1,3}", text) or "合集" in text or "全集" in text:
@@ -531,26 +572,43 @@ def score_release(title, params, sub=None):
     return score
 
 
+def logical_episode(sub, title, params=None):
+    """资源标题集数 -> 这部番的集数（应用季/集偏移；合集返回区间）。
+
+    例：资源写 S02E01、实际算第 1 季第 29 集：季偏移 -1、集偏移 +28。
+    返回 (集数, (起, 止) 或 None)，不属于这季/认不出返回 (None, None)。
+    """
+    season, ep = parse_episode(title)
+    rng = re.search(r"[\[【]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\s*[\]】]", str(title or ""))
+    if rng and (params or {}).get("allow_collection"):
+        start, end = int(rng.group(1)), int(rng.group(2))
+        if 0 < start <= end <= 2000:
+            off = int(sub.get("ep_offset") or 0)
+            return end + off, (start + off, end + off)
+    if ep is None:
+        return None, None
+    if season + int(sub.get("season_offset") or 0) != int(sub.get("season") or 1):
+        return None, None
+    ep = ep + int(sub.get("ep_offset") or 0)
+    return (ep, None) if ep > 0 else (None, None)
+
+
 def pick_candidates(sub, items, params):
     """从资源列表挑每集最佳一条。返回 {ep: item}。"""
     owned = set(sub.get("owned_eps") or [])
     best = {}
     for item in items:
-        if not item.get("links"):
+        if not item.get("links") or not title_matches(sub, item["title"]):
             continue
-        if not title_matches(sub, item["title"]):
-            continue
-        season, ep = parse_episode(item["title"])
-        if ep is None or season != int(sub.get("season") or 1):
-            continue
-        if ep in owned:
+        ep, rng = logical_episode(sub, item["title"], params)
+        if ep is None or ep in owned:
             continue
         score = score_release(item["title"], params, sub)
         if score is None:
             continue
         current = best.get(ep)
         if current is None or score > current[0]:
-            best[ep] = (score, item)
+            best[ep] = (score, {**item, "_range": rng} if rng else item)
     return {ep: item for ep, (score, item) in sorted(best.items())}
 
 
@@ -561,9 +619,10 @@ def pick_all_candidates(sub, items, params):
     for item in items:
         if not item.get("links") or not title_matches(sub, item["title"]):
             continue
-        season, ep = parse_episode(item["title"])
-        if ep is None or season != int(sub.get("season") or 1) or ep in owned:
+        ep, rng = logical_episode(sub, item["title"], params)
+        if ep is None or ep in owned:
             continue
+        item = {**item, "_range": rng} if rng else item
         score = score_release(item["title"], params, sub)
         if score is None:
             continue
@@ -969,6 +1028,11 @@ def search_sites(keyword, state, params, fetcher=None):
             for saved in state.get("sites") or []:
                 if saved.get("id") == site.get("id"):
                     saved["search_pattern"] = pattern  # 缓存模式，下次直达
+        for saved in state.get("sites") or []:
+            if saved.get("id") == site.get("id"):
+                saved["last_status"] = "ok" if rows else ("error" if err else "empty")
+                saved["last_error"] = err or ""
+                saved["last_check"] = _now()
         if err and not rows:
             errors.append(f"资源站「{site['name']}」：{err}")
         for row in rows:
@@ -1127,8 +1191,9 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             _queue_retry(state, sub, ep, item, storage, str(exc))
             continue
         seen.add(digest)
-        if ep not in sub["owned_eps"]:
-            sub["owned_eps"] = sorted(sub["owned_eps"] + [ep])
+        rng = item.get("_range")
+        add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
+        sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {e for e in add_eps if e > 0})
         sub["last_episode_at"] = _now()
         done.append(ep)
         add_event(state, "transfer",
@@ -1250,6 +1315,7 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
     except Exception as exc:
         result["error"] = _clean_text(exc, 200)
         monitor["last_error"] = result["error"]
+        monitor["last_status"] = "error"
         monitor["last_check"] = _now()
         add_event(state, "error", f"RSS监控「{monitor['name']}」读取失败：{result['error']}")
         return result
@@ -1291,6 +1357,8 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
     monitor["initialized"] = True
     monitor["last_check"] = _now()
     monitor["last_error"] = ""
+    monitor["last_status"] = "ok"
+    monitor["last_count"] = len(items)
     if first and result["recorded"]:
         add_event(state, "rss", f"RSS监控「{monitor['name']}」首次检查，已记录现有 {result['recorded']} 条（不转存），之后的新条目会自动转存")
     return result
@@ -1304,6 +1372,8 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
         if not sub.get("enabled") and not only_id:
             continue
         if sub.get("finished") and not only_id:
+            continue
+        if sub.get("archived") and not only_id:
             continue
         results.append(check_subscription(state, sub, params, fetcher, submitter,
                                           dry_run=not params.get("active", True) and not only_id))
@@ -1514,14 +1584,15 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None):
     """
     title = _clean_text(title)
     if not title:
-        return {"poster": "", "year": ""}
+        return {"poster": "", "year": "", "weekday": 0}
     key = normalize_title(title)
     if cache is not None and key in cache:
         entry = cache[key] or {}
         if _now() - int(entry.get("ts") or 0) < 7 * 86400:
-            return {"poster": entry.get("poster") or "", "year": entry.get("year") or ""}
+            return {"poster": entry.get("poster") or "", "year": entry.get("year") or "",
+                    "weekday": int(entry.get("weekday") or 0)}
     fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=3))
-    poster, year = "", ""
+    poster, year, weekday = "", "", 0
     for kw in search_variants(title)[:2]:
         url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
                + "?type=2&responseGroup=small&max_results=5")
@@ -1529,21 +1600,22 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None):
             data = json.loads(fetcher(url))
         except Exception:
             continue
-        best, best_score, best_year = "", 0.0, ""
+        best, best_score, best_year, best_wd = "", 0.0, "", 0
         for item in (data.get("list") or []):
             names = [item.get("name_cn") or "", item.get("name") or ""]
             score = max(_relevance(title, n) for n in names if n) if any(names) else 0
             images = item.get("images") or {}
             img = images.get("large") or images.get("common") or images.get("medium") or ""
-            if img and score > best_score:
+            if img and poster_allowed(img) and score > best_score:
                 best, best_score = img, score
                 best_year = str(item.get("air_date") or "")[:4]
+                best_wd = int(item.get("air_weekday") or 0)
         if best and best_score >= 0.3:
-            poster, year = best, best_year
+            poster, year, weekday = best, best_year, best_wd
             break
     if cache is not None:
-        cache[key] = {"poster": poster, "year": year, "ts": _now()}
-    return {"poster": poster, "year": year}
+        cache[key] = {"poster": poster, "year": year, "weekday": weekday, "ts": _now()}
+    return {"poster": poster, "year": year, "weekday": weekday}
 
 
 def ensure_posters(state, params, fetcher=None, limit=3):
@@ -1556,14 +1628,19 @@ def ensure_posters(state, params, fetcher=None, limit=3):
     for sub in state.get("subscriptions") or []:
         if done >= limit:
             break
-        if sub.get("poster"):
+        if sub.get("poster") and poster_allowed(sub["poster"]):
             continue
+        if sub.get("poster"):
+            sub["poster"] = ""  # 图床不在放行名单，显示必裂，换 Bangumi 封面
+            sub["poster_tried_at"] = 0
         if _now() - int(sub.get("poster_tried_at") or 0) < 7 * 86400 and sub.get("poster_tried_at"):
             continue
-        poster = fetch_poster(sub.get("title") or sub.get("keyword"), params, fetcher, cache)
+        meta = fetch_poster_meta(sub.get("title") or sub.get("keyword"), params, fetcher, cache)
         sub["poster_tried_at"] = _now()
-        if poster:
-            sub["poster"] = poster
+        if meta.get("weekday") and not sub.get("air_weekday"):
+            sub["air_weekday"] = meta["weekday"]
+        if meta["poster"]:
+            sub["poster"] = meta["poster"]
             done += 1
     return done
 
@@ -1585,11 +1662,16 @@ def dashboard(state, params):
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
         "last_check": state.get("last_check", 0),
         "last_result": state.get("last_result", ""),
+        "calendar": {str(d): [s["title"] for s in subs
+                                if int(s.get("air_weekday") or 0) == d
+                                and not s.get("archived") and not s.get("finished")]
+                     for d in range(0, 8)},
         "stats": {
             "total": len(subs),
-            "active": sum(1 for s in subs if s["enabled"] and not s["finished"]),
-            "gaps": sum(len(s["progress"]["gaps"]) for s in subs),
+            "active": sum(1 for s in subs if s["enabled"] and not s["finished"] and not s.get("archived")),
+            "gaps": sum(len(s["progress"]["gaps"]) for s in subs if not s.get("archived")),
             "finished": sum(1 for s in subs if s["finished"]),
+            "archived": sum(1 for s in subs if s.get("archived")),
         },
     }
 
@@ -1616,9 +1698,13 @@ def handle_page_action(action, payload, context):
         if any(normalize_title(s["title"]) == normalize_title(sub["title"])
                and s["season"] == sub["season"] for s in state["subscriptions"]):
             raise ValueError("这部番已经在订阅了")
+        if sub["poster"] and not poster_allowed(sub["poster"]):
+            sub["poster"] = ""
         if not sub["poster"]:
-            sub["poster"] = fetch_poster(sub["title"], params,
-                                          cache=state.setdefault("poster_cache", {}))
+            meta = fetch_poster_meta(sub["title"], params,
+                                     cache=state.setdefault("poster_cache", {}))
+            sub["poster"] = meta["poster"]
+            sub["air_weekday"] = sub.get("air_weekday") or meta.get("weekday") or 0
             sub["poster_tried_at"] = _now()
         state["subscriptions"].append(sub)
         add_event(state, "add", f"已订阅《{sub['title']}》", sub["id"])
@@ -1648,6 +1734,12 @@ def handle_page_action(action, payload, context):
             sub["finished"] = False
         save_state(state, context)
         return dashboard(state, params)
+    if action == "archive_sub":
+        sub = _find_sub(state, payload.get("id"))
+        sub["archived"] = not sub.get("archived")
+        add_event(state, "edit", f"《{sub['title']}》已{'归档，不再检查' if sub['archived'] else '取消归档，恢复追更'}", sub["id"])
+        save_state(state, context)
+        return dashboard(state, params)
     if action == "search_anime":
         keyword = payload.get("keyword", "")
         site_results, site_errors, has_sites = search_sites(keyword, state, params)
@@ -1663,6 +1755,8 @@ def handle_page_action(action, payload, context):
                 detail["note"] += "（" + "；".join(site_errors[:2]) + "）"
         cache = state.setdefault("poster_cache", {})
         for row in detail["results"][:6]:
+            if row.get("poster") and not poster_allowed(row["poster"]):
+                row["poster"] = ""  # 资源站图床不在放行名单，换 Bangumi 封面
             if not row.get("poster"):
                 meta = fetch_poster_meta(row["title"], params, cache=cache)
                 row["poster"] = meta["poster"]
@@ -1689,7 +1783,8 @@ def handle_page_action(action, payload, context):
         if payload.get("save"):
             state["global_pick"] = {k: payload[k] for k in
                                     ("quality", "subtitle", "groups", "exclude_groups",
-                                     "codec", "pick_mode", "allow_collection")
+                                     "codec", "pick_mode", "allow_collection",
+                                     "must_include", "exclude_words")
                                     if k in payload}
             add_event(state, "settings", "全局选择规则已保存，所有番都按这个挑")
             save_state(state, context)
@@ -1812,6 +1907,8 @@ def handle_page_action(action, payload, context):
         updated["initialized"] = target["initialized"]
         updated["enabled"] = target["enabled"]
         updated["created_at"] = target["created_at"]
+        updated["last_status"] = target.get("last_status", "")
+        updated["last_count"] = target.get("last_count", 0)
         monitors[monitors.index(target)] = updated
         state["rss_monitors"] = monitors
         add_event(state, "rss", f"已更新 RSS监控「{updated['name']}」")

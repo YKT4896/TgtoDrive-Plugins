@@ -45,22 +45,50 @@ function render(data) {
     `共 ${st.total || 0} 部 · 追更中 ${st.active || 0} 部 · 缺集 ${st.gaps || 0} · 已完结 ${st.finished || 0}` +
     `｜上次检查：${fmtTime(data.last_check)}${data.last_result ? "（" + data.last_result + "）" : ""}`;
   const cards = $("#cards");
+  const filter = DATA._subFilter || "all";
+  const kw = (DATA._subKw || "").trim();
+  const visible = (data.subscriptions || []).filter((s) => {
+    if (kw && !s.title.includes(kw)) return false;
+    if (filter === "archived") return !!s.archived;
+    if (s.archived) return false;
+    if (filter === "active") return s.enabled && !s.finished;
+    if (filter === "gaps") return (s.progress || {}).gaps && s.progress.gaps.length;
+    if (filter === "finished") return !!s.finished;
+    if (filter === "paused") return !s.enabled && !s.finished;
+    return true;
+  });
+  const bar = $("#filter-bar");
+  if (bar) {
+    bar.innerHTML = [["all", "全部"], ["active", "更新中"], ["gaps", "缺集"],
+      ["finished", "已完结"], ["paused", "已暂停"], ["archived", "已归档"]]
+      .map(([k, label]) => `<button class="zf-btn ${filter === k ? "zf-primary" : ""}" data-filter="${k}">${label}</button>`).join("")
+      + `<input id="sub-search" class="zf-big-input" placeholder="搜我追的番" value="${esc(kw)}">`;
+    bar.querySelectorAll("button[data-filter]").forEach((b) => {
+      b.onclick = () => { DATA._subFilter = b.dataset.filter; render(DATA); };
+    });
+    const si = bar.querySelector("#sub-search");
+    si.oninput = () => { DATA._subKw = si.value; const pos = si.selectionStart; render(DATA);
+      const n = $("#sub-search"); n.focus(); n.setSelectionRange(pos, pos); };
+  }
   if (!data.subscriptions || !data.subscriptions.length) {
-    cards.innerHTML = `<div class="zf-empty">还没有追的番。<br>点上面大按钮「＋ 添加番剧」，输入番名搜一下，点中就能追。</div>`;
+    cards.innerHTML = `<div class="zf-empty">还没有追的番。<br>点下面大按钮，输入番名搜一下，点中就能追。<br><button class="zf-btn zf-primary zf-big" id="empty-add">＋ 添加番剧</button></div>`;
+    const ea = cards.querySelector("#empty-add"); if (ea) ea.onclick = openAdd;
+  } else if (!visible.length) {
+    cards.innerHTML = `<div class="zf-empty">这个分类里还没有番。</div>`;
   } else {
-    cards.innerHTML = data.subscriptions.map((s) => {
+    cards.innerHTML = visible.map((s) => {
       const p = s.progress || {};
       const pct = p.total ? Math.round(((p.owned || []).length / p.total) * 100) : (p.latest ? 60 : 0);
       const gapTag = p.gaps && p.gaps.length
         ? `<span class="zf-tag zf-tag-gap">缺第 ${p.gaps.slice(0, 8).join("、")}${p.gaps.length > 8 ? "…" : ""} 集</span>` : "";
-      const nextTag = s.next_ep_date ? `<span class="zf-tag">下一集 ${esc(s.next_ep_date)}</span>` : "";
+      const nextTag = s.next_ep_text ? `<span class="zf-tag">下一集 ${esc(s.next_ep_text)}</span>` : "";
       return `<article class="zf-card">
         <div class="zf-card-top">
           ${posterHtml(s.poster, s.title, "zf-poster")}
           <div>
             <h3>${esc(s.title)}</h3>
             <div class="zf-tags">
-              <span class="zf-tag ${s.finished ? "zf-tag-ok" : ""}">${esc(s.status)}</span>
+              <span class="zf-tag ${s.archived ? "zf-st-archived" : s.finished ? "zf-tag-ok" : !s.enabled ? "zf-st-paused" : (p.gaps && p.gaps.length) ? "zf-tag-gap" : "zf-st-active"}">${esc(s.status)}</span>
               <span class="zf-tag">第 ${s.season} 季</span>
               <span class="zf-tag">已收 ${(p.owned || []).length}${p.total ? " / " + p.total : ""} 集</span>
               ${gapTag}${nextTag}
@@ -69,22 +97,23 @@ function render(data) {
         </div>
         <div class="zf-progress"><i style="width:${pct}%"></i></div>
         <div class="zf-storage">${esc(storageText(s))}</div>
-        ${s.last_error ? `<div class="zf-storage">上次出错：${esc(s.last_error)}</div>` : ""}
+        ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
         <div class="zf-card-btns">
           <button class="zf-btn" data-act="check" data-id="${s.id}">检查这部</button>
           <button class="zf-btn" data-act="edit" data-id="${s.id}">编辑/存放</button>
           <button class="zf-btn" data-act="toggle" data-id="${s.id}">${s.enabled ? "暂停" : "继续追"}</button>
+          <button class="zf-btn" data-act="archive" data-id="${s.id}">${s.archived ? "取消归档" : "归档"}</button>
           <button class="zf-btn" data-act="delete" data-id="${s.id}">删除</button>
         </div>
       </article>`;
     }).join("");
   }
-  const filter = DATA._tlFilter || "all";
+  const tlFilter = DATA._tlFilter || "all";
   const rows = (data.timeline || []).filter((e) =>
-    filter === "all" || (filter === "transfer" ? e.kind === "transfer" : e.kind === "error"));
+    tlFilter === "all" || (tlFilter === "transfer" ? e.kind === "transfer" : e.kind === "error"));
   $("#timeline").innerHTML =
     `<li class="zf-row">${[["all", "全部"], ["transfer", "只看转存"], ["error", "只看出错"]]
-      .map(([k, label]) => `<button class="zf-btn ${filter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}</li>`
+      .map(([k, label]) => `<button class="zf-btn ${tlFilter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}</li>`
     + (rows.map((e) => `<li><time>${fmtTime(e.ts)}</time>${esc(e.text)}</li>`).join("") || "<li>暂无记录</li>");
   root.querySelectorAll("button[data-tl]").forEach((b) => {
     b.onclick = () => { DATA._tlFilter = b.dataset.tl; render(DATA); };
@@ -102,6 +131,7 @@ async function cardAction(act, id) {
   try {
     if (act === "check") { notice("正在检查《" + sub.title + "》…"); render(await call("check_one", {id})); notice("检查完成"); }
     if (act === "toggle") render(await call("toggle_sub", {id}));
+    if (act === "archive") { render(await call("archive_sub", {id})); notice(sub.archived ? "已取消归档，恢复追更" : "已归档，不再检查这部番"); }
     if (act === "delete") {
       if (pendingDelete === id) { pendingDelete = ""; render(await call("delete_sub", {id})); notice("已取消订阅，网盘文件没动"); }
       else { pendingDelete = id; notice(`再点一次「删除」确认取消订阅《${sub.title}》，网盘里的文件不会删。`); }
@@ -211,6 +241,17 @@ function subForm(sub) {
         <option value="best" ${(s.pick || {}).pick_mode === "best" ? "selected" : ""}>只选最好的一个</option>
         <option value="all" ${(s.pick || {}).pick_mode === "all" ? "selected" : ""}>全部都要</option>
       </select></div>
+    <div class="zf-field"><label>只收标题里有这些词的（选填，逗号分隔）</label>
+      <input id="f-must" value="${esc(s.must_include || "")}" placeholder="例如：简日, 1080P">
+      <p class="zf-hint">留空不限。填了就只收带这些词的资源。</p></div>
+    <div class="zf-field"><label>不要标题里有这些词的（选填，逗号分隔）</label>
+      <input id="f-ban" value="${esc(s.exclude_words || "")}" placeholder="例如：生肉, 预告"></div>
+    <div class="zf-row">
+      <div class="zf-field"><label>集数偏移（一般填 0）</label><input id="f-ep-offset" type="number" value="${s.ep_offset || 0}">
+        <p class="zf-hint">资源写第 1 集、其实是第 13 集，就填 12。</p></div>
+      <div class="zf-field"><label>季数偏移（一般填 0）</label><input id="f-season-offset" type="number" value="${s.season_offset || 0}">
+        <p class="zf-hint">资源写第 2 季、其实算第 1 季，就填 -1。</p></div>
+    </div>
     <input type="hidden" id="f-poster" value="${esc(s.poster || "")}">
   </details>
   <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="f-save">保存，开始追番</button></div>`;
@@ -226,6 +267,10 @@ function readSubForm() {
     feeds: $("#f-feeds") ? $("#f-feeds").value.split("\n").map((x) => x.trim()).filter(Boolean) : [],
     owned_eps: $("#f-owned") ? $("#f-owned").value.split(/[,，\s]+/).map(Number).filter((n) => n > 0) : [],
     pick: $("#f-pick-mode") && $("#f-pick-mode").value ? {pick_mode: $("#f-pick-mode").value} : {},
+    must_include: $("#f-must") ? $("#f-must").value.trim() : "",
+    exclude_words: $("#f-ban") ? $("#f-ban").value.trim() : "",
+    ep_offset: $("#f-ep-offset") ? Number($("#f-ep-offset").value || 0) : 0,
+    season_offset: $("#f-season-offset") ? Number($("#f-season-offset").value || 0) : 0,
     storage: readStorage("f"),
   };
 }
@@ -326,6 +371,9 @@ function openSites() {
         <div class="zf-site-main">
           <b>${esc(x.name)}</b>${x.builtin ? ' <span class="zf-tag">内置</span>' : ""}
           <span class="zf-tag ${x.enabled ? "zf-tag-ok" : ""}">${x.enabled ? "已启用" : "已停用"}</span>
+          ${x.last_status === "ok" ? '<span class="zf-tag zf-tag-ok">上次搜索正常</span>'
+            : x.last_status === "error" ? `<span class="zf-tag zf-tag-gap">上次搜索出错${x.last_error ? "：" + esc(x.last_error) : ""}</span>`
+            : x.last_status === "empty" ? '<span class="zf-tag">上次没搜到</span>' : ""}
           <div class="zf-storage">${esc(x.template)}</div>
         </div>
         <div class="zf-row">
@@ -415,6 +463,8 @@ function openRss() {
         <div class="zf-site-main">
           <b>${esc(x.name)}</b>
           <span class="zf-tag ${x.enabled ? "zf-tag-ok" : ""}">${x.enabled ? "监控中" : "已暂停"}</span>
+          ${x.last_status === "ok" ? `<span class="zf-tag zf-tag-ok">连接正常，上次 ${x.last_count || 0} 条</span>`
+            : x.last_status === "error" ? '<span class="zf-tag zf-tag-gap">连接出错</span>' : ""}
           <div class="zf-storage">${esc(x.url)}</div>
           <div class="zf-storage">${x.keywords ? "关键词：" + esc(x.keywords) : "不过滤，全部转存"}｜${esc(storageText({storage_resolved: {provider: (x.storage || {}).provider || "", folder_path: (x.storage || {}).folder_path || "", scope: (x.storage || {}).folder_id || (x.storage || {}).provider ? "sub" : "global"}}))}</div>
           ${x.last_error ? `<div class="zf-storage">上次出错：${esc(x.last_error)}</div>` : ""}
@@ -434,6 +484,8 @@ function openRss() {
       <div class="zf-field"><label>只转标题里有这些词的（选填，逗号分隔）</label>
         <input id="rss-keywords" placeholder="例如：1080P, 简日">
         <p class="zf-hint">留空就是全部都转。</p></div>
+      <div class="zf-field"><label>不要标题里有这些词的（选填，逗号分隔）</label>
+        <input id="rss-exclude" placeholder="例如：生肉, 预告"></div>
       ${storageFields("r", {})}
       <div class="zf-field"><label><input type="checkbox" id="rss-existing" style="width:auto"> 第一次也把现有的转存（默认关）</label></div>
     </details>
@@ -460,6 +512,7 @@ function openRss() {
       editingId = x.id;
       $("#rss-url").value = x.url;
       $("#rss-keywords").value = x.keywords || "";
+      $("#rss-exclude").value = x.exclude_keywords || "";
       $("#rss-existing").checked = !!x.transfer_existing;
       byId("r-provider").value = (x.storage || {}).provider || "";
       byId("r-folder-id").value = (x.storage || {}).folder_id || "";
@@ -485,6 +538,7 @@ function openRss() {
     const payload = {
       url: $("#rss-url").value.trim(),
       keywords: $("#rss-keywords").value.trim(),
+      exclude_keywords: $("#rss-exclude").value.trim(),
       transfer_existing: $("#rss-existing").checked,
       storage: readStorage("r"),
     };
@@ -540,6 +594,10 @@ function openGlobalPick() {
       <input id="gp-groups" value="${esc(g.groups || "")}" placeholder="例如：LoliHouse, ANi"></div>
     <div class="zf-field"><label>不要这些字幕组/关键词（选填，逗号分隔）</label>
       <input id="gp-exclude" value="${esc(g.exclude_groups || "")}" placeholder="例如：生肉"></div>
+    <div class="zf-field"><label>只收标题里有这些词的（选填，逗号分隔）</label>
+      <input id="gp-must" value="${esc(g.must_include || "")}" placeholder="留空不限"></div>
+    <div class="zf-field"><label>不要标题里有这些词的（选填，逗号分隔）</label>
+      <input id="gp-ban" value="${esc(g.exclude_words || "")}" placeholder="例如：生肉, 预告"></div>
     <div class="zf-field"><label><input type="checkbox" id="gp-collection" style="width:auto"
       ${g.allow_collection ? "checked" : ""}> 要合集（默认不要，只追单集）</label></div>
     <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="gp-save">保存，所有番都按这个挑</button></div>`);
@@ -562,9 +620,21 @@ function openGlobalPick() {
         quality: $("#gp-quality").value, subtitle: $("#gp-subtitle").value,
         codec: $("#gp-codec").value, pick_mode: $("#gp-mode").value,
         groups: $("#gp-groups").value.trim(), exclude_groups: $("#gp-exclude").value.trim(),
+        must_include: $("#gp-must").value.trim(), exclude_words: $("#gp-ban").value.trim(),
         allow_collection: $("#gp-collection").checked}));
       closeModal(); notice("已保存，之后所有番都按这个挑。");
     } catch (e) { notice("保存失败：" + (e.message || e)); }
   };
 }
 $("#btn-pick").onclick = openGlobalPick;
+
+function openCalendar() {
+  const cal = (DATA && DATA.calendar) || {};
+  const names = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日", 0: "还没查到更新日"};
+  openModal("放送日历", `<p class="zf-hint">你追的番按更新日排好。更新日是查海报时顺带记下的，查不到的放在最后。</p>` +
+    [1, 2, 3, 4, 5, 6, 7, 0].map((d) => {
+      const list = cal[String(d)] || [];
+      return list.length ? `<h3>${names[d]}</h3><ul class="zf-timeline">${list.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : "";
+    }).join("") || "<p>还没有追更中的番。</p>");
+}
+$("#btn-calendar").onclick = openCalendar;

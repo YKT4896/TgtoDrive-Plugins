@@ -88,6 +88,7 @@
     },
     {
       "default": "1080",
+      "help": " 侧栏「全局选择」里改的是同一份配置。",
       "label": "分辨率偏好",
       "name": "quality",
       "options": [
@@ -112,11 +113,11 @@
           "value": "any"
         }
       ],
-      "type": "select",
-      "help": " 侧栏「全局选择」里改的是同一份配置。"
+      "type": "select"
     },
     {
       "default": "sc",
+      "help": " 侧栏「全局选择」里改的是同一份配置。",
       "label": "字幕偏好",
       "name": "subtitle",
       "options": [
@@ -137,8 +138,7 @@
           "value": "any"
         }
       ],
-      "type": "select",
-      "help": " 侧栏「全局选择」里改的是同一份配置。"
+      "type": "select"
     },
     {
       "default": "",
@@ -180,7 +180,6 @@
       "default": "any",
       "label": "编码偏好",
       "name": "codec",
-      "type": "select",
       "options": [
         {
           "label": "不限",
@@ -194,13 +193,13 @@
           "label": "H264（兼容好）",
           "value": "h264"
         }
-      ]
+      ],
+      "type": "select"
     },
     {
       "default": "best",
       "label": "每集下载方式",
       "name": "pick_mode",
-      "type": "select",
       "options": [
         {
           "label": "只选最好的一个",
@@ -210,21 +209,36 @@
           "label": "全部都要",
           "value": "all"
         }
-      ]
+      ],
+      "type": "select"
     },
     {
       "default": false,
+      "help": "默认不要合集，只追单集。",
       "label": "要合集",
       "name": "allow_collection",
-      "type": "switch",
-      "help": "默认不要合集，只追单集。"
+      "type": "switch"
     },
     {
       "default": "",
+      "help": "多个用逗号分隔，这些字幕组的资源不要。",
       "label": "排除字幕组",
       "name": "exclude_groups",
-      "type": "text",
-      "help": "多个用逗号分隔，这些字幕组的资源不要。"
+      "type": "text"
+    },
+    {
+      "default": "",
+      "help": "逗号分隔，留空不限。侧栏「全局选择」里改的是同一份配置。",
+      "label": "只收标题里有这些词的",
+      "name": "must_include",
+      "type": "text"
+    },
+    {
+      "default": "",
+      "help": "逗号分隔。侧栏「全局选择」里改的是同一份配置。",
+      "label": "不要标题里有这些词的",
+      "name": "exclude_words",
+      "type": "text"
     }
   ],
   "media_sources": [
@@ -264,11 +278,13 @@
       "rss_import",
       "settings_view",
       "global_pick",
-      "site_test"
+      "site_test",
+      "archive_sub"
     ],
     "icon": "📺",
     "image_origins": [
       "https://mikanani.me",
+      "https://mikanime.tv",
       "https://lain.bgm.tv"
     ],
     "label": "自动追番",
@@ -373,5 +389,5 @@
     ],
     "width": "wide"
   },
-  "version": "0.3.4"
+  "version": "0.3.5"
 }
