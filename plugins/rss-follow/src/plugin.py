@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.2 —— TgtoDrive 插件。
+"""自动追番 0.4.3 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -178,6 +178,8 @@ def default_state():
         "timeline": [],
         "last_check": 0,
         "last_result": "",
+        "cooldown_until": 0,
+        "pending_fill": 0,
     }
 
 
@@ -442,6 +444,7 @@ def new_subscription(data):
         "enabled": bool(data.get("enabled", True)),
         "finished": bool(data.get("finished", False)),
         "owned_eps": sorted({int(e) for e in (data.get("owned_eps") or []) if str(e).isdigit() and int(e) > 0}),
+        "owned_specs": {str(k): v for k, v in (data.get("owned_specs") or {}).items() if isinstance(v, dict)} if isinstance(data.get("owned_specs"), dict) else {},
         "next_ep_date": _clean_text(data.get("next_ep_date"), 32),
         "archived": bool(data.get("archived", False)),
         "ep_offset": max(-2000, min(2000, int(data.get("ep_offset") or 0))),
@@ -791,6 +794,132 @@ def retry_delay(attempt):
     return table[min(max(attempt, 1) - 1, len(table) - 1)]
 
 
+def is_rate_limited(text):
+    t = str(text or "")
+    return "429" in t or "770004" in t
+
+
+def friendly_error(exc):
+    """英文/技术错误翻成人话给卡片看；原文另进记录详情。"""
+    t = str(exc or "")
+    low = t.lower()
+    if "770004" in t:
+        return "网盘提示操作太频繁（770004），本轮已停下冷却，稍后再查"
+    if "429" in t:
+        return "请求太频繁被限流（429），本轮已停下冷却，稍后再查"
+    if "ssl" in low or "eof occurred" in low or "certificate" in low:
+        return "安全连接失败（多半是网络或代理问题），已自动换来源继续查"
+    if "timed out" in low or "timeout" in low or "超时" in t:
+        return "连接超时，已跳过这个来源继续查"
+    if "401" in t or "403" in t:
+        return "被拒绝访问，请检查令牌或这个站的登录状态"
+    if "未识别" in t:
+        return "TTD 没认出这个资源链接"
+    if "没有受理" in t or "submitted_count" in t:
+        return "TTD 没有受理转存，请看追更记录里的原因"
+    if re.search(r"[\u4e00-\u9fff]", t) and not re.search(r"urlopen|traceback|exception", low):
+        return _clean_text(t, 160)
+    return "出了点问题，已跳过继续查（详情在追更记录里）"
+
+
+def spec_of(title):
+    text = str(title or ""); low = text.lower()
+    q = next((x for x in (2160, 1440, 1080, 720, 480) if f"{x}p" in low or (x == 2160 and "4k" in low)), 0)
+    sc = any(w in text for w in ("简", "CHS", "GB")) or "简繁" in text
+    tc = any(w in text for w in ("繁", "CHT", "BIG5"))
+    return {"quality": q, "sc": bool(sc), "tc": bool(tc),
+            "collection": bool("合集" in text or "全集" in text),
+            "title": _clean_text(text, 200), "washes": 0}
+
+
+def spec_text(spec):
+    if not spec:
+        return "规格未知"
+    parts = [f"{spec.get('quality')}P" if spec.get("quality") else "分辨率未知"]
+    parts.append("简体" if spec.get("sc") else "繁体" if spec.get("tc") else "字幕未知/生肉")
+    if spec.get("collection"):
+        parts.append("合集")
+    return " ".join(parts)
+
+
+def wash_candidates(sub, items, params):
+    """已有集明显能升级的才洗：720→1080、繁/生肉→简体、合集→单集。
+    同规格换字幕组不洗；每集最多洗 2 次；旧规格未知不猜、不洗。"""
+    if not params.get("wash_enabled", True):
+        return {}
+    owned = set(sub.get("owned_eps") or [])
+    specs = sub.get("owned_specs") or {}
+    best = {}
+    for item in items:
+        if not item.get("links") or not title_matches(sub, item["title"]):
+            continue
+        ep, rng = logical_episode(sub, item["title"], params)
+        if ep is None or ep not in owned or rng:
+            continue
+        old = specs.get(str(ep)) or {}
+        if not old or int(old.get("washes") or 0) >= 2:
+            continue
+        if score_release(item["title"], params, sub) is None:
+            continue
+        new = spec_of(item["title"])
+        reasons = []
+        if old.get("quality") and new["quality"] >= 1080 > int(old["quality"]):
+            reasons.append(f"{old['quality']}P→{new['quality']}P")
+        if str(params.get("subtitle") or "sc") == "sc" and new["sc"] and not old.get("sc"):
+            reasons.append("繁体/生肉→简体")
+        if old.get("collection") and not new["collection"]:
+            reasons.append("合集→单集")
+        if not reasons:
+            continue
+        cur = best.get(ep)
+        if cur is None or score_release(item["title"], params, sub) > cur[0]:
+            best[ep] = (score_release(item["title"], params, sub),
+                        {**item, "_wash_reason": "、".join(reasons),
+                         "_old_spec": spec_text(old), "_new_spec": spec_text(new)})
+    return {ep: v[1] for ep, v in sorted(best.items())}
+
+
+def record_spec(sub, ep, title, wash=False):
+    specs = sub.setdefault("owned_specs", {})
+    old = specs.get(str(ep)) or {}
+    new = spec_of(title)
+    new["washes"] = int(old.get("washes") or 0) + (1 if wash else 0)
+    specs[str(ep)] = new
+
+
+def rate_limits(params):
+    """补齐/洗版限速：慢（默认）每部每轮3集、全轮6集、间隔12秒；
+    正常每部6集、全轮12集、间隔6秒。页面立即检查受15秒动作上限，
+    收紧为每部2集、间隔3秒，剩余排队下轮。"""
+    if params.get("_page"):
+        return {"per_sub": 2, "total": 4, "interval": 3}
+    if str(params.get("fill_speed") or "slow") == "normal":
+        return {"per_sub": 6, "total": 12, "interval": 6}
+    return {"per_sub": 3, "total": 6, "interval": 12}
+
+
+def rules_summary(state, params):
+    eff = effective_params(state, params)
+    q = {"auto": "最高画质", "2160": "4K", "1080": "1080P", "720": "720P", "any": "分辨率不限"}.get(str(eff.get("quality") or "1080"), "1080P")
+    sub_t = {"sc": "简体优先", "tc": "繁体优先", "both": "简繁都行", "any": "字幕不限"}.get(str(eff.get("subtitle") or "sc"), "简体优先")
+    speed = "正常" if str(eff.get("fill_speed") or "slow") == "normal" else "慢（防风控）"
+    wash = "开（只洗明显更好的）" if eff.get("wash_enabled", True) else "关"
+    glob = state.get("global_storage") or {}
+    store = PROVIDER_LABELS.get(glob.get("provider") or "115", "115") + "·" + (glob.get("folder_path") or "TTD默认目录")
+    return f"生效规则：{q}、{sub_t}、存放 {store}、补齐速度 {speed}、洗版 {wash}"
+
+
+def save_and_verify(state, context, section, expected):
+    """保存后回读比对，确认真存上才算生效；不一致报哪项没存上。"""
+    save_state(state, context)
+    back = load_state(context)
+    got = back.get(section) or {}
+    bad = [k for k, v in expected.items() if got.get(k) != v]
+    if bad:
+        raise RuntimeError("保存没生效，这些项没存上：" + "、".join(bad) + "，请再点一次保存")
+    return back
+
+
 # ---------------------------------------------------------------- 网络与 TTD 接口
 
 def http_get(url, proxy="", timeout=10):
@@ -865,13 +994,16 @@ def make_fetcher(params, timeout=5):
     """按代理顺序逐个试，任一成功记住，下次直达。"""
     def fetch(url):
         last = None
-        for proxy in proxy_candidates(params):
-            try:
-                body = http_get(url, proxy=proxy, timeout=timeout)
-                _PROXY_CACHE["working"] = proxy
-                return body
-            except Exception as exc:
-                last = exc
+        for _pass in range(2):  # SSL 抖动等失败自动重试一轮（换代理/镜像由来源层兜底）
+            for proxy in proxy_candidates(params):
+                try:
+                    body = http_get(url, proxy=proxy, timeout=timeout)
+                    _PROXY_CACHE["working"] = proxy
+                    return body
+                except Exception as exc:
+                    last = exc
+                    if is_rate_limited(exc):
+                        raise
         raise last or RuntimeError("请求失败")
     return fetch
 
@@ -895,10 +1027,25 @@ def ttd_call(params, path, body=None, timeout=10):
                                           "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+            result = json.loads(resp.read().decode("utf-8", "replace") or "{}")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:200]
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        try:
+            parsed = json.loads(detail)
+            detail = str(parsed.get("error") or parsed.get("message") or detail)
+        except ValueError:
+            pass
         raise RuntimeError(f"TTD 接口返回 {exc.code}：{detail}") from None
+    # TTD 返回统一包装 {success, data, error}（开发指南 data.items / 老版同款解包）。
+    # 0.4.2 没解包，preview.get("items") 永远为空，12 集全被判未识别——这是根因。
+    if isinstance(result, dict) and ("success" in result or "data" in result):
+        if result.get("success") is False or result.get("error"):
+            raise RuntimeError("TTD 拒绝了请求：" + str(result.get("error") or result.get("message") or "未知原因"))
+        inner = result.get("data")
+        if isinstance(inner, dict) and (inner.get("success") is False or inner.get("error")):
+            raise RuntimeError("TTD 拒绝了请求：" + str(inner.get("error") or inner.get("message") or "未知原因"))
+        return inner if inner is not None else result
+    return result
 
 
 def storage_providers(params):
@@ -981,13 +1128,16 @@ def submit_transfer(params, title, link, storage):
     preview = ttd_call(params, "/api/media/resources/preview", {"items": [item]})
     rows = preview.get("items") if isinstance(preview, dict) else None
     if not rows:
-        raise RuntimeError("TTD 未识别这个资源链接")
+        rejected = (preview.get("rejected") or []) if isinstance(preview, dict) else []
+        why = ""
+        if rejected and isinstance(rejected[0], dict):
+            why = str(rejected[0].get("error") or "")
+        raise RuntimeError("TTD 未识别这个资源链接" + (f"：{why}" if why else ""))
     row = rows[0]
     share_url = row.get("share_url") or link
+    # 开发指南与老版都只传 source/provider/link|share_url，目录靠 TTD 默认存放；
+    # folder_id/target_folder_id 是猜的字段，不再传，避免被 TTD 拒绝。
     payload = {"source": f"plugin:{PLUGIN_ID}:rss"}
-    if storage.get("folder_id"):
-        payload["folder_id"] = str(storage["folder_id"])
-        payload["target_folder_id"] = str(storage["folder_id"])
     if kind.startswith("share"):
         provider = row.get("provider") or storage["provider"]
         payload.update(provider=provider, share_url=share_url)
@@ -998,8 +1148,12 @@ def submit_transfer(params, title, link, storage):
             raise RuntimeError(f"这个资源不支持转到{PROVIDER_LABELS.get(storage['provider'], storage['provider'])}")
         payload.update(provider=storage["provider"], link=share_url)
         result = ttd_call(params, "/api/media/resources/offline", payload)
-    if isinstance(result, dict) and str(result.get("submitted_count", 1)) == "0":
-        raise RuntimeError("TTD 没有受理转存任务")
+    if isinstance(result, dict):
+        if str(result.get("submitted_count", 1)) != "1":
+            raise RuntimeError("TTD 没有受理转存任务（submitted_count="
+                               + str(result.get("submitted_count")) + "）")
+        if result.get("provider") and result["provider"] != payload.get("provider"):
+            raise RuntimeError("转存回执的网盘对不上，请核对目标网盘")
     return result
 
 
@@ -1232,10 +1386,10 @@ def search_sites(keyword, state, params, fetcher=None):
         for saved in state.get("sites") or []:
             if saved.get("id") == site.get("id"):
                 saved["last_status"] = "ok" if rows else ("error" if err else "empty")
-                saved["last_error"] = err or ""
+                saved["last_error"] = friendly_error(err) if err else ""
                 saved["last_check"] = _now()
         if err and not rows:
-            errors.append(f"资源站「{site['name']}」：{err}")
+            errors.append(f"资源站「{site['name']}」：{friendly_error(err)}")
         for row in rows:
             row["source"] = f"资源站「{site['name']}」"
             k = normalize_title(row["title"]) + f"#{row['season']}"
@@ -1272,7 +1426,7 @@ def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
             continue
         rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
         if err and not rows:
-            errors.append(f"资源站「{site['name']}」搜索失败：{err}")
+            errors.append(f"资源站「{site['name']}」搜索失败：{friendly_error(err)}")
             continue
         raw_items = []
         for row in rows:
@@ -1298,7 +1452,7 @@ def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
                 try:
                     links = extract_links(fetcher(item["detail_url"]))
                 except Exception as exc:
-                    errors.append(f"资源站「{site['name']}」详情页读取失败：{_clean_text(exc, 80)}")
+                    errors.append(f"资源站「{site['name']}」详情页读取失败：{friendly_error(exc)}")
                     continue
                 if links:
                     item["links"] = list(dict.fromkeys(links))
@@ -1462,7 +1616,7 @@ def trial_site(site, params, fetcher=None):
         return {"ok": True, "pattern": pattern,
                 "note": f"试搜通过：能搜到内容（第一部《{rows[0]['title']}》）"}
     return {"ok": False, "pattern": "",
-            "note": "试搜没搜到内容" + (f"（{err}）" if err else "")
+            "note": "试搜没搜到内容" + (f"（{friendly_error(err)}）" if err else "")
                     + "，已先保存；检查时搜不到会走 RSS 备用，也可以编辑网址再试"}
 
 
@@ -1516,7 +1670,7 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", 
             try:
                 found = parse_feed(fetcher(url))
             except Exception as exc:
-                errors.append(f"{label}读取失败：{_clean_text(exc, 120)}")
+                errors.append(f"{label}读取失败：{friendly_error(exc)}")
                 continue
             for item in found:
                 item["source"] = label
@@ -1588,15 +1742,18 @@ def check_diagnostics(sub, items, params, candidates, sources):
             "candidate_eps": sorted(candidates), "summary": summary}
 
 
-def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False):
-    """检查一部番：找新集/缺集 -> 去重 -> 转存（或只报告）。返回本轮摘要。"""
+def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False, budget=None):
+    """检查一部番：找新集/缺集 -> 去重 -> 限速转存 -> 洗版（优先级最低）。
+    budget 为全轮共享额度 {left, interval}，防补齐一次提交太多触发风控。"""
     submitter = submitter or submit_transfer
     params = effective_params(state, params, sub)
+    limits = rate_limits(params)
+    if budget is None:
+        budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
     try:
         apply_inventory(state, sub, params)
     except Exception:
-        pass  # 库存接口异常回退已收集数逻辑，不阻塞检查
-    # 资源站为主、RSS 备用，但每轮都查全：内置站+自定义站+这部番挂的全部 RSS。
+        pass
     stats = {"sources": []}
     items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
                                 state=state, phase="site", stats=stats)
@@ -1621,19 +1778,33 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     else:
         wanted = wanted_episodes(sub, candidates, params)
         extra = {}
+    washes = wash_candidates(sub, items, params)
+    queue = [(ep, candidates[ep], False) for ep in wanted]
+    queue += [(ep, washes[ep], True) for ep in sorted(washes)]
     storage = resolve_storage(state, sub, params)
     seen = set(state.get("seen_links") or [])
-    done, failed, skipped = [], [], []
-    for ep in wanted:
-        item = candidates[ep]
+    done, washed, failed, skipped = [], [], [], []
+    remaining = 0
+    submitted_here = 0
+    cooled = False
+    sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
+    for idx, (ep, item, is_wash) in enumerate(queue):
         link = item["links"][0]
         digest = link_hash(link)
         if digest in seen or ledger_blocks(state, digest):
             skipped.append(ep)
             continue
         if dry_run:
-            done.append(ep)
+            (washed if is_wash else done).append(ep)
             continue
+        if submitted_here >= limits["per_sub"] or budget["left"] <= 0:
+            remaining += len(queue) - idx
+            break
+        if budget.get("submitted"):
+            sleep_fn(budget["interval"])  # 提交之间留间隔，串行防风控
+        budget["left"] -= 1
+        budget["submitted"] = budget.get("submitted", 0) + 1
+        submitted_here += 1
         ledger_record(state, digest, "submitted", sub["id"], ep, item["title"], storage)
         try:
             result = submitter(params, item["title"], link, storage)
@@ -1641,8 +1812,17 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             ledger_record(state, digest,
                           "unknown" if _ambiguous_error(exc) else "failed",
                           sub["id"], ep, item["title"], storage)
-            failed.append({"ep": ep, "error": _clean_text(exc, 200)})
-            _queue_retry(state, sub, ep, item, storage, str(exc))
+            failed.append({"ep": ep, "error": friendly_error(exc)})
+            add_event(state, "error",
+                      f"《{sub['title']}》第 {ep} 集转存失败：{friendly_error(exc)}（详情：{_clean_text(exc, 200)}）",
+                      sub["id"])
+            _queue_retry(state, sub, ep, item, storage, str(exc), wash=is_wash)
+            if is_rate_limited(exc):
+                state["cooldown_until"] = _now() + 900
+                cooled = True
+                remaining += len(queue) - idx - 1
+                add_event(state, "error", "遇到限流（429/770004），本轮立即停下冷却 15 分钟，不重试硬刷", sub["id"])
+                break
             continue
         ledger_record(state, digest, "confirmed", sub["id"], ep, item["title"],
                       storage, receipt=_receipt_summary(result))
@@ -1650,17 +1830,27 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         rng = item.get("_range")
         add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
         sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {e for e in add_eps if e > 0})
+        record_spec(sub, ep, item["title"], wash=is_wash)
         sub["last_episode_at"] = _now()
-        done.append(ep)
-        add_event(state, "transfer",
-                  f"《{sub['title']}》第 {ep} 集已转存到{PROVIDER_LABELS.get(storage['provider'], '')}"
-                  f"{storage.get('folder_path') or '默认目录'}（选它因为：{pick_reason(item)}）", sub["id"])
-        for more in extra.get(ep, []):  # 全部都要：同集其他候选也转（链接去重）
+        if is_wash:
+            washed.append(ep)
+            add_event(state, "transfer",
+                      f"《{sub['title']}》第 {ep} 集洗版完成：{item.get('_old_spec')}→{item.get('_new_spec')}"
+                      f"（{item.get('_wash_reason')}）；只转存新版，旧文件没删", sub["id"])
+        else:
+            done.append(ep)
+            add_event(state, "transfer",
+                      f"《{sub['title']}》第 {ep} 集已转存到{PROVIDER_LABELS.get(storage['provider'], '')}"
+                      f" TTD默认目录（选它因为：{pick_reason(item)}）", sub["id"])
+        for more in extra.get(ep, []):
             more_digest = link_hash(more["links"][0])
-            if more_digest in seen:
+            if more_digest in seen or ledger_blocks(state, more_digest):
                 continue
-            if ledger_blocks(state, more_digest):
+            if submitted_here >= limits["per_sub"] or budget["left"] <= 0:
+                remaining += 1
                 continue
+            sleep_fn(budget["interval"])
+            budget["left"] -= 1; budget["submitted"] += 1; submitted_here += 1
             ledger_record(state, more_digest, "submitted", sub["id"], ep, more["title"], storage)
             try:
                 result = submitter(params, more["title"], more["links"][0], storage)
@@ -1668,54 +1858,73 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
                 ledger_record(state, more_digest,
                               "unknown" if _ambiguous_error(exc) else "failed",
                               sub["id"], ep, more["title"], storage)
-                failed.append({"ep": ep, "error": _clean_text(exc, 200)})
+                failed.append({"ep": ep, "error": friendly_error(exc)})
                 _queue_retry(state, sub, ep, more, storage, str(exc))
+                if is_rate_limited(exc):
+                    state["cooldown_until"] = _now() + 900
+                    cooled = True
+                    break
                 continue
             ledger_record(state, more_digest, "confirmed", sub["id"], ep, more["title"],
                           storage, receipt=_receipt_summary(result))
             seen.add(more_digest)
             add_event(state, "transfer",
                       f"《{sub['title']}》第 {ep} 集另一个版本也已转存（{pick_reason(more)}）", sub["id"])
+        if cooled:
+            break
     state["seen_links"] = sorted(seen)[-5000:]
     sub["last_check"] = _now()
-    sub["last_error"] = "；".join(errors)[:300]
+    err_texts = list(errors) + [f"第{f['ep']}集转存失败：{f['error']}" for f in failed]
+    sub["last_error"] = "；".join(err_texts)[:300]
     outcome = (f"本轮转存 {len(done)} 集" if done else "本轮没转存")
+    if washed:
+        outcome += f"，洗版 {len(washed)} 集（旧文件没删）"
+    if remaining:
+        outcome += f"，排队补齐中，还剩 {remaining} 集（限速分批，下轮继续）"
     if skipped:
         outcome += f"，{len(skipped)} 集以前提交过已跳过"
     if failed:
-        outcome += f"，{len(failed)} 集转存失败已排队重试"
-    sub["last_check_summary"] = diagnostics["summary"] + "；" + outcome
+        outcome += f"，{len(failed)} 集转存失败已排队重试（{failed[0]['error']}）"
+    if cooled:
+        outcome += "，已遇限流停下冷却 15 分钟"
+    sub["last_check_summary"] = diagnostics["summary"] + "；" + outcome + "；" + rules_summary(state, params)
     add_event(state, "check", f"《{sub['title']}》检查完成：{sub['last_check_summary']}", sub["id"])
-    if check_finished(sub, params):
+    if check_finished(sub, params) and not remaining:
         sub["finished"] = True
         sub["enabled"] = False
         add_event(state, "finished", f"《{sub['title']}》已收齐，自动停追", sub["id"])
     return {"sub_id": sub["id"], "title": sub["title"], "found": sorted(candidates),
-            "transferred": done, "failed": failed, "skipped": skipped, "errors": errors,
+            "transferred": done, "washed": washed, "remaining": remaining,
+            "failed": failed, "skipped": skipped, "errors": errors,
             "diagnostics": diagnostics, "summary": sub["last_check_summary"]}
 
 
-def _queue_retry(state, sub, ep, item, storage, error):
+def _queue_retry(state, sub, ep, item, storage, error, wash=False):
     for job in state["jobs"]:
         if job["sub_id"] == sub["id"] and job["ep"] == ep and job["status"] == "pending":
-            job["attempts"] += 1
+            job["attempts"] = min(job["attempts"] + 1, 2)
             job["next_at"] = _now() + retry_delay(job["attempts"])
-            job["error"] = _clean_text(error, 200)
+            job["error"] = friendly_error(error)
+            job["link"] = item["links"][0]; job["title"] = item["title"]; job["wash"] = wash
             if job["attempts"] > MAX_RETRIES:
                 job["status"] = "failed"
             return job
     job = {"id": _uid("job"), "sub_id": sub["id"], "ep": ep, "title": item["title"],
            "link": item["links"][0], "storage": storage, "attempts": 1,
            "next_at": _now() + retry_delay(1), "status": "pending",
-           "error": _clean_text(error, 200), "created_at": _now()}
+           "error": friendly_error(error), "wash": wash, "created_at": _now()}
     state["jobs"].append(job)
     return job
 
 
-def run_retries(state, params, submitter=None, force=False):
+def run_retries(state, params, submitter=None, force=False, budget=None):
     submitter = submitter or submit_transfer
     subs = {s["id"]: s for s in state["subscriptions"]}
     done = failed = 0
+    limits = rate_limits(effective_params(state, params))
+    if budget is None:
+        budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
+    sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
     for job in state["jobs"]:
         if job["status"] != "pending":
             continue
@@ -1727,6 +1936,14 @@ def run_retries(state, params, submitter=None, force=False):
             continue
         digest = link_hash(job["link"])
         entry = (state.get("transfer_ledger") or {}).get(digest) or {}
+        if entry.get("status") == "confirmed":
+            job["status"] = "done"
+            continue
+        if budget["left"] <= 0:
+            break
+        if budget.get("submitted"):
+            sleep_fn(budget["interval"])
+        budget["left"] -= 1; budget["submitted"] = budget.get("submitted", 0) + 1
         if entry.get("status") == "unknown":
             verdict = verify_receipt(params, entry.get("receipt"))
             if verdict == "confirmed":
@@ -1754,7 +1971,7 @@ def run_retries(state, params, submitter=None, force=False):
                           job.get("sub_id") or "", job.get("ep") or 0,
                           job["title"], job["storage"])
             job["attempts"] += 1
-            job["error"] = _clean_text(exc, 200)
+            job["error"] = friendly_error(exc)
             job["next_at"] = _now() + retry_delay(job["attempts"])
             if job["attempts"] > MAX_RETRIES:
                 job["status"] = "failed"
@@ -1763,6 +1980,10 @@ def run_retries(state, params, submitter=None, force=False):
                 else:
                     add_event(state, "error", f"RSS监控重试多次仍失败：{job['title'][:60]}")
             failed += 1
+            if is_rate_limited(exc):
+                state["cooldown_until"] = _now() + 900
+                add_event(state, "error", "重试遇到限流（429/770004），本轮立即停下冷却 15 分钟")
+                break
             continue
         ledger_record(state, digest, "confirmed", job.get("sub_id") or "",
                       job.get("ep") or 0, job["title"], job["storage"],
@@ -1771,6 +1992,7 @@ def run_retries(state, params, submitter=None, force=False):
         if sub:
             if job["ep"] not in sub["owned_eps"]:
                 sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+            record_spec(sub, job["ep"], job["title"], wash=bool(job.get("wash")))
             add_event(state, "transfer", f"《{sub['title']}》第 {job['ep']} 集重试转存成功", sub["id"])
         else:
             monitor = next((m for m in state.get("rss_monitors") or []
@@ -1871,13 +2093,25 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
 
 
 def check_all(state, params, fetcher=None, submitter=None, only_id=""):
+    if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
+        mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
+        state["last_result"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完再查（防风控）"
+        return {"results": [], "rss_results": [], "retries": {"done": 0, "failed": 0},
+                "summary": state["last_result"]}
     if "_inventory" not in params:
         try:
             params = {**params, "_inventory": fetch_inventory(state, params)}
         except Exception:
             params = {**params, "_inventory": []}
+    limits = rate_limits(effective_params(state, params))
+    budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
+    if only_id:  # 立即检查：失败队列马上可重提，不被退避锁死（仍受限速额度）
+        for job in state.get("jobs", []):
+            if job.get("sub_id") == only_id and job["status"] == "pending":
+                job["next_at"] = 0
     results = []
-    for sub in state["subscriptions"]:
+    subs = sorted(state["subscriptions"], key=lambda x: int(x.get("last_check") or 0))
+    for sub in subs:  # 多部轮转公平：最久没查的先查
         if only_id and sub["id"] != only_id:
             continue
         if not sub.get("enabled") and not only_id:
@@ -1887,9 +2121,12 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
         if sub.get("archived") and not only_id:
             continue
         results.append(check_subscription(state, sub, params, fetcher, submitter,
-                                          dry_run=not params.get("active", True) and not only_id))
+                                          dry_run=not params.get("active", True) and not only_id,
+                                          budget=budget))
+        if int(state.get("cooldown_until") or 0) > _now():
+            break
     rss_results = []
-    if not only_id:
+    if not only_id and int(state.get("cooldown_until") or 0) <= _now():
         state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
         for monitor in state["rss_monitors"]:
             if not monitor.get("enabled"):
@@ -1897,14 +2134,21 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
             rss_results.append(check_rss_monitor(
                 state, monitor, params, fetcher, submitter,
                 dry_run=not params.get("active", True)))
-    retries = run_retries(state, params, submitter)
+    retries = {"done": 0, "failed": 0}
+    if int(state.get("cooldown_until") or 0) <= _now():
+        retries = run_retries(state, params, submitter, force=bool(only_id), budget=budget)
     state["last_check"] = _now()
+    state["pending_fill"] = sum(r.get("remaining", 0) for r in results)
     moved = sum(len(r["transferred"]) for r in results)
+    washed = sum(len(r.get("washed", [])) for r in results)
     rss_moved = sum(len(r["transferred"]) for r in rss_results)
-    state["last_result"] = f"检查 {len(results)} 部，转存 {moved} 集" + (f"；RSS监控转存 {rss_moved} 条" if rss_results else "")
-    if results and not moved:
+    state["last_result"] = f"检查 {len(results)} 部，转存 {moved} 集" + (f"，洗版 {washed} 集" if washed else "") + (f"；RSS监控转存 {rss_moved} 条" if rss_results else "")
+    if state["pending_fill"]:
+        state["last_result"] += f"；排队补齐中，还剩 {state['pending_fill']} 集（限速分批）"
+    if results and not moved and not washed:
         state["last_result"] += "（" + "；".join(
             f"《{r['title']}》{r.get('summary') or '没找到可转存的新集'}" for r in results[:3]) + "）"
+    state["last_result"] += "；" + rules_summary(state, params)
     add_event(state, "check", state["last_result"])
     return {"results": results, "rss_results": rss_results, "retries": retries, "summary": state["last_result"]}
 
@@ -2328,6 +2572,7 @@ def dashboard(state, params):
         "providers": [{"id": p, "label": PROVIDER_LABELS[p]} for p in PROVIDERS],
         "global_pick": effective_params(state, params),
         "global_pick_set": bool(state.get("global_pick")),
+        "rules_summary": rules_summary(state, params),
         "global_storage_set": bool((state.get("global_storage") or {}).get("folder_id")
                                    or (state.get("global_storage") or {}).get("folder_path")),
         "timeline": state.get("timeline", [])[:100],
@@ -2505,18 +2750,22 @@ def handle_page_action(action, payload, context):
             state["global_pick"] = {k: payload[k] for k in
                                     ("quality", "subtitle", "groups", "exclude_groups",
                                      "codec", "pick_mode", "allow_collection",
-                                     "must_include", "exclude_words")
+                                     "must_include", "exclude_words",
+                                     "fill_speed", "wash_enabled")
                                     if k in payload}
-            add_event(state, "settings", "全局选择规则已保存，所有番都按这个挑")
-            save_state(state, context)
-            return dashboard(state, params)
+            if state["global_pick"].get("fill_speed") not in ("slow", "normal"):
+                state["global_pick"]["fill_speed"] = "slow"
+            state["global_pick"]["wash_enabled"] = bool(state["global_pick"].get("wash_enabled", True))
+            add_event(state, "settings", "全局选择已保存并生效：" + rules_summary(state, params))
+            state = save_and_verify(state, context, "global_pick", dict(state["global_pick"]))
+            return {**dashboard(state, params), "saved_note": "已保存并生效：" + rules_summary(state, params)}
         return {"global_pick": effective_params(state, params)}
     if action == "check_now":
-        result = check_all(state, params)
+        result = check_all(state, {**params, "_page": True})
         save_state(state, context)
         return {**dashboard(state, params), "check": result}
     if action == "check_one":
-        result = check_all(state, params, only_id=str(payload.get("id") or ""))
+        result = check_all(state, {**params, "_page": True}, only_id=str(payload.get("id") or ""))
         save_state(state, context)
         return {**dashboard(state, params), "check": result}
     if action == "timeline":
@@ -2535,10 +2784,12 @@ def handle_page_action(action, payload, context):
             "folder_path": _clean_text(payload.get("folder_path"), 500),
         }
         add_event(state, "storage",
-                  f"全局存放目录改为{PROVIDER_LABELS[state['global_storage']['provider']]}"
-                  f" {state['global_storage']['folder_path'] or '默认目录'}")
-        save_state(state, context)
-        return dashboard(state, params)
+                  f"全局存放已保存并生效：{PROVIDER_LABELS[state['global_storage']['provider']]}"
+                  f" {state['global_storage']['folder_path'] or 'TTD默认目录'}"
+                  "（转存目录由 TTD 默认存放决定，插件选的目录仅作记录）")
+        state = save_and_verify(state, context, "global_storage", dict(state["global_storage"]))
+        return {**dashboard(state, params),
+                "saved_note": "已保存并生效：" + rules_summary(state, params)}
     if action == "storage_verify":
         sub = _find_sub(state, payload.get("id")) if payload.get("id") else None
         storage = resolve_storage(state, sub, params) if sub else state.get("global_storage") or {}
@@ -2700,7 +2951,9 @@ def run(params, context):
     state = load_state(context)
     interval = int(str(params.get("interval") or "6")) * 3600
     manual = bool(params.get("manual"))
-    if not manual and _now() - int(state.get("last_check") or 0) < interval:
+    elapsed = _now() - int(state.get("last_check") or 0)
+    pending = int(state.get("pending_fill") or 0) > 0 and elapsed >= 1800
+    if not manual and elapsed < interval and not pending:
         return {"skipped": True, "last_result": state.get("last_result", "")}
     result = check_all(state, params)
     save_state(state, context)

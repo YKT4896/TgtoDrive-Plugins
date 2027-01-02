@@ -1,41 +1,41 @@
 {
-  "schema_version": 1,
-  "plugins": [
-    {
-      "id": "media-rescue",
-      "name": "整理增强",
-      "version": "0.1.0",
-      "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。默认手动检测、原地改名。手动处理成功后可开启定时任务。",
-      "author": "一颗糖",
-      "category": "影视整理",
-      "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/media-rescue",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.1.0/media-rescue-v0.1.0.zip",
-      "sha256": "303b8ceb8a89b510153943c0defbbdd29acb7e2e8a23a8bc69a48478894232fe",
-      "size": 35113,
-      "python_requires": ">=3.13",
-      "requirements": [
-        "p115client>=0.0.9.0.2"
-      ],
-      "status": "active",
-      "notice": "仅支持 115。默认手动、仅改名，页面内确认执行，支持自定义命名模板与撤销改名；手动成功一次后可开启自动处理。真实网盘尚未实测。"
-    },
-    {
-      "id": "mikan-rss",
-      "name": "自动追番",
-      "version": "0.4.2",
-      "description": "订阅番剧：内置蜜柑、动漫花园等常用资源站，与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
-      "author": "一颗糖",
-      "category": "番剧订阅",
-      "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.2/mikan-rss-v0.4.2.zip",
-      "sha256": "ef4e386893caef0d5f840d8c28905d8bc934e97a0aa3aa2d56ccac82d42b1084",
-      "size": 57085,
-      "python_requires": ">=3.13",
-      "requirements": [
-        "p115client>=0.0.9.0.2"
-      ],
-      "status": "active",
-      "notice": "0.4.2 修复追更转存 0 集：蜜柑/Nyaa RSS 的种子哈希正确还原磁链；内置蜜柑、动漫花园、ACG.RIP 镜像站、Nyaa、ACG.RIP 并全部参与检查；自动补蜜柑专属 RSS；卡片与记录写清查了几个来源、找到多少条和没转存原因。"
-    }
-  ]
+ "schema_version": 1,
+ "plugins": [
+  {
+   "id": "media-rescue",
+   "name": "整理增强",
+   "version": "0.1.0",
+   "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。默认手动检测、原地改名。手动处理成功后可开启定时任务。",
+   "author": "一颗糖",
+   "category": "影视整理",
+   "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/media-rescue",
+   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.1.0/media-rescue-v0.1.0.zip",
+   "sha256": "303b8ceb8a89b510153943c0defbbdd29acb7e2e8a23a8bc69a48478894232fe",
+   "size": 35113,
+   "python_requires": ">=3.13",
+   "requirements": [
+    "p115client>=0.0.9.0.2"
+   ],
+   "status": "active",
+   "notice": "仅支持 115。默认手动、仅改名，页面内确认执行，支持自定义命名模板与撤销改名；手动成功一次后可开启自动处理。真实网盘尚未实测。"
+  },
+  {
+   "id": "mikan-rss",
+   "name": "自动追番",
+   "version": "0.4.3",
+   "description": "订阅番剧：内置蜜柑、动漫花园等常用资源站，与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
+   "author": "一颗糖",
+   "category": "番剧订阅",
+   "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
+   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.3/mikan-rss-v0.4.3.zip",
+   "sha256": "8051df10150fe61d2e81b9ba8101c0ae0525d8c2e16a05872482e777cbdc64e3",
+   "size": 61792,
+   "python_requires": ">=3.13",
+   "requirements": [
+    "p115client>=0.0.9.0.2"
+   ],
+   "status": "active",
+   "notice": "0.4.3 修复转存全失败（TTD 返回包装未解包）；转存限速防风控（补齐分批、间隔、429停轮冷却，速度可调）；保守洗版（只洗明显更好的、每集最多2次、不删旧文件）；全局设置保存回读校验并显示生效规则；错误信息改大白话。"
+  }
+ ]
 }

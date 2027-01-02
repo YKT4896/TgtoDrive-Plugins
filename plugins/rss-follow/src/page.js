@@ -439,6 +439,8 @@ function globalPickSummary() {
   if (g.codec === "h264") parts.push("H264");
   if (g.groups) parts.push("优先字幕组 " + g.groups);
   parts.push(g.pick_mode === "all" ? "每集全部都要" : "每集只选最好的一个");
+  parts.push(g.fill_speed === "normal" ? "补齐速度正常" : "补齐速度慢（防风控）");
+  parts.push(g.wash_enabled === false ? "洗版关" : "洗版开（只洗明显更好的）");
   parts.push(g.allow_collection ? "要合集" : "不要合集");
   return parts.join(" · ");
 }
@@ -846,6 +848,10 @@ function openGlobalPick() {
       <input id="gp-ban" value="${esc(g.exclude_words || "")}" placeholder="例如：生肉, 预告"></div>
     <div class="zf-field"><label><input type="checkbox" id="gp-collection" style="width:auto"
       ${g.allow_collection ? "checked" : ""}> 要合集（默认不要，只追单集）</label></div>
+    ${sel("gp-speed", "补齐速度（补旧番时分批转存，防网盘风控）", g.fill_speed || "slow",
+      [["slow", "慢（推荐，每轮最多3集/部）"], ["normal", "正常（每轮最多6集/部）"]])}
+    <div class="zf-field"><label><input type="checkbox" id="gp-wash" style="width:auto"
+      ${g.wash_enabled === false ? "" : "checked"}> 洗版（已有集出现明显更好的才换，如720→1080、繁体→简体；旧文件不删）</label></div>
     <div class="zf-savebar" id="gp-savebar" hidden><span>有改动，还没保存</span>
       <button class="zf-btn" id="gp-undo">撤销</button>
       <button class="zf-btn zf-primary" id="gp-save">保存</button></div>`);
@@ -863,11 +869,11 @@ function openGlobalPick() {
     };
   });
   const gpSnapshot = () => ["gp-quality", "gp-subtitle", "gp-codec", "gp-mode", "gp-groups",
-    "gp-exclude", "gp-must", "gp-ban"].map((id) => $("#" + id).value).join("|")
-    + "|" + $("#gp-collection").checked;
+    "gp-exclude", "gp-must", "gp-ban", "gp-speed"].map((id) => $("#" + id).value).join("|")
+    + "|" + $("#gp-collection").checked + "|" + $("#gp-wash").checked;
   const gpInitial = gpSnapshot();
   const gpWatch = () => { $("#gp-savebar").hidden = gpSnapshot() === gpInitial; };
-  ["gp-quality", "gp-subtitle", "gp-codec", "gp-mode", "gp-groups", "gp-exclude", "gp-must", "gp-ban", "gp-collection"]
+  ["gp-quality", "gp-subtitle", "gp-codec", "gp-mode", "gp-groups", "gp-exclude", "gp-must", "gp-ban", "gp-collection", "gp-speed", "gp-wash"]
     .forEach((id) => { $("#" + id).addEventListener("input", gpWatch); $("#" + id).addEventListener("change", gpWatch); });
   root.querySelectorAll("button[data-preset]").forEach((b) => {
     const prev = b.onclick;
@@ -875,15 +881,20 @@ function openGlobalPick() {
   });
   $("#gp-undo").onclick = () => openGlobalPick();
   $("#gp-save").onclick = async () => {
+    const btn = $("#gp-save"); if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = "保存中…";
     try {
-      render(await call("global_pick", {save: true,
+      const out = await call("global_pick", {save: true,
         quality: $("#gp-quality").value, subtitle: $("#gp-subtitle").value,
         codec: $("#gp-codec").value, pick_mode: $("#gp-mode").value,
         groups: $("#gp-groups").value.trim(), exclude_groups: $("#gp-exclude").value.trim(),
         must_include: $("#gp-must").value.trim(), exclude_words: $("#gp-ban").value.trim(),
-        allow_collection: $("#gp-collection").checked}));
-      closeModal(); notice("已保存，之后所有番都按这个挑。");
-    } catch (e) { notice("保存失败：" + (e.message || e)); }
+        allow_collection: $("#gp-collection").checked,
+        fill_speed: $("#gp-speed").value, wash_enabled: $("#gp-wash").checked});
+      render(out); closeModal();
+      notice(out.saved_note || "已保存并生效，之后所有番都按这个挑。");
+    } catch (e) { btn.disabled = false; btn.textContent = "保存";
+      notice("保存失败，你填的还在：" + (e.message || e)); }
   };
 }
 
