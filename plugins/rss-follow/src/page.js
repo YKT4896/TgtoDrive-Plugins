@@ -138,9 +138,13 @@ function render(data) {
     cards.innerHTML = visible.map((s) => {
       const p = s.progress || {};
       const owned = (p.owned || []).length;
+      const transferring = (p.transferring || []).length;
       const pct = p.total ? Math.round((owned / p.total) * 100) : (p.latest ? 60 : 0);
       const gapText = p.gaps && p.gaps.length
-        ? `缺第 ${p.gaps.slice(0, 6).join("、")}${p.gaps.length > 6 ? "…" : ""} 集` : "";
+        ? `缺第 ${p.gaps.slice(0, 6).join("、")}${p.gaps.length > 6 ? "…" : ""} 集（共缺 ${p.gaps.length} 集）` : "";
+      const stockText = p.inventory_known
+        ? `库里已有 ${owned} 集${transferring ? ` · 转存中待整理 ${transferring} 集` : ""}`
+        : `库存未知，按已提交估算 ${(p.submitted || []).length} 集${p.inventory_reason ? "（" + p.inventory_reason + "）" : ""}`;
       return `<article class="zf-card" data-card="${s.id}">
         ${filter === "finished" ? `<input type="checkbox" class="zf-card-check" data-batch="${s.id}" ${batch[s.id] ? "checked" : ""} aria-label="勾选批量取消">` : ""}
         <button type="button" class="zf-card-poster" data-poster="${s.id}" title="点海报看这部的追更记录">
@@ -149,12 +153,13 @@ function render(data) {
         </button>
         <div class="zf-card-body">
           <h3>${esc(s.title)}</h3>
-          <div class="zf-line">S${String(s.season || 1).padStart(2, "0")} · 已收 <b>${owned}${p.total ? " / " + p.total : ""}</b> 集${p.latest ? " · 最新第 " + p.latest + " 集" : ""}</div>
+          <div class="zf-line">S${String(s.season || 1).padStart(2, "0")} · ${esc(stockText)}${p.total ? " / 共 " + p.total + " 集" : ""}</div>
           <div class="zf-progress"><i style="width:${pct}%"></i></div>
           ${gapText ? `<div class="zf-line" style="color:#b91c1c;font-weight:700">${gapText}</div>` : ""}
           ${s.next_ep_text ? `<div class="zf-line">下一集 ${esc(s.next_ep_text)}</div>` : ""}
           <div class="zf-storage">${esc(storageText(s))}</div>
           ${s.check_progress ? `<div class="zf-line" style="color:#2563eb;font-weight:700">${esc(s.check_progress)}</div>` : ""}
+          ${s.cooldown_text ? `<div class="zf-line" style="color:#b45309;font-weight:700">${esc(s.cooldown_text)}</div>` : ""}
           ${s.last_check_summary ? `<div class="zf-storage">上次检查：${esc(s.last_check_summary)}</div>` : ""}
           ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
           <div class="zf-card-btns">

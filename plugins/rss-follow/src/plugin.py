@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.5 —— TgtoDrive 插件。
+"""自动追番 0.4.6 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.5"
+VERSION = "0.4.6"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -179,6 +179,8 @@ def default_state():
         "last_check": 0,
         "last_result": "",
         "cooldown_until": 0,
+        "source_cooldowns": {},
+        "cooldown_source": "",
         "pending_fill": 0,
         "check_task": None,
     }
@@ -204,6 +206,8 @@ def _migrate_legacy(raw):
             state["transfer_ledger"] = {}
         if not isinstance(state.get("inventory_cache"), dict):
             state["inventory_cache"] = {}
+        if not isinstance(state.get("source_cooldowns"), dict):
+            state["source_cooldowns"] = {}
         # 旧版本订阅字段补齐默认值（缺字段曾可能让检查/页面直接报错），
         # 旧英文技术错误残留统一换大白话，不再留在卡片上。
         subs = []
@@ -478,7 +482,16 @@ def new_subscription(data):
         "keyword": _clean_text(data.get("keyword")) or title,
         "enabled": bool(data.get("enabled", True)),
         "finished": bool(data.get("finished", False)),
+        # owned_eps 语义修正（0.4.6）：这是「已提交转存」记录，不是库里实有；
+        # 库里实有以 inventory_eps 为准（老版库存先行），两者差 = 转存中待整理。
         "owned_eps": sorted({int(e) for e in (data.get("owned_eps") or []) if str(e).isdigit() and int(e) > 0}),
+        "inventory_eps": sorted({int(e) for e in (data.get("inventory_eps") or []) if str(e).isdigit() and int(e) > 0}),
+        "inventory_missing": sorted({int(e) for e in (data.get("inventory_missing") or []) if str(e).isdigit() and int(e) > 0}),
+        "inventory_known": bool(data.get("inventory_known", False)),
+        "inventory_at": int(data.get("inventory_at") or 0),
+        "inventory_title": _clean_text(data.get("inventory_title"), 200),
+        "inventory_key": _clean_text(data.get("inventory_key"), 200),
+        "inventory_reason": _clean_text(data.get("inventory_reason"), 200),
         "owned_specs": {str(k): v for k, v in (data.get("owned_specs") or {}).items() if isinstance(v, dict)} if isinstance(data.get("owned_specs"), dict) else {},
         "next_ep_date": _clean_text(data.get("next_ep_date"), 32),
         "archived": bool(data.get("archived", False)),
@@ -521,18 +534,43 @@ def resolve_storage(state, sub, params):
     }
 
 
-def progress_of(sub):
-    owned = set(sub.get("owned_eps") or [])
+def progress_of(sub, state=None):
+    """三态口径（对齐老版）：库里已有 / 转存中待整理 / 缺集。
+
+    已收以 TTD Emby 库存实有为准；已提交转存但还没整理入库的单独算
+    「转存中」，不能冒充已收。库存拿不到时明确标 estimated（按提交估算）。
+    """
+    submitted = set(sub.get("owned_eps") or [])
+    inventory = set(sub.get("inventory_eps") or [])
+    known = bool(sub.get("inventory_known"))
+    # 在途任务（失败队列待重试）也算转存中
+    inflight = set()
+    if state:
+        inflight = {int(j.get("ep") or 0) for j in state.get("jobs") or []
+                    if j.get("sub_id") == sub.get("id") and j.get("status") == "pending"
+                    and int(j.get("ep") or 0) > 0}
+    transferring = (submitted | inflight) - inventory if known else set()
+    owned = inventory if known else submitted
     total = int(sub.get("total_eps") or 0)
-    latest = max(owned) if owned else 0
-    horizon = total or latest
+    latest_owned = max(owned) if owned else 0
+    latest_submitted = max(submitted | inflight) if (submitted | inflight) else 0
+    # 缺集只算已播/已知的范围，未播出的未来集不算缺（库里缺1、3-5就是这个口径）
+    horizon = max(latest_owned, latest_submitted,
+                  max(sub.get("inventory_missing") or [0]))
     gaps = [e for e in range(1, horizon + 1) if e not in owned]
-    return {"owned": sorted(owned), "latest": latest, "total": total, "gaps": gaps,
-            "complete": bool(total and not gaps)}
+    return {"owned": sorted(owned), "submitted": sorted(submitted),
+            "transferring": sorted(transferring), "inventory_known": known,
+            "estimated": not known,
+            "inventory_reason": sub.get("inventory_reason") or "",
+            "latest": horizon, "latest_owned": latest_owned,
+            "latest_submitted": latest_submitted, "total": total, "gaps": gaps,
+            "gaps_waiting": [e for e in gaps if e not in transferring],
+            "complete": bool(known and total and all(e in inventory for e in range(1, total + 1))),
+            "submitted_complete": bool(total and all(e in submitted for e in range(1, total + 1)))}
 
 
 def sub_view(state, sub, params):
-    prog = progress_of(sub)
+    prog = progress_of(sub, state)
     storage = resolve_storage(state, sub, params)
     if sub.get("archived"):
         status = "已归档"
@@ -542,8 +580,12 @@ def sub_view(state, sub, params):
         status = "已暂停"
     elif prog["complete"]:
         status = "已收齐"
+    elif prog["submitted_complete"] and not prog["inventory_known"]:
+        status = "待入库核对"
     elif prog["gaps"]:
         status = f"缺 {len(prog['gaps'])} 集"
+    elif prog["transferring"]:
+        status = "转存中"
     elif prog["latest"]:
         status = "追更中"
     else:
@@ -552,8 +594,13 @@ def sub_view(state, sub, params):
     next_text = sub.get("next_ep_date") or ""
     if not next_text and weekday and not sub.get("finished") and not sub.get("archived"):
         next_text = "周" + "一二三四五六日"[weekday - 1] + "更新"
+    cooldown_text = ""
+    if int(state.get("cooldown_until") or 0) > _now():
+        mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
+        src = state.get("cooldown_source") or ""
+        cooldown_text = f"限流冷却中，还剩约 {mins} 分钟" + (f"（来源：{src}）" if src else "")
     return {**sub, "progress": prog, "storage_resolved": storage, "status": status,
-            "next_ep_text": next_text}
+            "next_ep_text": next_text, "cooldown_text": cooldown_text}
 
 # ---------------------------------------------------------------- 资源解析与选源
 
@@ -739,7 +786,7 @@ def logical_episode(sub, title, params=None):
 
 def pick_candidates(sub, items, params):
     """从资源列表挑每集最佳一条。返回 {ep: item}。"""
-    owned = set(sub.get("owned_eps") or [])
+    owned = set(sub.get("owned_eps") or []) | set(sub.get("inventory_eps") or [])
     best = {}
     for item in items:
         if not item.get("links") or not title_matches(sub, item["title"]):
@@ -758,7 +805,7 @@ def pick_candidates(sub, items, params):
 
 def pick_all_candidates(sub, items, params):
     """每集全部候选按全局规则打分排序（全部都要模式用）。"""
-    owned = set(sub.get("owned_eps") or [])
+    owned = set(sub.get("owned_eps") or []) | set(sub.get("inventory_eps") or [])
     by_ep = {}
     for item in items:
         if not item.get("links") or not title_matches(sub, item["title"]):
@@ -797,14 +844,24 @@ def pick_reason(item):
     return "，".join(parts)
 
 
+def target_episodes(sub, state=None):
+    """目标集（老版逻辑）：库存缺集 + 下一集；已提交/转存中的不重复找。"""
+    prog = progress_of(sub, state)
+    targets = set(prog["gaps_waiting"])
+    total = prog["total"]
+    nxt = max(prog["latest_submitted"], prog["latest_owned"]) + 1
+    if not total or nxt <= total:
+        targets.add(nxt)
+    return sorted(targets)
+
+
 def wanted_episodes(sub, candidates, params):
-    """决定本轮转哪些集：新集必转；缺集按开关补。"""
+    """决定本轮转哪些集：目标集里找到的才转（缺集按开关）。"""
     prog = progress_of(sub)
-    gaps = set(prog["gaps"])
-    latest = prog["latest"]
+    gaps = set(prog["gaps_waiting"])
     wanted = []
     for ep in sorted(candidates):
-        if ep > latest:
+        if ep > prog["latest_submitted"] and ep > prog["latest_owned"]:
             wanted.append(ep)
         elif ep in gaps and params.get("fill_gaps", True):
             wanted.append(ep)
@@ -816,7 +873,7 @@ def check_finished(sub, params, now=None):
     if not params.get("auto_stop", True):
         return False
     prog = progress_of(sub)
-    if not prog["complete"]:
+    if not prog["complete"]:  # 库存核实收齐才停追；只提交齐不算（还没入库）
         return False
     last = int(sub.get("last_episode_at") or 0)
     if last and (now or _now()) - last < FINISH_BUFFER_HOURS * 3600:
@@ -830,6 +887,11 @@ def retry_delay(attempt):
     return table[min(max(attempt, 1) - 1, len(table) - 1)]
 
 
+def is_already_exists(text):
+    t = str(text or "")
+    return "任务已存在" in t or "already exists" in t.lower() or "请勿重复输入" in t
+
+
 def is_rate_limited(text):
     t = str(text or "")
     return "429" in t or "770004" in t
@@ -841,6 +903,8 @@ def friendly_error(exc):
     low = t.lower()
     if "770004" in t:
         return "网盘提示操作太频繁（770004），本轮已停下冷却，稍后再查"
+    if is_already_exists(t):
+        return "TTD 里已有这个任务，已记为提交成功，不重复提交"
     if "429" in t:
         return "请求太频繁被限流（429），本轮已停下冷却，稍后再查"
     if "ssl" in low or "eof occurred" in low or "certificate" in low:
@@ -883,7 +947,8 @@ def wash_candidates(sub, items, params):
     同规格换字幕组不洗；每集最多洗 2 次；旧规格未知不猜、不洗。"""
     if not params.get("wash_enabled", True):
         return {}
-    owned = set(sub.get("owned_eps") or [])
+    owned = set(sub.get("inventory_eps") or []) if sub.get("inventory_known") \
+        else set(sub.get("owned_eps") or [])
     specs = sub.get("owned_specs") or {}
     best = {}
     for item in items:
@@ -1212,19 +1277,34 @@ def submit_transfer(params, title, link, storage):
         raise RuntimeError("TTD 未识别这个资源链接" + (f"：{why}" if why else ""))
     row = rows[0] if isinstance(rows[0], dict) else {}
     share_url = row.get("share_url") or row.get("url") or link
+    # preview 核验链接一致（老版逻辑）：磁链哈希对不上就不提交，防转错资源
+    want_hash = re.search(r"btih:([A-Za-z0-9]+)", link)
+    got_hash = re.search(r"btih:([A-Za-z0-9]+)", str(share_url))
+    if want_hash and got_hash and want_hash.group(1).lower() != got_hash.group(1).lower():
+        raise RuntimeError("TTD 预览返回的链接与要转存的不一致，已停下不提交")
     # 开发指南与老版都只传 source/provider/link|share_url，目录靠 TTD 默认存放；
     # folder_id/target_folder_id 是猜的字段，不再传，避免被 TTD 拒绝。
     payload = {"source": f"plugin:{PLUGIN_ID}:rss"}
     if kind.startswith("share"):
         provider = row.get("provider") or storage["provider"]
         payload.update(provider=provider, share_url=share_url)
-        result = ttd_call(params, "/api/media/resources/transfer", payload, timeout=5)
+        try:
+            result = ttd_call(params, "/api/media/resources/transfer", payload, timeout=5)
+        except Exception as exc:
+            if is_already_exists(exc):  # 任务已存在 = 更早已提交进 TTD，记成功不重试
+                return {"submitted_count": 1, "already_exists": True, "provider": payload.get("provider")}
+            raise
     else:
         allowed = row.get("supported_targets")
         if allowed is not None and storage["provider"] not in allowed:
             raise RuntimeError(f"这个资源不支持转到{PROVIDER_LABELS.get(storage['provider'], storage['provider'])}")
         payload.update(provider=storage["provider"], link=share_url)
-        result = ttd_call(params, "/api/media/resources/offline", payload, timeout=5)
+        try:
+            result = ttd_call(params, "/api/media/resources/offline", payload, timeout=5)
+        except Exception as exc:
+            if is_already_exists(exc):
+                return {"submitted_count": 1, "already_exists": True, "provider": payload.get("provider")}
+            raise
     if isinstance(result, dict):
         if str(result.get("submitted_count", 1)) != "1":
             raise RuntimeError("TTD 没有受理转存任务（submitted_count="
@@ -1554,12 +1634,15 @@ def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
 # 吸收老版机制：先核 TTD 的 Emby 库存再找资源；转存留账本防重复。
 # 接口异常一律回退现有逻辑，不报错、不阻塞检查。
 
-INVENTORY_PATHS = ("/api/media/inventory", "/api/media/inventory/items",
-                   "/api/media/inventory/shows")
+# 真实接口（对齐老版底层逻辑，自己实现）：先列库存服务器，再分页列作品
+# 按标题/别名匹配，最后按作品 key 查本季 present/missing。
+# 0.4.5 以前猜的 /api/media/inventory 等路径不存在，库存从未生效，
+# 已收只能按提交数估算——这是与影视库对不上的根因。
 INVENTORY_TTL = 6 * 3600
 
 
 def _inventory_rows(data, out=None, depth=0):
+    """兼容旧形状的库存行解析（测试/回退用）。"""
     out = [] if out is None else out
     if depth > 4:
         return out
@@ -1572,15 +1655,11 @@ def _inventory_rows(data, out=None, depth=0):
         if title and isinstance(eps_raw, list):
             eps = []
             for e in eps_raw:
-                if isinstance(e, dict):
-                    v = e.get("ep") or e.get("episode") or e.get("episode_number") or e.get("index")
-                else:
-                    v = e
+                v = e.get("ep") or e.get("episode") or e.get("episode_number") or e.get("index") if isinstance(e, dict) else e
                 if str(v or "").isdigit() and int(v) > 0:
                     eps.append(int(v))
             season = data.get("season") or data.get("season_number") or 0
-            out.append({"title": title,
-                        "season": int(season) if str(season).isdigit() else 0,
+            out.append({"title": title, "season": int(season) if str(season).isdigit() else 0,
                         "eps": sorted(set(eps))})
         for key in ("items", "shows", "data", "inventory", "results", "list"):
             if key in data:
@@ -1588,53 +1667,224 @@ def _inventory_rows(data, out=None, depth=0):
     return out
 
 
+def _title_core(value):
+    """去掉【】括号里的译名差异部分，留核心标题做模糊匹配。"""
+    text = re.sub(r"[【\[（(][^】\]）)]*[】\]）)]", "", str(value or ""))
+    return normalize_title(text)
+
+
+def _bigrams(text):
+    return {text[i:i + 2] for i in range(len(text) - 1)} if len(text) > 1 else {text} if text else set()
+
+
+def _title_similarity(a, b):
+    """译名不同也能匹配：核心标题二元组重合度（循环利息 vs 分期还款）。"""
+    ca, cb = _title_core(a), _title_core(b)
+    if not ca or not cb:
+        return 0.0
+    if ca == cb or ca in cb or cb in ca:
+        return 1.0
+    ba, bb = _bigrams(ca), _bigrams(cb)
+    if not ba or not bb:
+        return 0.0
+    return len(ba & bb) / min(len(ba), len(bb))
+
+
+def _work_names(row):
+    names = [row.get("title"), row.get("name"), row.get("original_title")]
+    aliases = row.get("aliases")
+    if isinstance(aliases, list):
+        names += [a if isinstance(a, str) else (a or {}).get("title") or (a or {}).get("name")
+                  for a in aliases]
+    return [n for n in names if n]
+
+
+def _match_work(sub, works):
+    """按标题/关键词/别名精确匹配，译名不同时模糊唯一匹配（不确定不乱猜）。"""
+    wanted = [sub.get("title"), sub.get("keyword")] + list(sub.get("aliases") or [])
+    wanted_norm = {normalize_title(w) for w in wanted if w}
+    for row in works:
+        if wanted_norm & {normalize_title(n) for n in _work_names(row)}:
+            return row
+    if sub.get("inventory_key"):
+        for row in works:
+            if str(row.get("key") or "") == str(sub["inventory_key"]):
+                return row
+    scored = []
+    for row in works:
+        score = max((_title_similarity(w, n) for w in wanted for n in _work_names(row)),
+                    default=0.0)
+        if score >= 0.55:
+            scored.append((score, row))
+    scored.sort(key=lambda x: -x[0])
+    if scored and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.15):
+        return scored[0][1]
+    return None
+
+
+def _gap_eps(data, season, offset=0):
+    """解析 /gaps 返回：present/missing 集号（兼容季数组/单季对象）。"""
+    if isinstance(data, dict) and isinstance(data.get("seasons"), (list, dict)):
+        data = data["seasons"]
+    row = None
+    if isinstance(data, list):
+        rows = [r for r in data if isinstance(r, dict)
+                and str(r.get("season", r.get("season_number", season))) == str(season)]
+        row = rows[0] if len(rows) == 1 else (data[0] if len(data) == 1 and isinstance(data[0], dict) else None)
+    elif isinstance(data, dict):
+        row = data[str(season)] if str(season) in data and isinstance(data[str(season)], dict) else data
+    if not isinstance(row, dict):
+        return None, None
+    def nums(field):
+        values = row.get(field, row.get(field + "_episodes"))
+        if not isinstance(values, list):
+            return None
+        out = set()
+        for v in values:
+            n = v.get("ep") or v.get("episode") or v.get("episode_number") if isinstance(v, dict) else v
+            if str(n or "").isdigit() and int(n) - offset > 0:
+                out.add(int(n) - offset)
+        return sorted(out)
+    return nums("present"), nums("missing")
+
+
 def fetch_inventory(state, params, caller=None):
-    """读 TTD Emby 库存（缓存 6 小时，含失败负缓存）；异常返回空列表回退。"""
+    """读库存作品列表（缓存 6 小时含负缓存）；失败返回 [] 并记原因。"""
     cache = state.setdefault("inventory_cache", {}) if isinstance(state, dict) else {}
-    if cache.get("ts") and _now() - int(cache["ts"]) < INVENTORY_TTL:
-        return cache.get("items") or []
-    items = []
+    if cache.get("ts") and _now() - int(cache["ts"]) < INVENTORY_TTL and "works" in cache:
+        return cache.get("works") or []
+    works, reason = [], ""
+    call = caller or (lambda prm, path: ttd_call(prm, path, timeout=5))
     if str(params.get("token") or "").strip() or caller:
-        for path in INVENTORY_PATHS:
+        try:
+            data = call(params, "/api/media/inventory/servers")
+            if isinstance(data, dict) and isinstance(data.get("data"), (dict, list)):
+                data = data["data"]
+            servers = data if isinstance(data, list) else (data or {}).get("servers") or (data or {}).get("items") or []
+            servers = [r for r in servers if isinstance(r, dict) and (r.get("id") or r.get("server_id"))]
+            if not servers:
+                reason = "TTD 还没配置库存服务器（影视发现→库存管理），库存未知"
+            else:
+                server = servers[0]
+                if len(servers) > 1 and params.get("inventory_server"):
+                    server = next((r for r in servers
+                                   if str(r.get("id") or r.get("server_id")) == str(params["inventory_server"])),
+                                  server)
+                sid = urllib.parse.quote(str(server.get("id") or server.get("server_id")), safe="")
+                root_path = f"/api/media/inventory/servers/{sid}"
+                token = None
+                deadline = params.get("_fetch_deadline") or (time.time() + 25)
+                for page in range(1, 51):
+                    if page > 1 and time.time() > deadline:
+                        reason = "库存作品太多没查完，下轮继续核对"
+                        break
+                    data = call(params, root_path + f"/works?page={page}&page_size=100")
+                    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                        data = data["data"]
+                    if not isinstance(data, dict) or data.get("error") or data.get("indexing"):
+                        reason = "库存正在同步或接口异常，稍后再核对"
+                        works = []
+                        break
+                    token = data.get("inventory_token", token)
+                    rows = data.get("items") or data.get("works") or []
+                    works.extend(r for r in rows if isinstance(r, dict) and r.get("key"))
+                    pages = (data.get("pagination") or {}).get("pages") or data.get("pages")
+                    if (pages and page >= int(pages)) or (not pages and len(rows) < 100):
+                        break
+                cache.update(server_id=sid, root=root_path, token=token)
+        except Exception as exc:
+            reason = "库存接口读取失败：" + friendly_error(exc)
+            works = []
+    else:
+        reason = "未填 TTD 令牌，库存未知"
+    cache.update(ts=_now(), works=works, items=works, reason=reason)
+    return works
+
+
+def refresh_inventory(state, params, subs=None, caller=None, force=False):
+    """库存先行：检查前先核每部番库里实有集数，写回订阅三态字段。"""
+    subs = subs if subs is not None else state.get("subscriptions") or []
+    stale = [s for s in subs if force or not s.get("inventory_at")
+             or _now() - int(s.get("inventory_at") or 0) >= INVENTORY_TTL]
+    if not stale:
+        return {"checked": 0, "known": sum(1 for s in subs if s.get("inventory_known"))}
+    works = params["_inventory"] if params.get("_inventory") is not None and caller is None \
+        else fetch_inventory(state, params, caller=caller)
+    cache = state.get("inventory_cache") or {}
+    reason = cache.get("reason") or ""
+    call = caller or (lambda prm, path: ttd_call(prm, path, timeout=5))
+    known = 0
+    for sub in stale:
+        row = _match_work(sub, works) if works else None
+        if row is None:
+            sub["inventory_known"] = False
+            sub["inventory_at"] = _now()
+            sub["inventory_reason"] = reason or "库存里没匹配到这部番（译名可能不同），按提交记录估算"
+            continue
+        present = missing = None
+        if isinstance(row.get("present"), list) or isinstance(row.get("episodes"), list) or isinstance(row.get("eps"), list):
+            present, missing = _gap_eps(row, sub.get("season") or 1,
+                                        int(sub.get("ep_offset") or 0))
+            if present is None:
+                present = sorted({int(e) for e in row.get("episodes") or row.get("eps") or []
+                                  if str(e).isdigit() and int(e) > 0})
+        else:
             try:
-                data = caller(params, path) if caller else ttd_call(params, path, timeout=5)
-            except Exception:
+                args = {"key": row.get("key"), "season": int(sub.get("season") or 1)}
+                token = cache.get("token")
+                if token is not None:
+                    args["inventory_token"] = json.dumps(token) if isinstance(token, list) else token
+                data = call(params, (cache.get("root") or "") + "/gaps?"
+                            + urllib.parse.urlencode(args))
+                if isinstance(data, dict) and isinstance(data.get("data"), (dict, list)):
+                    data = data["data"]
+                present, missing = _gap_eps(data, sub.get("season") or 1,
+                                            int(sub.get("ep_offset") or 0))
+            except Exception as exc:
+                sub["inventory_known"] = False
+                sub["inventory_at"] = _now()
+                sub["inventory_reason"] = "库存集号读取失败：" + friendly_error(exc)
                 continue
-            items = _inventory_rows(data)
-            if items:
-                break
-    cache.update(ts=_now(), items=items)
-    return items
+        if present is None:
+            sub["inventory_known"] = False
+            sub["inventory_at"] = _now()
+            sub["inventory_reason"] = "库存返回里没有集号，按提交记录估算"
+            continue
+        sub["inventory_eps"] = present
+        sub["inventory_missing"] = missing or []
+        sub["inventory_known"] = True
+        sub["inventory_at"] = _now()
+        sub["inventory_title"] = _clean_text(row.get("title") or row.get("name"), 200)
+        sub["inventory_key"] = _clean_text(row.get("key"), 200)
+        sub["inventory_reason"] = ""
+        known += 1
+        add_event(state, "check",
+                  f"《{sub['title']}》库存核对：库里已有 {len(present)} 集"
+                  + (f"，缺 {len(missing)} 集" if missing else ""), sub["id"])
+    return {"checked": len(stale), "known": known}
 
 
 def inventory_eps_for(sub, inventory):
-    names = {normalize_title(sub.get("title")), normalize_title(sub.get("keyword"))}
-    names |= {normalize_title(a) for a in sub.get("aliases") or []}
-    names.discard("")
-    eps = set()
-    for row in inventory or []:
-        if normalize_title(row.get("title")) not in names:
-            continue
-        if row.get("season") and int(row["season"]) != int(sub.get("season") or 1):
-            continue
-        eps |= set(row.get("eps") or [])
-    return sorted(eps)
+    row = _match_work(sub, inventory or [])
+    if row is None:
+        return []
+    if isinstance(row.get("eps"), list):
+        return sorted(row["eps"])
+    present, _ = _gap_eps(row, sub.get("season") or 1, int(sub.get("ep_offset") or 0))
+    return present or []
 
 
 def apply_inventory(state, sub, params, inventory=None):
-    """把库存已有集数合并进订阅（只加不减）；返回新增集数。"""
-    if inventory is None:
-        inventory = params.get("_inventory")
-    if inventory is None:
-        inventory = fetch_inventory(state, params)
-    eps = inventory_eps_for(sub, inventory)
-    before = set(sub.get("owned_eps") or [])
-    merged = sorted(before | set(eps))
-    if merged != sorted(before):
-        sub["owned_eps"] = merged
-        add_event(state, "check",
-                  f"《{sub['title']}》库存核对：网盘里已有 {len(merged)} 集，不重复下载", sub["id"])
-    return len(set(merged) - before)
+    """核对一部番库存（只写库存字段，不再冒充已提交）；返回库里集数。"""
+    if inventory is not None:
+        eps = inventory_eps_for(sub, inventory)
+        sub["inventory_eps"] = eps
+        sub["inventory_known"] = bool(inventory)
+        sub["inventory_at"] = _now()
+        sub["inventory_reason"] = "" if inventory else sub.get("inventory_reason") or ""
+        return len(eps)
+    refresh_inventory(state, params, subs=[sub])
+    return len(sub.get("inventory_eps") or [])
 
 
 def _receipt_summary(result):
@@ -1845,7 +2095,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     if budget is None:
         budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
     try:
-        apply_inventory(state, sub, params)
+        apply_inventory(state, sub, params)  # 库存先行：先核库里实有再检索
     except Exception:
         pass
     stats = {"sources": []}
@@ -1886,10 +2136,17 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     submitted_here = 0
     cooled = False
     sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
+    inflight_eps = {int(j.get("ep") or 0) for j in state.get("jobs") or []
+                    if j.get("sub_id") == sub["id"] and j.get("status") == "pending"}
     for idx, (ep, item, is_wash) in enumerate(queue):
         link = item["links"][0]
         digest = link_hash(link)
+        # 防重四层：链接哈希 / 集号已提交或已入库 / 账本 / 在途任务
         if digest in seen or ledger_blocks(state, digest):
+            skipped.append(ep)
+            continue
+        if not is_wash and (ep in inflight_eps or ep in set(sub.get("owned_eps") or [])
+                            or ep in set(sub.get("inventory_eps") or [])):
             skipped.append(ep)
             continue
         if dry_run:
@@ -1914,6 +2171,19 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         try:
             result = submitter(params, item["title"], link, storage)
         except Exception as exc:
+            if is_already_exists(exc):
+                # 502 任务已存在：更早已提交进 TTD，记已提交成功，不排队重试刷接口
+                result = {"submitted_count": 1, "already_exists": True}
+                ledger_record(state, digest, "confirmed", sub["id"], ep,
+                              item["title"], storage, receipt=_receipt_summary(result))
+                seen.add(digest)
+                sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {ep})
+                record_spec(sub, ep, item["title"], wash=is_wash)
+                (washed if is_wash else done).append(ep)
+                add_event(state, "transfer",
+                          f"《{sub['title']}》第 {ep} 集 TTD 里已有任务，已记为提交成功（转存中待整理）",
+                          sub["id"])
+                continue
             ledger_record(state, digest,
                           "unknown" if _ambiguous_error(exc) else "failed",
                           sub["id"], ep, item["title"], storage)
@@ -1924,6 +2194,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             _queue_retry(state, sub, ep, item, storage, str(exc), wash=is_wash)
             if is_rate_limited(exc):
                 state["cooldown_until"] = _now() + 900
+                state["cooldown_source"] = "TTD转存接口"
                 cooled = True
                 remaining += len(queue) - idx - 1
                 add_event(state, "error", "遇到限流（429/770004），本轮立即停下冷却 15 分钟，不重试硬刷", sub["id"])
@@ -2082,6 +2353,16 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
         try:
             result = submitter(params, job["title"], job["link"], job["storage"])
         except Exception as exc:
+            if is_already_exists(exc):
+                result = {"submitted_count": 1, "already_exists": True}
+                ledger_record(state, digest, "confirmed", job.get("sub_id") or "",
+                              job.get("ep") or 0, job["title"], job["storage"],
+                              receipt=_receipt_summary(result))
+                job["status"] = "done"
+                if sub and job["ep"] not in sub["owned_eps"]:
+                    sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+                done += 1
+                continue
             ledger_record(state, digest,
                           "unknown" if _ambiguous_error(exc) else "failed",
                           job.get("sub_id") or "", job.get("ep") or 0,
@@ -2276,11 +2557,31 @@ def enqueue_check(state, only_id="", reason="manual", force_retries=False):
 
 
 def _task_source_plan(state, sub, params):
-    plan = [{"kind": "site", "label": site["name"], "site": site}
-            for site in enabled_sites(state)]
+    """目标集逐站查找：编号已知的番先查蜜柑+专属RSS（一级），
+    目标集齐了就停，不再全查 7 个来源（降频防 429）；其余来源二级兜底。"""
+    cooled = state.get("source_cooldowns") or {}
+    plan = []
+    sites = enabled_sites(state)
+    primary_sites = [x for x in sites if x["id"] == MIKAN_SITE_ID] if sub.get("mikan_id") else sites
+    other_sites = [x for x in sites if x not in primary_sites]
+    for site in primary_sites:
+        if int(cooled.get(site["name"]) or 0) <= _now():
+            plan.append({"kind": "site", "label": site["name"], "site": site, "tier": 1})
     for label, url in _rss_sources(sub, params, sites_view(state)):
-        plan.append({"kind": "rss", "label": label, "url": url})
+        if int(cooled.get(label) or 0) <= _now():
+            plan.append({"kind": "rss", "label": label, "url": url, "tier": 1})
+    for site in other_sites:
+        if int(cooled.get(site["name"]) or 0) <= _now():
+            plan.append({"kind": "site", "label": site["name"], "site": site, "tier": 2})
     return plan
+
+
+def _targets_covered(state, sub, params, items):
+    targets = target_episodes(sub, state)
+    if not targets:
+        return True
+    found = pick_candidates(sub, _dedupe_items(items), effective_params(state, params, sub))
+    return all(ep in found for ep in targets)
 
 
 def _dedupe_items(items):
@@ -2327,11 +2628,6 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
         task["budget_left"] = limits["total"]
     budget = {"left": int(task["budget_left"]), "interval": limits["interval"],
               "submitted": int(task.get("submitted") or 0), "batch_left": 1}
-    if "_inventory" not in params:
-        try:
-            params = {**params, "_inventory": fetch_inventory(state, params)}
-        except Exception:
-            params = {**params, "_inventory": []}
     subs = {s["id"]: s for s in state["subscriptions"]}
 
     def persist():
@@ -2354,6 +2650,10 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 persist()
                 continue
             if task["sources"] is None:
+                try:
+                    refresh_inventory(state, params, subs=[sub])  # 库存先行再检索
+                except Exception:
+                    pass
                 task["sources"] = _task_source_plan(state, sub, params)
                 task["source_pos"] = 0
                 task["items"] = []
@@ -2365,6 +2665,12 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 continue
             if task["source_pos"] < len(task["sources"]):
                 source = task["sources"][task["source_pos"]]
+                if source.get("tier") == 2 and _targets_covered(state, sub, params, task["items"]):
+                    # 一级来源已找齐目标集，二级来源不查了（齐了就停，防 429）
+                    task["source_pos"] = len(task["sources"])
+                    sub["check_progress"] = "目标集已找齐，开始转存"
+                    persist()
+                    continue
                 try:
                     if source["kind"] == "site":
                         found, errs = _fetch_site_source(
@@ -2378,8 +2684,14 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                     found = []
                     errs = [f"{source['label']}读取失败：{friendly_error(exc)}"]
                     if is_rate_limited(exc):
-                        state["cooldown_until"] = _now() + 900
-                        add_event(state, "error", "检查遇到限流（429/770004），停下冷却 15 分钟", sub["id"])
+                        # 来源级 429（如 Nyaa）：只停这个来源 30 分钟，其他来源继续，
+                        # 不再整轮冷却；TTD/115 转存 429 才全局冷却
+                        state.setdefault("source_cooldowns", {})[source["label"]] = _now() + 1800
+                        errs = [f"{source['label']}请求太频繁被限流（429），这个来源先停 30 分钟，其他来源继续查"]
+                        add_event(state, "error", errs[0], sub["id"])
+                if any(is_rate_limited(e) for e in errs):
+                    state.setdefault("source_cooldowns", {})[source["label"]] = _now() + 1800
+                    errs = [f"{source['label']}请求太频繁被限流（429），这个来源先停 30 分钟，其他来源继续查"]
                 task["items"] = (task["items"] + found)[:600]
                 task["errors"].extend(errs)
                 task["source_pos"] += 1
@@ -2529,11 +2841,6 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
         state["last_result"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完再查（防风控）"
         return {"results": [], "rss_results": [], "retries": {"done": 0, "failed": 0},
                 "summary": state["last_result"]}
-    if "_inventory" not in params:
-        try:
-            params = {**params, "_inventory": fetch_inventory(state, params)}
-        except Exception:
-            params = {**params, "_inventory": []}
     limits = rate_limits(effective_params(state, params))
     budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
     if only_id:  # 立即检查：失败队列马上可重提，不被退避锁死（仍受限速额度）
