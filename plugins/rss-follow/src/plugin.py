@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.17 —— TgtoDrive 插件。
+"""自动追番 0.4.18 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.17"
+VERSION = "0.4.18"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -188,6 +188,8 @@ def default_state():
         "transfer_window": {},
         "search_cache": {},
         "poster_neg_purge_0415": True,
+        "pace_reset_0418": True,
+        "transfer_pace": {},
         "last_transfer_sub": "",
     }
 
@@ -263,6 +265,16 @@ def _migrate_legacy(raw):
             state["transfer_window"] = {}
         if not isinstance(state.get("search_cache"), dict):
             state["search_cache"] = {}
+        if not isinstance(state.get("transfer_pace"), dict):
+            state["transfer_pace"] = {}
+        # 0.4.18：快档实机触发 115 限流 770004（约1分钟连交近20集）。
+        # 升级一次性把默认快档切回安全档；之后用户自己再选快档不干预。
+        if not raw.get("pace_reset_0418"):
+            gp = state.get("global_pick") if isinstance(state.get("global_pick"), dict) else {}
+            if gp.get("fill_speed") == "fast":
+                gp["fill_speed"] = "normal"
+                state["global_pick"] = gp
+            state["pace_reset_0418"] = True
         # 0.4.15：0.4.14 补图 2 秒封顶超时会把「没海报」写进 6 小时
         # 负缓存、搜索缓存也存了无海报结果，海报被毒化一直不回来。
         # 升级后一次性清掉负缓存与搜索缓存（正缓存保留），重新补图。
@@ -740,7 +752,7 @@ def sub_view(state, sub, params):
     # 0.4.13 两行分清同时进行：查找一行、转存一行，各跑各的
     tq = [j for j in state.get("transfer_queue") or [] if j.get("sub_id") == sub["id"]]
     tq_all = len(state.get("transfer_queue") or [])
-    limits = rate_limits(effective_params(state, params, sub))
+    limits = adaptive_limits(state, effective_params(state, params, sub))
     if step:
         search_line = "查找：" + step
     elif sub.get("search_state"):
@@ -1106,7 +1118,7 @@ def friendly_error(exc):
     t = str(exc or "")
     low = t.lower()
     if "770004" in t:
-        return "网盘提示操作太频繁（770004），本轮已停下冷却，稍后再查"
+        return "115网盘限流（770004，操作太频繁），已停下冷却，队列保留稍后自动继续"
     if is_already_exists(t):
         return "TTD 里已有这个任务，已记为提交成功，不重复提交"
     if "429" in t:
@@ -1192,31 +1204,126 @@ def record_spec(sub, ep, title, wash=False):
     specs[str(ep)] = new
 
 
-# 补齐速度三档（参考老版转存逻辑：提交间隔约5秒落盘、手动一批3集、
-# 回执核对、429升级冷却；老版不慢是因为一批多集+间隔短，不是无间隔连发。
-# 我们此前慢的真因是心跳每分钟只交1集+每轮3集+续补等30分钟，间隔本身不长。）
+# 补齐速度三档（0.4.18 安全线内最快，用户定版：要快但稳定不触发风控）。
+# 实机证据：0.4.14 快档每批15集、间隔0.5秒，16:31 起连交，
+# 约1分钟交近20集后 115 返回 770004 限流（16:32 第29集失败），
+# 冷却后 16:48 再交又触发。安全线远低于此：默认档每批4集、间隔3秒
+# （心跳每分钟一批，实际约4集/分钟，约为触发速率的1/5），
+# 单轮总量封顶24集；快档降为可选并明示可能触发115限流。
+# 搜索不考虑防风控、全速并发；只有转存提交走这套节奏。
 FILL_SPEEDS = {
-    # 每部每轮 / 全轮 / 提交间隔秒 / 每批(每分钟心跳)提交集数 / 续补等待秒
-    # 0.4.14 用户定版：搜索不考虑防风控；转存大幅放开默认快档，
-    # 只保留遇429/770004立即停冷却这一道保险，不硬刷。
-    "slow":   {"per_sub": 12, "total": 24,  "interval": 3,   "batch": 3,  "refill": 300},
-    "normal": {"per_sub": 24, "total": 48,  "interval": 1,   "batch": 6,  "refill": 60},
-    "fast":   {"per_sub": 60, "total": 120, "interval": 0.5, "batch": 15, "refill": 30},
+    # 每部每轮 / 全轮总量封顶 / 提交间隔秒 / 每批(每分钟心跳)集数 / 续补等待秒
+    "slow":   {"per_sub": 8,  "total": 16, "interval": 6, "batch": 2, "refill": 600},
+    "normal": {"per_sub": 12, "total": 24, "interval": 3, "batch": 4, "refill": 300},
+    "fast":   {"per_sub": 20, "total": 40, "interval": 2, "batch": 6, "refill": 300},
 }
-FILL_SPEED_LABELS = {"slow": "慢（最稳）", "normal": "正常",
-                     "fast": "快（默认，遇限流自动停下冷却）"}
+FILL_SPEED_LABELS = {"slow": "慢（最稳）", "normal": "正常（默认，安全线内最快）",
+                     "fast": "快（可能触发115限流770004，慎选）"}
+# 每分钟提交上限（滚动窗口）：默认档8集/分钟，远低于实机触发的约20集/分钟
+PACE_PER_MIN_CAP = {"slow": 4, "normal": 8, "fast": 12}
 
 
 def fill_speed_of(params):
-    v = str((params or {}).get("fill_speed") or "fast")
-    return v if v in FILL_SPEEDS else "fast"
+    v = str((params or {}).get("fill_speed") or "normal")
+    return v if v in FILL_SPEEDS else "normal"
 
 
 def rate_limits(params):
-    """补齐/洗版限速三档，默认正常。429/770004 仍立即停轮冷却。"""
+    """补齐/洗版限速三档，默认安全档。429/770004 立即停轮冷却。"""
     if params.get("_page"):
-        return {"per_sub": 15, "total": 30, "interval": 0.5, "batch": 15, "refill": 30}
+        return dict(FILL_SPEEDS["normal"])
     return dict(FILL_SPEEDS[fill_speed_of(params)])
+
+
+def _pace(state):
+    pace = state.setdefault("transfer_pace", {})
+    if not isinstance(pace, dict):
+        pace = state["transfer_pace"] = {}
+    pace.setdefault("level", 0)          # 自适应降速档位 0..3
+    pace.setdefault("submit_times", [])  # 最近提交时刻（滚动窗口）
+    pace.setdefault("success_streak", 0)
+    pace.setdefault("learned_per_min", 0)  # 触发后记住的安全上限
+    pace.setdefault("limit_count", 0)
+    pace.setdefault("last_limit_at", 0)
+    return pace
+
+
+def _pace_recent(state, window=60):
+    pace = _pace(state)
+    now = _now()
+    pace["submit_times"] = [t for t in pace["submit_times"]
+                             if isinstance(t, (int, float)) and now - t < 180][-120:]
+    return [t for t in pace["submit_times"] if now - t < window]
+
+
+def pace_cap(state, params):
+    cap = PACE_PER_MIN_CAP[fill_speed_of(params)]
+    learned = int(_pace(state).get("learned_per_min") or 0)
+    return max(2, min(cap, learned)) if learned else cap
+
+
+def adaptive_limits(state, params):
+    """自适应逼近但不越线：接近每分钟上限自动拉长间隔、减小每批；
+    触发过限流后档位升高，节奏记住并变慢，成功攒够才慢慢恢复。"""
+    limits = rate_limits(params)
+    pace = _pace(state)
+    level = max(0, min(3, int(pace.get("level") or 0)))
+    if level:
+        limits["interval"] = min(12, round(limits["interval"] * (1.5 ** level), 1))
+        limits["batch"] = max(1, limits["batch"] - level)
+        limits["total"] = max(8, limits["total"] // (level + 1))
+        limits["per_sub"] = max(4, limits["per_sub"] // (level + 1))
+    cap = pace_cap(state, params)
+    recent = len(_pace_recent(state))
+    limits["per_min_cap"] = cap
+    if recent >= max(2, int(cap * 0.7)):
+        # 接近安全线：提前降速，不等触发
+        limits["interval"] = min(15, limits["interval"] * 2)
+        limits["batch"] = max(1, limits["batch"] - 1)
+    return limits
+
+
+def pace_blocked(state, params):
+    """滚动1分钟提交数已达安全上限：本批先不交，下分钟再交。"""
+    return len(_pace_recent(state)) >= pace_cap(state, params)
+
+
+def pace_record_submit(state):
+    _pace(state)["submit_times"].append(_now())
+    _pace_recent(state)
+
+
+def pace_record_success(state):
+    pace = _pace(state)
+    pace["success_streak"] = int(pace.get("success_streak") or 0) + 1
+    if pace["success_streak"] >= 40 and int(pace.get("level") or 0) > 0:
+        pace["level"] = int(pace["level"]) - 1  # 稳定跑够40集才恢复一档
+        pace["success_streak"] = 0
+        add_event(state, "transfer",
+                  "转存已稳定跑了一阵，节奏恢复一档（仍在安全线内）")
+
+
+def _note_rate_limit(state, exc, sub_id=""):
+    """触发限流：立即冷却15分钟 + 自适应降速并记住安全节奏，下次不重蹈。"""
+    pace = _pace(state)
+    recent = len(_pace_recent(state))
+    cap_now = PACE_PER_MIN_CAP.get("normal", 8)
+    learned = max(2, int(recent * 0.6)) if recent >= 4 else max(2, cap_now // 2)
+    old = int(pace.get("learned_per_min") or 0)
+    pace["learned_per_min"] = min(old, learned) if old else learned
+    pace["level"] = min(3, int(pace.get("level") or 0) + 1)
+    pace["success_streak"] = 0
+    pace["limit_count"] = int(pace.get("limit_count") or 0) + 1
+    pace["last_limit_at"] = _now()
+    state["cooldown_until"] = _now() + 900
+    is115 = "770004" in str(exc or "")
+    state["cooldown_source"] = "115网盘限流" if is115 else "TTD转存接口限流"
+    who = "115网盘限流（770004，操作太频繁）" if is115 else "转存请求太频繁被限流（429）"
+    add_event(state, "error",
+              f"{who}，转存先停15分钟冷却，队列保留不丢；"
+              f"已记住安全节奏：之后每分钟最多交{pace['learned_per_min']}集、"
+              f"间隔拉长，不再按刚才的速度连交", sub_id)
+    return pace
 
 
 def fill_eta_minutes(remaining, limits):
@@ -1227,7 +1334,10 @@ def fill_eta_minutes(remaining, limits):
         return 0
     batch = max(1, limits["batch"]); total = max(1, limits["total"])
     minutes = -(-remaining // batch)
-    minutes += ((remaining - 1) // total) * max(1, round(limits["refill"] / 60))
+    # 单轮总量封顶的续补等待：交满一轮本身已花的时间抵扣等待
+    rounds = (remaining - 1) // total
+    wait = max(0, round(limits["refill"] / 60) - (-(-total // batch)))
+    minutes += rounds * wait
     return minutes
 
 
@@ -1240,7 +1350,7 @@ def rules_summary(state, params):
     eff = effective_params(state, params)
     q = {"auto": "最高画质", "2160": "4K", "1080": "1080P", "720": "720P", "any": "分辨率不限"}.get(str(eff.get("quality") or "1080"), "1080P")
     sub_t = {"sc": "简体优先", "tc": "繁体优先", "both": "简繁都行", "any": "字幕不限"}.get(str(eff.get("subtitle") or "sc"), "简体优先")
-    _lim = rate_limits(eff)
+    _lim = adaptive_limits(state, eff)
     speed = (f"{FILL_SPEED_LABELS[fill_speed_of(eff)]}"
              f"（每批{_lim['batch']}集、间隔{_lim['interval']}秒）")
     wash = "开（只洗明显更好的）" if eff.get("wash_enabled", True) else "关"
@@ -2459,7 +2569,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     budget 为全轮共享额度 {left, interval}，防补齐一次提交太多触发风控。"""
     submitter = submitter or submit_transfer
     params = effective_params(state, params, sub)
-    limits = rate_limits(params)
+    limits = adaptive_limits(state, params)
     if budget is None:
         budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
     try:
@@ -2560,6 +2670,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         budget["submitted"] = budget.get("submitted", 0) + 1
         submitted_here += 1
         ledger_record(state, digest, "submitted", sub["id"], ep, item["title"], storage)
+        pace_record_submit(state)
         try:
             result = submitter(params, item["title"], link, storage)
         except Exception as exc:
@@ -2585,15 +2696,14 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
                       sub["id"])
             _queue_retry(state, sub, ep, item, storage, str(exc), wash=is_wash)
             if is_rate_limited(exc):
-                state["cooldown_until"] = _now() + 900
-                state["cooldown_source"] = "TTD转存接口"
+                _note_rate_limit(state, exc, sub["id"])
                 cooled = True
                 remaining += len(queue) - idx - 1
-                add_event(state, "error", "遇到限流（429/770004），本轮立即停下冷却 15 分钟，不重试硬刷", sub["id"])
                 break
             continue
         ledger_record(state, digest, "confirmed", sub["id"], ep, item["title"],
                       storage, receipt=_receipt_summary(result))
+        pace_record_success(state)
         seen.add(digest)
         rng = item.get("_range")
         add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
@@ -2629,6 +2739,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
                 budget["batch_submitted"] = budget.get("batch_submitted", 0) + 1
             budget["left"] -= 1; budget["submitted"] += 1; submitted_here += 1
             ledger_record(state, more_digest, "submitted", sub["id"], ep, more["title"], storage)
+            pace_record_submit(state)
             try:
                 result = submitter(params, more["title"], more["links"][0], storage)
             except Exception as exc:
@@ -2638,7 +2749,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
                 failed.append({"ep": ep, "error": friendly_error(exc)})
                 _queue_retry(state, sub, ep, more, storage, str(exc))
                 if is_rate_limited(exc):
-                    state["cooldown_until"] = _now() + 900
+                    _note_rate_limit(state, exc, sub["id"])
                     cooled = True
                     break
                 continue
@@ -2756,7 +2867,10 @@ def _pick_transfer(state, limits):
 def submit_one_transfer(state, params, submitter=None):
     """从转存队列交一集。返回 True=交了一集（成功或失败都算推进）。"""
     submitter = submitter or submit_transfer
-    limits = rate_limits(effective_params(state, params))
+    eff = effective_params(state, params)
+    limits = adaptive_limits(state, eff)
+    if pace_blocked(state, eff):
+        return False  # 已达每分钟安全上限，本批先停，下分钟心跳再交
     job = _pick_transfer(state, limits)
     if job is None:
         return False
@@ -2777,6 +2891,7 @@ def submit_one_transfer(state, params, submitter=None):
     if digest in seen or ledger_blocks(state, digest):
         return True  # 已交过，跳过不重复提交
     ledger_record(state, digest, "submitted", job["sub_id"], ep, title, storage)
+    pace_record_submit(state)
     try:
         result = submitter(params, title, job["link"], storage)
     except Exception as exc:
@@ -2793,13 +2908,11 @@ def submit_one_transfer(state, params, submitter=None):
                           f"《{sub['title']}》第 {ep} 集转存失败：{friendly_error(exc)}，会自动再试",
                           sub["id"])
             if is_rate_limited(exc):
-                state["cooldown_until"] = _now() + 900
-                state["cooldown_source"] = "TTD转存接口"
-                add_event(state, "error",
-                          "遇到限流（429/770004），转存先停 15 分钟冷却，队列保留不丢")
+                _note_rate_limit(state, exc, job.get("sub_id") or "")
             return True
     ledger_record(state, digest, "confirmed", job["sub_id"], ep, title,
                   storage, receipt=_receipt_summary(result))
+    pace_record_success(state)
     seen.add(digest)
     state["seen_links"] = sorted(seen)[-5000:]
     if sub:
@@ -2825,7 +2938,7 @@ def submit_one_transfer(state, params, submitter=None):
 
 def transfer_queue_view(state, params):
     queue = state.get("transfer_queue") or []
-    limits = rate_limits(effective_params(state, params))
+    limits = adaptive_limits(state, effective_params(state, params))
     return {"queued": len(queue),
             "eta_text": fill_eta_text(len(queue), limits) if queue else "",
             "progress_text": (f"转存队列：还剩 {len(queue)} 集，"
@@ -2854,7 +2967,7 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
     submitter = submitter or submit_transfer
     subs = {s["id"]: s for s in state["subscriptions"]}
     done = failed = 0
-    limits = rate_limits(effective_params(state, params))
+    limits = adaptive_limits(state, effective_params(state, params))
     if budget is None:
         budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
     sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
@@ -2903,6 +3016,7 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
                           job.get("ep") or 0, job["title"], job["storage"])
         ledger_record(state, digest, "submitted", job.get("sub_id") or "",
                       job.get("ep") or 0, job["title"], job["storage"])
+        pace_record_submit(state)
         try:
             result = submitter(params, job["title"], job["link"], job["storage"])
         except Exception as exc:
@@ -2931,8 +3045,7 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
                     add_event(state, "error", f"RSS监控重试多次仍失败：{job['title'][:60]}")
             failed += 1
             if is_rate_limited(exc):
-                state["cooldown_until"] = _now() + 900
-                add_event(state, "error", "重试遇到限流（429/770004），本轮立即停下冷却 15 分钟")
+                _note_rate_limit(state, exc, job.get("sub_id") or "")
                 break
             continue
         ledger_record(state, digest, "confirmed", job.get("sub_id") or "",
@@ -3029,6 +3142,7 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
             budget["left"] -= 1
             budget["submitted"] = budget.get("submitted", 0) + 1
         ledger_record(state, digest, "submitted", "", 0, item["title"], storage)
+        pace_record_submit(state)
         try:
             receipt_result = submitter(params, item["title"], link, storage)
         except Exception as exc:
@@ -3038,8 +3152,7 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
             result["failed"].append({"title": item["title"], "error": friendly_error(exc)})
             _queue_retry_rss(state, monitor, item, storage, str(exc))
             if is_rate_limited(exc):
-                state["cooldown_until"] = _now() + 900
-                add_event(state, "error", "RSS监控遇到限流（429/770004），本轮立即停下冷却 15 分钟")
+                _note_rate_limit(state, exc)
                 break
             continue
         ledger_record(state, digest, "confirmed", "", 0, item["title"],
@@ -3241,7 +3354,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
     deadline = time.time() + time_budget
     params = {**params, "_fetch_deadline": deadline}
     fetcher = fetcher or make_fetcher(params, timeout=2.5)
-    limits0 = rate_limits(effective_params(state, params))
+    limits0 = adaptive_limits(state, effective_params(state, params))
     sleep_fn = params.get("_sleep") or (time.sleep if submitter is None
                                         or submitter is submit_transfer
                                         else (lambda _: None))
@@ -3268,7 +3381,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
         return {"status": "transferring",
                 "progress_text": transfer_queue_view(state, params)["progress_text"]}
     task["status"] = "running"
-    limits = rate_limits(effective_params(state, params))
+    limits = adaptive_limits(state, effective_params(state, params))
     if task.get("budget_left") is None:
         task["budget_left"] = limits["total"]
     budget = {"left": int(task["budget_left"]), "interval": limits["interval"],
@@ -3478,7 +3591,7 @@ def _finish_check_task(state, task, params):
         summary += f"，备用网址转存 {rss_moved} 条"
     if state["pending_fill"]:
         summary += (f"；转存还剩 {state['pending_fill']} 集，"
-                    f"{fill_eta_text(state['pending_fill'], rate_limits(effective_params(state, params)))}")
+                    f"{fill_eta_text(state['pending_fill'], adaptive_limits(state, effective_params(state, params)))}")
     summary += "。"
     state["last_result"] = summary
     task["summary"] = summary
@@ -3526,7 +3639,7 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
         state["last_result"] = f"先休息 {mins} 分钟防限流，到点再查。"
         return {"results": [], "rss_results": [], "retries": {"done": 0, "failed": 0},
                 "summary": state["last_result"]}
-    limits = rate_limits(effective_params(state, params))
+    limits = adaptive_limits(state, effective_params(state, params))
     budget = {"left": limits["total"], "interval": limits["interval"], "submitted": 0}
     if only_id:  # 立即检查：失败队列马上可重提，不被退避锁死（仍受限速额度）
         for job in state.get("jobs", []):
@@ -4358,7 +4471,7 @@ def dashboard(state, params):
             "searching": sum(1 for s in subs if s.get("checking")),
             "transfer_queued": len(state.get("transfer_queue") or []),
             "transfer_eta": fill_eta_text(len(state.get("transfer_queue") or []),
-                                          rate_limits(effective_params(state, params))),
+                                          adaptive_limits(state, effective_params(state, params))),
         },
     }
 
@@ -4567,7 +4680,7 @@ def handle_page_action(action, payload, context):
                                      "fill_speed", "wash_enabled")
                                     if k in payload}
             if state["global_pick"].get("fill_speed") not in FILL_SPEEDS:
-                state["global_pick"]["fill_speed"] = "fast"
+                state["global_pick"]["fill_speed"] = "normal"
             state["global_pick"]["wash_enabled"] = bool(state["global_pick"].get("wash_enabled", True))
             state["global_pick"]["allow_collection"] = bool(state["global_pick"].get("allow_collection", False))
             add_event(state, "settings", "全局选择已保存。" + rules_summary(state, params))
@@ -4779,7 +4892,7 @@ def run(params, context):
     interval = int(str(params.get("interval") or "6")) * 3600
     manual = bool(params.get("manual"))
     elapsed = _now() - int(state.get("last_check") or 0)
-    _refill = rate_limits(effective_params(state, params))["refill"]
+    _refill = adaptive_limits(state, effective_params(state, params))["refill"]
     # 转存队列独立推进：不靠重新查找续补，队列在就每分钟交一批
     pending = bool(state.get("transfer_queue"))
     retry_due = any(j.get("status") == "pending"

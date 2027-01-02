@@ -389,8 +389,10 @@ function openModal(title, html) {
 }
 function closeModal() { $("#modal").hidden = true; document.body.style.overflow = ""; }
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("#modal").hidden) closeModal();
-  if (e.key === "Escape" && DATA && DATA._searchOpen) { DATA._searchOpen = false; DATA._subKw = ""; render(DATA); }
+  if (e.key !== "Escape") return;
+  if (!$("#modal").hidden) { closeModal(); return; }
+  if (DATA && DATA._view === "log") { showView("home"); render(DATA); return; }
+  if (DATA && DATA._searchOpen) { DATA._searchOpen = false; DATA._subKw = ""; render(DATA); }
 });
 $("#modal").addEventListener("click", (e) => { if (e.target === $("#modal")) closeModal(); });
 $("#modal-close").onclick = closeModal;
@@ -542,7 +544,7 @@ function globalPickSummary() {
   if (g.codec === "h264") parts.push("H264");
   if (g.groups) parts.push("优先字幕组 " + g.groups);
   parts.push(g.pick_mode === "all" ? "每集全部都要" : "每集只选最好的一个");
-  parts.push({slow:"补齐慢（每批3集）",normal:"补齐正常（每批6集）",fast:"补齐快（每批15集）"}[g.fill_speed] || "补齐快（每批15集）");
+  parts.push({slow:"补齐慢（每批2集）",normal:"补齐正常（每批4集，安全线内最快）",fast:"补齐快（每批6集，可能触发115限流）"}[g.fill_speed] || "补齐正常（每批4集，安全线内最快）");
   parts.push(g.wash_enabled === false ? "洗版关" : "洗版开（只洗明显更好的）");
   parts.push(g.allow_collection ? "要合集" : "不要合集");
   return parts.join(" · ");
@@ -943,10 +945,10 @@ function openGlobalPick() {
       <input id="gp-ban" value="${esc(g.exclude_words || "")}" placeholder="例如：生肉, 预告"></div>
     <div class="zf-field"><label><input type="checkbox" id="gp-collection" style="width:auto"
       ${g.allow_collection ? "checked" : ""}> 要合集（默认不要，只追单集）</label></div>
-    ${sel("gp-speed", "补齐速度（补旧番时分批转存；越快提交越密，限流风险越高）", g.fill_speed || "fast",
-      [["slow", "慢（最稳，每批3集、间隔3秒）"],
-       ["normal", "正常（每批6集、间隔1秒，30集约5分钟）"],
-       ["fast", "快（默认，每批15集、间隔0.5秒，30集约2分钟；遇429自动停下冷却）"]])}
+    ${sel("gp-speed", "补齐速度（转存提交节奏；搜索不受影响、全速。115限流770004是连交太密触发的）", g.fill_speed || "normal",
+      [["slow", "慢（最稳，每批2集、间隔6秒，30集约17分钟）"],
+       ["normal", "正常（默认，安全线内最快：每批4集、间隔3秒，30集约8分钟）"],
+       ["fast", "快（每批6集、间隔2秒，30集约5分钟；可能触发115限流770004，慎选）"]])}
     <div class="zf-field"><label><input type="checkbox" id="gp-wash" style="width:auto"
       ${g.wash_enabled === false ? "" : "checked"}> 洗版（已有集出现明显更好的才换，如720→1080、繁体→简体；旧文件不删）</label></div>
     <div class="zf-savebar" id="gp-savebar" hidden><span>有改动，还没保存</span>

@@ -9,6 +9,9 @@
 .zf-hero-btns{display:flex;gap:9px;flex-wrap:wrap}
 .zf-hero-btn{font-size:15px;font-weight:700;padding:11px 18px;border-radius:12px;border:1.5px solid rgba(255,255,255,.65);background:rgba(255,255,255,.14);color:#fff;cursor:pointer;min-height:46px}
 .zf-hero-btn:hover{background:rgba(255,255,255,.28)}
+.zf-back-btn{font-size:17px;font-weight:800;padding:13px 22px;min-height:52px;border-width:2px}
+.zf-log-hero{align-items:center;justify-content:flex-start}
+#modal-close{font-size:16px;font-weight:800;min-height:48px;padding:11px 20px}
 .zf-btn{font-size:15px;padding:9px 15px;border-radius:11px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit;cursor:pointer;min-height:42px}
 .zf-btn:hover{border-color:#2563eb}
 .zf-btn:focus-visible,.zf-result:focus-visible,.zf-hero-btn:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid rgba(37,99,235,.55);outline-offset:2px}

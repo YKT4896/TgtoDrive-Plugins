@@ -20,13 +20,11 @@
     <div id="cards-more"></div>
   </div>
   <div id="log-view" hidden>
-    <header class="zf-hero">
+    <header class="zf-hero zf-log-hero">
+      <button id="btn-log-back" class="zf-hero-btn zf-back-btn" aria-label="退出追更记录，返回我的追番">← 退出 · 返回我的追番</button>
       <div class="zf-hero-main">
         <h1>追更记录</h1>
-        <p class="zf-hero-sub">查找和转存发生了什么，一句话一条</p>
-      </div>
-      <div class="zf-hero-btns">
-        <button id="btn-log-back" class="zf-hero-btn">← 返回我的追番</button>
+        <p class="zf-hero-sub">查找和转存发生了什么，一句话一条（按 Esc 也能退出）</p>
       </div>
     </header>
     <div id="log-filters"></div>
@@ -35,7 +33,7 @@
   </div>
   <div id="modal" class="zf-modal" hidden>
     <div class="zf-modal-box">
-      <div class="zf-modal-head"><h2 id="modal-title"></h2><button id="modal-close" class="zf-btn" aria-label="关闭">✕</button></div>
+      <div class="zf-modal-head"><h2 id="modal-title"></h2><button id="modal-close" class="zf-btn zf-back-btn" aria-label="关闭">✕ 关闭</button></div>
       <div id="modal-body"></div>
     </div>
   </div>
