@@ -22,20 +22,20 @@
   {
    "id": "mikan-rss",
    "name": "自动追番",
-   "version": "0.4.8",
+   "version": "0.4.9",
    "description": "订阅番剧：内置蜜柑、动漫花园等常用资源站，与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
    "author": "一颗糖",
    "category": "番剧订阅",
    "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.8/mikan-rss-v0.4.8.zip",
-   "sha256": "7ea252cb1a15337ffedab9258bb94a36d8c69c3b5d963238f622ed67e51158c9",
-   "size": 77753,
+   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.9/mikan-rss-v0.4.9.zip",
+   "sha256": "64c9beddecbf9a0f834328b2f65e5028b6faa20b86c503e479fecbe8c8c19dc4",
+   "size": 81124,
    "python_requires": ">=3.13",
    "requirements": [
     "p115client>=0.0.9.0.2"
    ],
    "status": "active",
-   "notice": "0.4.8：不影响其他功能（空闲心跳毫秒跳过、单批3秒、轮询降频、影视探索搜索封顶3秒）；卡片一行看清缺几集（区间压缩）；搜索换核心词变体+蜜柑编号接口补全+Bangumi发现兜底；按集早停（核心命中定下、分辨率阶梯降级）。"
+   "notice": "0.4.9：搜索去重（一部番一张卡、来源合并）；站点瀑布（蜜柑先查够好就停，无效才下一站）；搜索卡片快捷追更；只搜几个字蜜柑也能搜（短词命中+变体扩展）。"
   }
  ]
 }

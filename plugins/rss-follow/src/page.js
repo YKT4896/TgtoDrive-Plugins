@@ -494,7 +494,7 @@ function followGlobalHtml() {
 function openAdd() {
   let selected = null;
   openModal("添加番剧", `
-    <p class="zf-hint">输入番名就会搜你添加的全部资源站；查不到再用 RSS 备用。不用填任何网址。</p>
+    <p class="zf-hint">输入番名按顺序搜资源站（蜜柑先查，够好就停）；只搜几个字也行。点「快捷追更」直接按全局默认订阅。</p>
     <div class="zf-step">第 1 步：输入番名，点搜索</div>
     <div class="zf-row"><input id="s-keyword" class="zf-big-input" placeholder="例如：葬送的芙莉莲"><button class="zf-btn zf-primary zf-big" id="s-go">搜索</button></div>
     <div class="zf-step">第 2 步：点中你要追的那部</div>
@@ -532,12 +532,15 @@ function openAdd() {
       const res = await call("search_anime", {keyword: kw});
       const list = (res.results || []).length
         ? `<div class="zf-results">${res.results.map((r, i) => `
-          <button type="button" class="zf-result" data-i="${i}">
-            ${posterHtml(r.poster, r.title, "zf-result-poster")}
-            <span class="zf-result-title">${esc(r.title)}</span>
-            <span class="zf-result-meta">${r.year ? esc(r.year) + " 年 · " : ""}第 ${r.season || 1} 季 · 已更新到第 ${r.latest_ep} 集</span>
-            <span class="zf-result-meta">来源：${esc(r.source || "RSS备用")}${(r.feeds || []).length > 1 ? " · " + r.feeds.length + " 个备用源" : ""}</span>
-          </button>`).join("")}</div>` : "";
+          <div class="zf-result" data-i="${i}">
+            <button type="button" class="zf-result-main" data-i="${i}">
+              ${posterHtml(r.poster, r.title, "zf-result-poster")}
+              <span class="zf-result-title">${esc(r.title)}</span>
+              <span class="zf-result-meta">${r.year ? esc(r.year) + " 年 · " : ""}第 ${r.season || 1} 季 · 已更新到第 ${r.latest_ep} 集</span>
+              <span class="zf-result-meta">来源：${esc(r.source || "RSS备用")}${(r.feeds || []).length > 1 ? " · " + r.feeds.length + " 个备用源" : ""}</span>
+            </button>
+            <button type="button" class="zf-btn zf-primary zf-quick" data-quick="${i}">快捷追更</button>
+          </div>`).join("")}</div>` : "";
       const sugg = (res.suggestions || []).length
         ? `<p>没找到对的？名字可能和登记的不一样，点一个词再搜：${res.suggestions.map((s) =>
             `<button class="zf-btn" data-sugg="${esc(s)}">${esc(s)}</button>`).join(" ")}</p>` : "";
@@ -547,10 +550,28 @@ function openAdd() {
         b.onclick = () => {
           selected = res.results[Number(b.dataset.i)];
           $("#s-results").querySelectorAll(".zf-result").forEach((x) => x.classList.remove("zf-selected"));
-          b.classList.add("zf-selected");
+          b.closest(".zf-result").classList.add("zf-selected");
           renderConfirm();
           notice("已选好《" + selected.title + "》，点最下面「开始追番」就行。");
           $("#s-confirm").scrollIntoView({behavior: "smooth", block: "nearest"});
+        };
+      });
+      $("#s-results").querySelectorAll("button[data-quick]").forEach((b) => {
+        b.onclick = async () => {
+          const r = res.results[Number(b.dataset.quick)];
+          b.disabled = true; b.textContent = "订阅中…";
+          try {
+            render(await call("add_sub", {
+              title: r.title, season: r.season || 1,
+              feed_url: r.feed_url || "", feeds: r.feeds || [],
+              keyword: r.keyword || r.title,
+              poster: r.poster || "", mikan_id: r.mikan_id || 0, episode_hash: r.episode_hash || "",
+              year: r.year || "", total_eps: r.total_eps || 0, air_weekday: r.air_weekday || 0,
+              storage: {}, pick: {},
+            }));
+            closeModal();
+            notice("已快捷追更《" + r.title + "》，按全局默认，点「立即检查」开始追。");
+          } catch (e) { b.disabled = false; b.textContent = "快捷追更"; notice("订阅失败：" + (e.message || e)); }
         };
       });
       $("#s-results").querySelectorAll("button[data-sugg]").forEach((b) => {

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.8 —— TgtoDrive 插件。
+"""自动追番 0.4.9 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.8"
+VERSION = "0.4.9"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -1594,6 +1594,7 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
                                           "year": "", "detail_url": ""})
                 row["poster"] = row.get("poster") or item.get("poster") or ""
                 row["mikan_id"] = row.get("mikan_id") or item.get("mikan_id") or 0
+                row["episode_hash"] = row.get("episode_hash") or item.get("episode_hash") or ""
                 row["latest_ep"] = max(row["latest_ep"], ep or 0)
                 row.setdefault("_items", []).append(item)
                 if len(row["samples"]) < 3:
@@ -1613,74 +1614,79 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
 
 
 def search_sites(keyword, state, params, fetcher=None):
-    """搜全部启用资源站（内置常用站+自定义站），合并海报卡片并标来源。
+    """站点瀑布搜索：按优先级逐站查，前站够好就停，无效才下一站。
 
-    译名不同搜不到时自动换核心词变体在蜜柑/动漫花园重试（实测：
-    全称「借出去的魔力要用【分期还款】强制征收」各站0结果，核心词可达）。
-    结果够好够多就早停，不把5个站全查完拖慢搜索。
+    顺序：蜜柑计划（搜索RSS+编号）→动漫花园→ACG.RIP镜像站→Nyaa→
+    ACG.RIP→自加站。只搜几个字（如「葬送的」）蜜柑搜索RSS本身就能
+    命中；原词无果/太弱时先在本站换核心词变体扩展（译名不同时
+    「借出去的魔力要用【分期还款】强制征收」靠核心词命中登记名），
+    本站实在无效才去下一站。结果统一去重合并，一部番一张卡。
+    返回 (结果, 错误列表, 有无启用站, 瀑布记录大白话)。
     """
     deadline = time.time() + 8
     params = {**params, "_fetch_deadline": deadline}
-    merged, errors = {}, []
-    custom = enabled_sites(state)
+    errors, trail, all_rows = [], [], []
+    sites = enabled_sites(state)
 
-    def run_sites(sites, kw):
-        for index, site in enumerate(sites):
-            if time.time() > deadline:
-                break
-            if index:
-                time.sleep(0.2)  # 串行限速，不连打资源站
-            rows, pattern, err = search_one_site(site, kw, params, fetcher, deadline)
-            if pattern and site.get("search_pattern") != pattern:
-                for saved in state.get("sites") or []:
-                    if saved.get("id") == site.get("id"):
-                        saved["search_pattern"] = pattern  # 缓存模式，下次直达
+    def best_score(rows):
+        return max((r.get("score") or 0 for r in rows), default=0)
+
+    for index, site in enumerate(sites):
+        if time.time() > deadline:
+            trail.append(f"{site['name']}没来得及查（搜索超时保护）")
+            break
+        if index:
+            time.sleep(0.2)  # 串行限速，不连打资源站
+        site_rows, site_err, tried = [], "", [keyword]
+        rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
+        site_rows, site_err = rows, err
+        for row in site_rows:
+            row["score"] = max(row.get("score") or 0, _relevance(keyword, row["title"]))
+        # 本站原词无果/太弱：先在本站扩展变体词（短词/译名差异靠这个），
+        # 只给前两个优先站和「还没任何结果」时扩展，省时间防风控
+        if best_score(site_rows) < 0.5 and (index < 2 or not all_rows):
+            for variant in search_variants(keyword)[1:5]:
+                if time.time() > deadline - 1:
+                    break
+                tried.append(variant)
+                time.sleep(0.2)
+                vrows, vpattern, verr = search_one_site(site, variant, params, fetcher, deadline)
+                pattern = pattern or vpattern
+                for row in vrows:
+                    row["score"] = max(row.get("score") or 0, _relevance(keyword, row["title"]))
+                site_rows.extend(vrows)
+                if best_score(site_rows) >= 0.5:
+                    break
+        if pattern and site.get("search_pattern") != pattern:
             for saved in state.get("sites") or []:
                 if saved.get("id") == site.get("id"):
-                    saved["last_status"] = "ok" if rows else ("error" if err else "empty")
-                    saved["last_error"] = friendly_error(err) if err else ""
-                    saved["last_check"] = _now()
-            if err and not rows:
-                errors.append(f"资源站「{site['name']}」：{friendly_error(err)}")
-            for row in rows:
-                # 变体命中按原词重算相关度，宽词不虚高
-                row["score"] = max(row.get("score") or 0, _relevance(keyword, row["title"]))
-                row["source"] = f"资源站「{site['name']}」"
-                k = normalize_title(row["title"]) + f"#{row['season']}"
-                if k in merged:
-                    old = merged[k]
-                    old["latest_ep"] = max(old["latest_ep"], row["latest_ep"])
-                    old["poster"] = old["poster"] or row["poster"]
-                    old["feeds"] = list(dict.fromkeys(old["feeds"] + row["feeds"]))
-                    old["mikan_id"] = old.get("mikan_id") or row.get("mikan_id") or 0
-                    old["score"] = max(old["score"], row["score"])
-                    if row["source"] not in old["source"]:
-                        old["source"] += "、" + row["source"]
-                else:
-                    merged[k] = row
-            # 早停：已有高相关结果且卡片够选，不再查剩下的站拖慢搜索
-            if merged and max(r["score"] for r in merged.values()) >= 0.85 and len(merged) >= 10:
-                break
-
-    primary = [x for x in custom if x["id"] in (MIKAN_SITE_ID, "dmhy")] or custom[:2]
-    secondary = [x for x in custom if x not in primary]
-    run_sites(primary, keyword)
-    best = max((r["score"] for r in merged.values()), default=0)
-    if best < 0.5:
-        # 译名不同：先在命中率最高的站换核心词，别把时间耗在全站原词上
-        for variant in search_variants(keyword)[1:6]:
-            if time.time() > deadline - 1:
-                break
-            run_sites(primary, variant)
-            if max((r["score"] for r in merged.values()), default=0) >= 0.5:
-                break
-    if max((r["score"] for r in merged.values()), default=0) < 0.95:
-        run_sites(secondary, keyword)
-    results = sorted(merged.values(), key=lambda r: (-r["score"], -r["latest_ep"]))[:20]
-    for r in results:
-        r.pop("_items", None)
-    return results, errors, bool(custom)
-
+                    saved["search_pattern"] = pattern  # 缓存模式，下次直达
+        for saved in state.get("sites") or []:
+            if saved.get("id") == site.get("id"):
+                saved["last_status"] = "ok" if site_rows else ("error" if site_err else "empty")
+                saved["last_error"] = friendly_error(site_err) if site_err else ""
+                saved["last_check"] = _now()
+        for row in site_rows:
+            row["source"] = f"资源站「{site['name']}」"
+            row["sources"] = [row["source"]]
+            row.pop("_items", None)
+        all_rows.extend(site_rows)
+        deduped = dedupe_search_results(all_rows)
+        if site_rows:
+            trail.append(f"{site['name']}找到 {len(dedupe_search_results(site_rows))} 部"
+                         + (f"（换词试了{'、'.join(tried[1:])}）" if len(tried) > 1 else ""))
+        elif site_err:
+            errors.append(f"资源站「{site['name']}」：{friendly_error(site_err)}")
+            trail.append(f"{site['name']}查不了（{friendly_error(site_err)}），去下一站")
+        else:
+            trail.append(f"{site['name']}没找到，去下一站")
+        # 瀑布早停：前站结果够好够全就停，不再查后面的站
+        if deduped and best_score(deduped) >= 0.7:
+            if index < len(sites) - 1:
+                trail.append("结果够好了，不再查后面的站")
+            break
+    results = dedupe_search_results(all_rows)[:20]
+    return results, errors, bool(sites), "；".join(trail)
 
 def _fetch_site_source(sub, state, params, site, fetcher, deadline):
     """查一个资源站找这部番的条目。返回 (items, errors)。"""
@@ -1734,6 +1740,8 @@ def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
     if stats is not None:
         stats.setdefault("sources", []).extend(site["name"] for site in sites)
     for index, site in enumerate(sites):
+        if items and _targets_covered(state, sub, params, items):
+            break  # 瀑布早停：前站找齐目标集，后面的站不查
         if index:
             time.sleep(0.3)  # 串行限速
         if time.time() > deadline:
@@ -2278,6 +2286,9 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         apply_inventory(state, sub, params)  # 库存先行：先核库里实有再检索
     except Exception:
         pass
+    if int(sub.get("mikan_id") or 0):  # 蜜柑专属RSS常挂订阅，瀑布早停也不丢
+        feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(sub['mikan_id'])}"
+        sub["feeds"] = list(dict.fromkeys((sub.get("feeds") or []) + [feed]))[:20]
     stats = {"sources": []}
     if prefetched is not None:
         # 后台分批已逐个来源查完，这里直接选源转存，不再联网检索
@@ -2285,8 +2296,11 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     else:
         items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
                                     state=state, phase="site", stats=stats)
-        rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
-                                            state=state, phase="rss", stats=stats)
+        if items and _targets_covered(state, sub, params, items):
+            rss_items, rss_errors = [], []  # 资源站已找齐，RSS备用不用查
+        else:
+            rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
+                                                state=state, phase="rss", stats=stats)
         errors.extend(rss_errors)
         seen_keys = {link_hash(i["links"][0]) if i.get("links") else normalize_title(i["title"])
                      for i in items}
@@ -2741,26 +2755,30 @@ def enqueue_check(state, only_id="", reason="manual", force_retries=False):
 
 
 def _task_source_plan(state, sub, params):
-    """目标集逐站查找：编号已知的番先查蜜柑+专属RSS（一级），
-    目标集齐了就停，不再全查 7 个来源（降频防 429）；其余来源二级兜底。"""
+    """站点瀑布计划：蜜柑→蜜柑专属RSS→动漫花园→ACG.RIP镜像站→Nyaa→
+    ACG.RIP→自加站→其他RSS备用。前站目标集找齐就停，无效才下一站
+    （advance_check_task 每查完一个来源就判早停）。"""
     cooled = state.get("source_cooldowns") or {}
     plan = []
     sites = enabled_sites(state)
-    # 来源顺序按命中率：蜜柑/动漫花园先查（实测命中率最高），其余二级；
-    # 目标集核心命中就早停，不再查二级（用户要求按集早停）
-    primary_sites = [x for x in sites if x["id"] == MIKAN_SITE_ID] if sub.get("mikan_id") else sites[:2]
-    other_sites = [x for x in sites if x not in primary_sites]
-    for site in primary_sites:
+    rss = _rss_sources(sub, params, sites_view(state))
+    mikan_rss = [(label, url) for label, url in rss if "蜜柑" in label]
+    other_rss = [(label, url) for label, url in rss if "蜜柑" not in label]
+    for site in sites:
         if int(cooled.get(site["name"]) or 0) <= _now():
-            plan.append({"kind": "site", "label": site["name"], "site": site, "tier": 1})
-    for label, url in _rss_sources(sub, params, sites_view(state)):
+            plan.append({"kind": "site", "label": site["name"], "site": site})
+        if site.get("id") == MIKAN_SITE_ID:
+            for label, url in mikan_rss:
+                if int(cooled.get(label) or 0) <= _now():
+                    plan.append({"kind": "rss", "label": label, "url": url})
+    if not any(s.get("id") == MIKAN_SITE_ID for s in sites):
+        for label, url in mikan_rss:
+            if int(cooled.get(label) or 0) <= _now():
+                plan.append({"kind": "rss", "label": label, "url": url})
+    for label, url in other_rss:
         if int(cooled.get(label) or 0) <= _now():
-            plan.append({"kind": "rss", "label": label, "url": url, "tier": 1})
-    for site in other_sites:
-        if int(cooled.get(site["name"]) or 0) <= _now():
-            plan.append({"kind": "site", "label": site["name"], "site": site, "tier": 2})
+            plan.append({"kind": "rss", "label": label, "url": url})
     return plan
-
 
 def _targets_covered(state, sub, params, items):
     """按集早停判定：每个目标集都命中核心条件才整轮停。
@@ -2885,8 +2903,8 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 continue
             if task["source_pos"] < len(task["sources"]):
                 source = task["sources"][task["source_pos"]]
-                if source.get("tier") == 2 and _targets_covered(state, sub, params, task["items"]):
-                    # 目标集每集都核心命中，二级来源不查了（按集早停，防风控省时间）
+                if task["items"] and _targets_covered(state, sub, params, task["items"]):
+                    # 瀑布早停：前站目标集每集都核心命中，后面的站不查了
                     task["early_stop"] = early_stop_note(
                         state, sub, params, task["items"],
                         task["source_pos"], len(task["sources"]))
@@ -3125,6 +3143,9 @@ _T2S = dict(zip(
     "强制循环贷还征收魔导师战斗异世界转生恋爱学园樱龙剑圣骑士团国王后宫双绝对无敌"
     "进击巨灵梦幻岛屿边境村庄伙伴觉醒复仇进化庞大长年亲爱丽丝结缘约会大作战"
     "实况显示画质繁体简体字幕组译制发布网络云盘链接档案名称标题简介详情页签"))
+_T2S.update(dict(zip(
+    "蓮傳說們這個來時間點開關門問聞響歡樂憶懷應慶戲槍鐵銀銅鋼鏡錄鎖鑰閃陽陰電霧靜顯風飛飯飲館馬驗驚體髮鳥鳳鶴鹽麥黃齊龜歲歷歸殘殺氣決沒淚滿漢滅滄漁潛潤潔濤濟濱瀧灣燈營爭爺爾牆壯奧奪奮妝婦媽嬌孫寧寶寵審寫寬尋導屬層岡嶺巔帥帶幫幹幾庫廟廠廣彈彌彎彙徹恆惡惱慘慣慮憂憑憐懶懼戶拋捨掃掛採揮損搖搗搶摯擊擋擔據擠擬擴擺擾攔攜攝敵數斂斬斷於昇晉暈暢暫曉書會朧條棄棟棲楊楓業極榮構槓樁樞標樸樹橋機橫檢櫃欄權殞毀",
+    "莲传说们这个来时间点开关门问闻响欢乐忆怀应庆戏枪铁银铜钢镜录锁钥闪阳阴电雾静显风飞饭饮馆马验惊体发鸟凤鹤盐麦黄齐龟岁历归残杀气决没泪满汉灭沧渔潜润洁涛济滨泷湾灯营争爷尔墙壮奥夺奋妆妇妈娇孙宁宝宠审写宽寻导属层冈岭巅帅带帮干几库庙厂广弹弥弯汇彻恒恶恼惨惯虑忧凭怜懒惧户抛舍扫挂采挥损摇捣抢挚击挡担据挤拟扩摆扰拦携摄敌数敛斩断于升晋晕畅暂晓书会胧条弃栋栖杨枫业极荣构杠桩枢标朴树桥机横检柜栏权殒毁")))
 _S2T = {}
 for _k, _v in _T2S.items():  # 同形字优先映射回自身，避免 制→製 这类误转
     _S2T.setdefault(_v, _k)
@@ -3216,6 +3237,110 @@ def _relevance(keyword, title):
     return hit / len(grams)
 
 
+def _season_from_title(title, default=1):
+    """从标题认季号：第二季/S2/2nd Season/Season 2，认不出用 default。"""
+    text = str(title or "")
+    m = re.search(r"第([一二三四五六七八九十\d]+)[季期]", text)
+    if m:
+        return _cn_number(m.group(1)) or default
+    m = re.search(r"(?i)\bS(\d{1,2})(?:E\d+)?\b", text) or \
+        re.search(r"(?i)\b(\d)(?:st|nd|rd|th)\s+season\b", text) or \
+        re.search(r"(?i)\bseason\s*(\d{1,2})\b", text)
+    if m:
+        return int(m.group(1))
+    return default
+
+
+def _canonical_title(title):
+    """去重用标准番名：提取干净名 + 繁转简 + 去季后缀。
+
+    实测重复根因：同一部番各站标题繁简不同（芙莉莲/芙莉蓮）、带英文
+    别名/杂质前缀，归一化后对不上，一部番出四张卡。
+    """
+    name = extract_show_name(title, str(title or ""))
+    name = _convert_script(name, _T2S)
+    return normalize_title(name)
+
+
+def _row_quality(row):
+    """合并时挑哪张卡当主卡：有海报/有蜜柑编号/标题干净短/相关度高。"""
+    title = str(row.get("title") or "")
+    clean = 0 if re.search(r"[\[【\]】/]|代理|新番\]|[A-Za-z]{4,}", title) else 1
+    return (1 if normalize_poster_url(row.get("poster")) else 0,
+            1 if int(row.get("mikan_id") or 0) else 0,
+            clean, row.get("score") or 0, -len(title))
+
+
+def dedupe_search_results(rows):
+    """搜索结果去重合并：一部番一张卡（不同季分开）。
+
+    同蜜柑编号+同季、标准名相同+同季、或标准名互为前缀（杂质标题
+    包着干净名）都合并；来源/备用源合并显示，海报取最好一张，
+    无海报的重复卡不单独出现。
+    """
+    merged = []
+    for row in rows or []:
+        row = dict(row)
+        row["season"] = _season_from_title(row.get("title"), int(row.get("season") or 1))
+        row["title"] = _convert_script(extract_show_name(row.get("title"), row.get("title")), _T2S)
+        row["keyword"] = row.get("keyword") or row["title"]
+        if normalize_title(row["keyword"]) != _canonical_title(row["title"]):
+            row["keyword"] = row["title"]
+        canon = _canonical_title(row["title"])
+        target = None
+        for old in merged:
+            if old["season"] != row["season"]:
+                continue
+            old_canon = _canonical_title(old["title"])
+            same_id = (int(old.get("mikan_id") or 0) and
+                       int(old.get("mikan_id") or 0) == int(row.get("mikan_id") or 0))
+            prefix = (min(len(canon), len(old_canon)) >= 4 and
+                      (canon.startswith(old_canon) or old_canon.startswith(canon)))
+            if same_id or canon == old_canon or prefix:
+                target = old
+                break
+        if target is None:
+            row["sources"] = list(dict.fromkeys(row.get("sources") or
+                                                ([row["source"]] if row.get("source") else [])))
+            merged.append(row)
+            continue
+        # 主卡取质量好的那张，字段互补
+        if _row_quality(row) > _row_quality(target):
+            keep = {k: target.get(k) for k in
+                    ("sources", "feeds", "samples", "latest_ep", "poster", "mikan_id",
+                     "episode_hash", "year", "total_eps", "air_weekday", "score")}
+            target.update(row)
+            for k, v in keep.items():
+                if k in ("sources", "feeds", "samples"):
+                    target[k] = list(dict.fromkeys((v or []) + (target.get(k) or [])))
+                elif k in ("latest_ep", "score"):
+                    target[k] = max(v or 0, target.get(k) or 0)
+                else:
+                    target[k] = target.get(k) or v
+        else:
+            target["latest_ep"] = max(target.get("latest_ep") or 0, row.get("latest_ep") or 0)
+            target["score"] = max(target.get("score") or 0, row.get("score") or 0)
+            target["poster"] = target.get("poster") or row.get("poster") or ""
+            target["mikan_id"] = target.get("mikan_id") or row.get("mikan_id") or 0
+            target["episode_hash"] = target.get("episode_hash") or row.get("episode_hash") or ""
+            target["year"] = target.get("year") or row.get("year") or ""
+            target["total_eps"] = target.get("total_eps") or row.get("total_eps") or 0
+            target["air_weekday"] = target.get("air_weekday") or row.get("air_weekday") or 0
+            target["feeds"] = list(dict.fromkeys((target.get("feeds") or []) + (row.get("feeds") or [])))
+            target["samples"] = list(dict.fromkeys(
+                (target.get("samples") or []) + (row.get("samples") or [])))[:3]
+            target["sources"] = list(dict.fromkeys(
+                (target.get("sources") or []) + (row.get("sources") or
+                                                 ([row["source"]] if row.get("source") else []))))
+        target["source"] = "、".join(target.get("sources") or [])
+    for row in merged:
+        row["source"] = "、".join(row.get("sources") or ([row["source"]] if row.get("source") else []))
+    if any(re.search(r"[\u4e00-\u9fff]", r["title"]) for r in merged):
+        # 有中文卡时，纯英文残名卡（Sousou 这类提取残留）不单独出现
+        merged = [r for r in merged if re.search(r"[\u4e00-\u9fff]", r["title"])]
+    return sorted(merged, key=lambda r: (-(r.get("score") or 0), -(r.get("latest_ep") or 0)))
+
+
 def extract_show_name(title, fallback=""):
     """从发布标题提取番名：先剥字幕组前缀，再切集数/别名后缀。
 
@@ -3225,10 +3350,17 @@ def extract_show_name(title, fallback=""):
     text = re.sub(r"★[^★]*★", " ", text)                            # ★01月新番★
     text = re.sub(r"^\s*[\[【][^\]】]*[\]】]\s*", "", text)      # 字幕组前缀
     text = re.sub(r"(?i)^\s*(?:1080p|720p|2160p|4k)\]?\s*[-–—]?\s*", "", text)  # 残留分辨率前缀
-    text = re.sub(r"^[^\[【]{1,6}[\]】]\s*[\[【]", "", text)  # 国漫][番名 残留前缀
+    # 残留杂质前缀：「代理商粤语]番名」「1月新番][番名 第二季][英文名」
+    for _ in range(3):
+        cleaned = re.sub(r"^[^\[【]{1,12}[\]】]\s*[\[【]?", "", text)
+        if cleaned == text:
+            break
+        text = cleaned
     text = text.strip(" ]】[【")
-    text = text.strip(" [【")
-    text = re.split(r"\s+/\s+", text)[0]                          # 英文别名
+    text = re.split(r"\s*[/|]\s*", text)[0]                       # 英文别名
+    text = re.split(r"_[A-Za-z]", text)[0]                        # 番名_Sousou...
+    text = re.sub(r"[\[【][^\]】]*$", "", text)                   # [合集/[01-10] 等尾巴
+    text = re.sub(r"\s+[A-Za-z][A-Za-z0-9 .'-]*$", "", text)     # 尾巴英文别名
     text = re.sub(r"(?i)\s+(?:4k|2160p|1080p|720p)\s*$", "", text)  # 尾巴分辨率
     text = re.split(r"\s[-–—]\s*\d{1,4}\b", text)[0]             # - 07 集号
     text = re.sub(r"[\[【]\s*\d{1,4}\s*[\]】].*$", "", text)      # [07] 集号
@@ -3299,8 +3431,7 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
                 row["samples"].append(item["title"][:120])
         if found and max(r["score"] for r in found.values()) >= 0.5:
             break
-    ranked = sorted(found.values(),
-                    key=lambda r: (-r["score"], -r["latest_ep"], r["title"]))
+    ranked = dedupe_search_results(list(found.values()))
     results = [r for r in ranked if r["score"] >= 0.12][:20] or ranked[:3]
     best = results[0]["score"] if results else 0
     suggestions = [v for v in variants if v not in tried][:6] if best < 0.5 else []
@@ -3346,7 +3477,7 @@ def search_bangumi(keyword, params, fetcher=None):
                            "source": "Bangumi发现（资源靠资源站/RSS追）"}
         if rows and max(r["score"] for r in rows.values()) >= 0.5:
             break
-    return sorted(rows.values(), key=lambda r: -r["score"])[:10]
+    return dedupe_search_results(list(rows.values()))[:10]
 
 
 def fetch_poster(title, params, fetcher=None, cache=None):
@@ -3726,10 +3857,10 @@ def handle_page_action(action, payload, context):
     if action == "search_anime":
         keyword = payload.get("keyword", "")
         params = {**params, "_fetch_deadline": time.time() + 7}
-        site_results, site_errors, has_sites = search_sites(keyword, state, params)
+        site_results, site_errors, has_sites, trail = search_sites(keyword, state, params)
         if site_results:
             detail = {"results": site_results, "suggestions": [], "tried": [],
-                      "source": "site", "note": "已查全部启用资源站（内置常用站+你添加的站）"}
+                      "source": "site", "note": "按顺序查站：" + trail}
         else:
             detail = search_anime_detail(keyword, params)
             detail["source"] = "rss"
