@@ -107,8 +107,13 @@ function render(data) {
     const close = bar.querySelector("#sub-search-close");
     if (close) close.onclick = () => { DATA._searchOpen = false; DATA._subKw = ""; render(DATA); };
     const si = bar.querySelector("#sub-search");
-    if (si) si.oninput = () => { DATA._subKw = si.value; const pos = si.selectionStart; render(DATA);
-      const n = $("#sub-search"); n.focus(); n.setSelectionRange(pos, pos); };
+    if (si) {
+      si.oninput = () => { DATA._subKw = si.value; const pos = si.selectionStart; render(DATA);
+        const n = $("#sub-search"); n.focus(); n.setSelectionRange(pos, pos); };
+      si.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); DATA._subKw = si.value.trim(); render(DATA); }
+      });
+    }
   }
   const batch = DATA._batch || {};
   const batchBar = $("#batch-bar");
@@ -588,8 +593,11 @@ function openAdd() {
       </div>${followGlobalHtml()}`;
     $("#f-save").disabled = false;
   };
+  let searching = false;
   const doSearch = async (kw) => {
-    if (!kw) return;
+    if (!kw || searching) return;
+    searching = true;
+    const goBtn = $("#s-go"); if (goBtn) { goBtn.disabled = true; goBtn.textContent = "搜索中…"; }
     selected = null;
     renderConfirm();
     $("#s-keyword").value = kw;
@@ -654,8 +662,12 @@ function openAdd() {
         b.onclick = () => doSearch(b.dataset.sugg);
       });
     } catch (e) { $("#s-results").innerHTML = "搜索失败：" + esc(e.message || e); }
+    finally { searching = false; const b = $("#s-go"); if (b) { b.disabled = false; b.textContent = "搜索"; } }
   };
   $("#s-go").onclick = () => doSearch($("#s-keyword").value.trim());
+  $("#s-keyword").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); doSearch($("#s-keyword").value.trim()); }
+  });
   $("#f-save").onclick = async () => {
     if (!selected) { notice("先在第 1 步搜番，再点中第 2 步的一张卡片。"); return; }
     try {

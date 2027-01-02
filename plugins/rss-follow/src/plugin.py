@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.15 —— TgtoDrive 插件。
+"""自动追番 0.4.16 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.15"
+VERSION = "0.4.16"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -4041,7 +4041,7 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
         poster, year, weekday = "", "", 0
         _cn = "一二三四五六七八九十"
         season_title = f"{title} 第{_cn[season-1] if 1 <= season <= 10 else season}季" if season > 1 else title
-        for kw in ([season_title] if season > 1 else []) + search_variants(title)[:2]:
+        for kw in ([season_title] if season > 1 else []) + search_variants(title)[:4]:
             url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
                    + "?type=2&responseGroup=small&max_results=5")
             try:
@@ -4096,7 +4096,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
     时间由调用方扣掉）；补到的海报写正缓存，下次秒出。
     """
     cache = state.setdefault("poster_cache", {})
-    head = list(results or [])[:6]
+    head = list(results or [])[:20]  # 所有卡片都要有图（0.4.16），不再只补前6张
     if not head:
         return results
     deadline = time.time() + max(0.5, budget)
@@ -4106,6 +4106,22 @@ def enrich_search_posters(results, state, params, budget=6.0):
         row["poster"] = normalize_poster_url(row.get("poster"))
         if row["poster"]:
             return True
+        # 已订阅同番同季海报直接复用（0.4.16）：S1 已在主页有图，
+        # 搜索卡却要重新走 Bangumi 兜底，NAS 代理下失败就占位字
+        for sub in state.get("subscriptions") or []:
+            sp = normalize_poster_url(sub.get("poster"))
+            if not sp:
+                continue
+            same_id = (int(row.get("mikan_id") or 0)
+                       and int(sub.get("mikan_id") or 0) == int(row["mikan_id"]))
+            same_show = (_canonical_title(sub.get("title")) == _canonical_title(row.get("title"))
+                         and int(sub.get("season") or 1) == int(row.get("season") or 1))
+            if same_id or same_show:
+                row["poster"] = sp
+                row["year"] = row.get("year") or sub.get("year") or ""
+                if int(sub.get("mikan_id") or 0) and not int(row.get("mikan_id") or 0):
+                    row["mikan_id"] = int(sub["mikan_id"])
+                return True
         season = int(row.get("season") or 1)
         for key in (f"mikan:{int(row['mikan_id'])}" if int(row.get("mikan_id") or 0) else "",
                     f"{normalize_title(row.get('title'))}#s{season}"):
@@ -4133,7 +4149,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
             if int(row.get("mikan_id") or 0) and not row.get("poster"):
                 meta = fetch_mikan_meta(int(row["mikan_id"]), pparams)
                 if meta:
-                    row["poster"] = meta.get("poster") or ""
+                    row["poster"] = meta.get("poster") or row.get("poster") or ""
                     row["year"] = row.get("year") or meta.get("year") or ""
                     row["total_eps"] = meta.get("total_eps") or row.get("total_eps") or 0
                     row["air_weekday"] = meta.get("weekday") or row.get("air_weekday") or 0
@@ -4141,7 +4157,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
                 # Bangumi 分季兜底：不再重复打单集页/编号接口
                 meta = fetch_poster_meta(row["title"], pparams, cache=cache,
                                          season=int(row.get("season") or 1))
-                row["poster"] = meta.get("poster") or ""
+                row["poster"] = meta.get("poster") or row.get("poster") or ""
                 row["year"] = row.get("year") or meta.get("year") or ""
         if int(row.get("mikan_id") or 0):
             feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(row['mikan_id'])}"
@@ -4172,6 +4188,39 @@ def enrich_search_posters(results, state, params, budget=6.0):
         except Exception:
             pass
         pool.shutdown(wait=False)
+    # 还没图的再重试一轮（0.4.16）：清掉本轮可能写入的负缓存键，
+    # 用剩余预算多路兜底，不占位了事
+    missing = [r for r in head if not normalize_poster_url(r.get("poster"))]
+    if missing and time.time() < deadline - 0.3:
+        for row in missing:
+            cache.pop(f"{normalize_title(row.get('title'))}#s{int(row.get('season') or 1)}", None)
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        pool = ThreadPoolExecutor(max_workers=len(missing))
+        futures = [pool.submit(enrich, row) for row in missing]
+        try:
+            for fut in as_completed(futures, timeout=max(0.1, deadline - time.time())):
+                fut.result()
+        except Exception:
+            pass
+        pool.shutdown(wait=False)
+    # 同番同季其他卡已有图就借用（0.4.16）：台配/中台粤配这类
+    # 变体卡单独补不到图时不占位，借同季正卡海报
+    def _borrow_key(row):
+        t = re.sub(r"^(台配|中台粤配|国配|粤配)[\s\-·:：]*", "", str(row.get("title") or ""))
+        return (_canonical_title(t), int(row.get("season") or 1))
+    have = {}
+    for row in head:
+        if normalize_poster_url(row.get("poster")):
+            have.setdefault(_borrow_key(row), row["poster"])
+    for row in head:
+        if normalize_poster_url(row.get("poster")):
+            continue
+        key = _borrow_key(row)
+        for (canon, season), poster in have.items():
+            if season == key[1] and (canon == key[0] or key[0].startswith(canon)
+                                     or canon.startswith(key[0])):
+                row["poster"] = poster
+                break
     return results
 
 
