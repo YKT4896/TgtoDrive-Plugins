@@ -154,6 +154,7 @@ function render(data) {
           ${gapText ? `<div class="zf-line" style="color:#b91c1c;font-weight:700">${gapText}</div>` : ""}
           ${s.next_ep_text ? `<div class="zf-line">下一集 ${esc(s.next_ep_text)}</div>` : ""}
           <div class="zf-storage">${esc(storageText(s))}</div>
+          ${s.check_progress ? `<div class="zf-line" style="color:#2563eb;font-weight:700">${esc(s.check_progress)}</div>` : ""}
           ${s.last_check_summary ? `<div class="zf-storage">上次检查：${esc(s.last_check_summary)}</div>` : ""}
           ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
           <div class="zf-card-btns">
@@ -261,14 +262,26 @@ function renderRecords(data) {
     };
   });
 }
+let pollTimer = null;
+function maybePoll(data) {
+  const task = data && data.check_task;
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  if (task && task.active) {
+    if (task.progress_text) notice(task.progress_text + "（页面会自动刷新进度）");
+    pollTimer = setTimeout(refresh, 5000);
+  }
+}
 async function refresh() {
-  try { render(await call("dashboard")); }
+  try { const d = await call("dashboard"); render(d); maybePoll(d); }
   catch (e) { notice("加载失败：" + (e.message || e)); }
 }
 async function cardAction(act, id) {
   const sub = (DATA.subscriptions || []).find((s) => s.id === id);
   try {
-    if (act === "check") { notice("正在检查《" + sub.title + "》…"); render(await call("check_one", {id})); notice("检查完成"); }
+    if (act === "check") {
+      const d = await call("check_one", {id});
+      render(d); notice(d.note || "已开始检查，稍后刷新看进度"); maybePoll(d);
+    }
     if (act === "toggle") render(await call("toggle_sub", {id}));
     if (act === "archive") { render(await call("archive_sub", {id})); notice(sub.archived ? "已取消归档，恢复追更" : "已归档，不再检查这部番"); }
     if (act === "delete") {
@@ -580,7 +593,7 @@ async function openStorage() {
     catch (e) { $("#g-note").textContent = "核对失败：" + (e.message || e); }
   };
   $("#g-retry").onclick = async () => {
-    try { render(await call("retry_failed")); closeModal(); notice("已重试失败的转存"); }
+    try { const d = await call("retry_failed"); render(d); closeModal(); notice(d.note || "已开始重试，稍后刷新看记录"); maybePoll(d); }
     catch (e) { notice("重试失败：" + (e.message || e)); }
   };
 }
@@ -813,7 +826,7 @@ $("#btn-records").onclick = () => {
 };
 $("#btn-check").onclick = async () => {
   notice("正在检查全部订阅…结果看下面追更记录。");
-  try { render(await call("check_now")); notice("检查完成，结果在追更记录里。"); }
+  try { const d = await call("check_now"); render(d); notice(d.note || "已开始检查，稍后刷新看进度"); maybePoll(d); }
   catch (e) { notice("检查失败：" + (e.message || e)); }
 };
 refresh();

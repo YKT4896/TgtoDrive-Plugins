@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.3 —— TgtoDrive 插件。
+"""自动追番 0.4.4 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -180,6 +180,7 @@ def default_state():
         "last_result": "",
         "cooldown_until": 0,
         "pending_fill": 0,
+        "check_task": None,
     }
 
 
@@ -203,6 +204,39 @@ def _migrate_legacy(raw):
             state["transfer_ledger"] = {}
         if not isinstance(state.get("inventory_cache"), dict):
             state["inventory_cache"] = {}
+        # 旧版本订阅字段补齐默认值（缺字段曾可能让检查/页面直接报错），
+        # 旧英文技术错误残留统一换大白话，不再留在卡片上。
+        subs = []
+        for item in state["subscriptions"]:
+            if not isinstance(item, dict) or not _clean_text(item.get("title")):
+                continue
+            try:
+                sub = new_subscription(item)
+            except (TypeError, ValueError):
+                continue
+            if sub["last_error"]:
+                sub["last_error"] = friendly_error(sub["last_error"])
+            subs.append(sub)
+        state["subscriptions"] = subs
+        for monitor in state["rss_monitors"]:
+            if monitor.get("last_error"):
+                monitor["last_error"] = friendly_error(monitor["last_error"])
+        # 防膨胀：海报缓存/账本/任务只留最近的
+        cache = state["poster_cache"]
+        if len(cache) > 500:
+            for k in sorted(cache, key=lambda k: (cache[k] or {}).get("ts") or 0)[:len(cache) - 500]:
+                del cache[k]
+        ledger = state["transfer_ledger"]
+        if len(ledger) > 5000:
+            for k in sorted(ledger, key=lambda k: (ledger[k] or {}).get("ts") or 0)[:len(ledger) - 5000]:
+                del ledger[k]
+        if isinstance(state.get("jobs"), list):
+            state["jobs"] = [j for j in state["jobs"]
+                             if isinstance(j, dict) and j.get("status") == "pending"][-200:]
+        else:
+            state["jobs"] = []
+        if not isinstance(state.get("check_task"), dict):
+            state["check_task"] = None
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -247,7 +281,8 @@ def load_state(context):
 def save_state(state, context):
     path = Path(context["data_dir"]) / STATE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    # 唯一临时名：页面动作与心跳并发写时不互相踩坏文件
+    tmp = path.with_name(f".{STATE_FILE}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
 
@@ -462,6 +497,7 @@ def new_subscription(data):
         "last_check": int(data.get("last_check") or 0),
         "last_error": _clean_text(data.get("last_error"), 300),
         "last_check_summary": _clean_text(data.get("last_check_summary"), 500),
+        "check_progress": _clean_text(data.get("check_progress"), 200),
     }
 
 
@@ -991,20 +1027,39 @@ def proxy_candidates(params):
 
 
 def make_fetcher(params, timeout=5):
-    """按代理顺序逐个试，任一成功记住，下次直达。"""
+    """按代理顺序逐个试，任一成功记住，下次直达。
+
+    总时长有上限：params 里带 _fetch_deadline（绝对时间）时到点就停；
+    没带时单次请求最多约 25 秒。以前是「2 轮 × 每个代理 × 超时」，
+    一个死来源能拖几十秒，是页面动作超时的元凶之一。
+    """
     def fetch(url):
+        deadline = float(params.get("_fetch_deadline") or 0) or (time.time() + 25)
         last = None
-        for _pass in range(2):  # SSL 抖动等失败自动重试一轮（换代理/镜像由来源层兜底）
-            for proxy in proxy_candidates(params):
+        cands = proxy_candidates(params)[:4]
+        for proxy in cands:
+            remain = deadline - time.time()
+            if remain <= 0.5:
+                break
+            try:
+                body = http_get(url, proxy=proxy, timeout=max(1, min(timeout, remain)))
+                _PROXY_CACHE["working"] = proxy
+                return body
+            except Exception as exc:
+                last = exc
+                if is_rate_limited(exc):
+                    raise
+        # SSL 抖动再试一次上次成功的代理（有时间才试，不无限拖）
+        low = str(last or "").lower()
+        if last is not None and ("ssl" in low or "eof occurred" in low):
+            remain = deadline - time.time()
+            if remain > 2:
                 try:
-                    body = http_get(url, proxy=proxy, timeout=timeout)
-                    _PROXY_CACHE["working"] = proxy
-                    return body
+                    return http_get(url, proxy=_PROXY_CACHE.get("working") or "",
+                                    timeout=max(1, min(timeout, remain)))
                 except Exception as exc:
                     last = exc
-                    if is_rate_limited(exc):
-                        raise
-        raise last or RuntimeError("请求失败")
+        raise last or RuntimeError("请求超时，已跳过这个来源")
     return fetch
 
 
@@ -1087,7 +1142,22 @@ def storage_browse(params, provider, folder_id="0"):
         return {"provider": provider, "folders": [], "path": info.get("default_folder", ""),
                 "note": f"{PROVIDER_LABELS.get(provider, provider)}暂不支持在插件里点选目录，将使用 TTD 里保存的默认存放目录"}
     client = _p115_client(params)
-    rows = client.fs_files({"cid": str(folder_id or "0"), "limit": 200, "show_dir": 1})
+    # p115client 本身没超时参数，卡住会拖爆页面动作 15 秒上限：线程兜底
+    import threading
+    box = {}
+    def _list():
+        try:
+            box["rows"] = client.fs_files({"cid": str(folder_id or "0"), "limit": 200, "show_dir": 1})
+        except Exception as exc:
+            box["error"] = exc
+    worker = threading.Thread(target=_list, daemon=True)
+    worker.start()
+    worker.join(8)
+    if worker.is_alive():
+        raise RuntimeError("115 目录读取超时，请稍后再试，或先用 TTD 默认存放目录")
+    if box.get("error"):
+        raise RuntimeError("115 目录读取失败：" + friendly_error(box["error"]))
+    rows = box.get("rows")
     data = rows.get("data") if isinstance(rows, dict) else []
     folders = []
     for row in data or []:
@@ -1126,15 +1196,22 @@ def submit_transfer(params, title, link, storage):
     else:
         item.update(link_type="offline", link=link)
     preview = ttd_call(params, "/api/media/resources/preview", {"items": [item]})
-    rows = preview.get("items") if isinstance(preview, dict) else None
+    if isinstance(preview, list):  # 回执形状兼容：直接给列表也认
+        rows = preview
+    elif isinstance(preview, dict):
+        rows = preview.get("items") or preview.get("results") or preview.get("data")
+        if isinstance(rows, dict):
+            rows = rows.get("items")
+    else:
+        rows = None
     if not rows:
         rejected = (preview.get("rejected") or []) if isinstance(preview, dict) else []
         why = ""
         if rejected and isinstance(rejected[0], dict):
             why = str(rejected[0].get("error") or "")
         raise RuntimeError("TTD 未识别这个资源链接" + (f"：{why}" if why else ""))
-    row = rows[0]
-    share_url = row.get("share_url") or link
+    row = rows[0] if isinstance(rows[0], dict) else {}
+    share_url = row.get("share_url") or row.get("url") or link
     # 开发指南与老版都只传 source/provider/link|share_url，目录靠 TTD 默认存放；
     # folder_id/target_folder_id 是猜的字段，不再传，避免被 TTD 拒绝。
     payload = {"source": f"plugin:{PLUGIN_ID}:rss"}
@@ -1372,7 +1449,7 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
 
 def search_sites(keyword, state, params, fetcher=None):
     """搜全部启用资源站（内置常用站+自定义站），合并海报卡片并标来源。"""
-    deadline = time.time() + 12
+    deadline = time.time() + 8
     merged, errors = {}, []
     custom = enabled_sites(state)
     for index, site in enumerate(custom):
@@ -1409,25 +1486,15 @@ def search_sites(keyword, state, params, fetcher=None):
     return results, errors, bool(custom)
 
 
-def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
-    """检查时搜全部启用资源站找这部番的资源条目（含可转存链接）。"""
-    fetcher = fetcher or make_fetcher(params, timeout=5)
+def _fetch_site_source(sub, state, params, site, fetcher, deadline):
+    """查一个资源站找这部番的条目。返回 (items, errors)。"""
     keyword = sub.get("keyword") or sub["title"]
     items, errors = [], []
-    deadline = time.time() + 25
-    sites = enabled_sites(state)
-    if stats is not None:
-        stats.setdefault("sources", []).extend(site["name"] for site in sites)
-    for index, site in enumerate(sites):
-        if index:
-            time.sleep(0.3)  # 串行限速
-        if time.time() > deadline:
-            errors.append(f"资源站「{site['name']}」本轮没来得及查，下轮继续")
-            continue
+    if True:
         rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
         if err and not rows:
             errors.append(f"资源站「{site['name']}」搜索失败：{friendly_error(err)}")
-            continue
+            return items, errors
         raw_items = []
         for row in rows:
             raw_items.extend(row.get("_items") or [])
@@ -1459,6 +1526,27 @@ def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
                 time.sleep(0.3)
         for item in raw_items:
             items.append({**item, "source": f"资源站「{site['name']}」"})
+    return items, errors
+
+
+def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
+    """检查时搜全部启用资源站找这部番的资源条目（含可转存链接）。"""
+    fetcher = fetcher or make_fetcher(params, timeout=5)
+    items, errors = [], []
+    deadline = time.time() + 60
+    sites = enabled_sites(state)
+    if stats is not None:
+        stats.setdefault("sources", []).extend(site["name"] for site in sites)
+    for index, site in enumerate(sites):
+        if index:
+            time.sleep(0.3)  # 串行限速
+        if time.time() > deadline:
+            errors.append(f"资源站「{site['name']}」本轮没来得及查，下轮继续")
+            continue
+        found, errs = _fetch_site_source(sub, state, params, site, fetcher,
+                                         min(deadline, time.time() + 20))
+        items.extend(found)
+        errors.extend(errs)
     return items, errors
 
 
@@ -1622,6 +1710,32 @@ def trial_site(site, params, fetcher=None):
 
 # ---------------------------------------------------------------- 检查引擎
 
+def _rss_sources(sub, params, sites=None):
+    """这部番要查的全部 RSS 备用源：[(名称, 地址)]，含蜜柑专属自动补。"""
+    keyword = sub.get("keyword") or sub["title"]
+    sources = []
+    feeds = list(sub.get("feeds") or [])
+    if sub.get("feed_url") and sub["feed_url"] not in feeds:
+        feeds.append(sub["feed_url"])
+    if int(sub.get("mikan_id") or 0):
+        mikan_feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(sub['mikan_id'])}"
+        if mikan_feed not in feeds:
+            feeds.append(mikan_feed)
+            sub["feeds"] = list(dict.fromkeys(feeds))[:20]
+    for i, feed in enumerate(feeds):
+        sources.append((f"RSS备用{'' if len(feeds) == 1 else i + 1}", feed))
+    if not int(sub.get("mikan_id") or 0):
+        for site in sites or []:
+            if site.get("id") == MIKAN_SITE_ID and site.get("enabled", True):
+                sources.append(("RSS备用（蜜柑）", site_url(site, keyword)))
+    for line in str(params.get("feeds") or "").splitlines():
+        line = line.strip()
+        if line:
+            sources.append(("RSS备用（附加）",
+                            line.replace("{keyword}", urllib.parse.quote(keyword))))
+    return sources
+
+
 def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", stats=None):
     """拉这部番的资源：资源站是主来源，RSS 是备用。
 
@@ -1636,28 +1750,7 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", 
         items.extend(site_items)
         errors.extend(site_errors)
     if phase in ("all", "rss"):
-        sources = []
-        feeds = list(sub.get("feeds") or [])
-        if sub.get("feed_url") and sub["feed_url"] not in feeds:
-            feeds.append(sub["feed_url"])
-        # 已认出蜜柑编号时自动补这部番的专属 RSS，不用用户再手动添加。
-        if int(sub.get("mikan_id") or 0):
-            mikan_feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(sub['mikan_id'])}"
-            if mikan_feed not in feeds:
-                feeds.append(mikan_feed)
-                sub["feeds"] = list(dict.fromkeys(feeds))[:20]
-        for i, feed in enumerate(feeds):
-            sources.append((f"RSS备用{'' if len(feeds) == 1 else i + 1}", feed))
-        # 蜜柑搜索 RSS 已在资源站阶段查过；这里只补专属 RSS，避免重复请求。
-        if not int(sub.get("mikan_id") or 0):
-            for site in sites or []:
-                if site.get("id") == MIKAN_SITE_ID and site.get("enabled", True):
-                    sources.append(("RSS备用（蜜柑）", site_url(site, keyword)))
-        for line in str(params.get("feeds") or "").splitlines():
-            line = line.strip()
-            if line:
-                sources.append(("RSS备用（附加）",
-                                line.replace("{keyword}", urllib.parse.quote(keyword))))
+        sources = _rss_sources(sub, params, sites)
         if stats is not None:
             stats.setdefault("sources", []).extend(label for label, _ in sources)
         seen_urls = set()
@@ -1742,7 +1835,8 @@ def check_diagnostics(sub, items, params, candidates, sources):
             "candidate_eps": sorted(candidates), "summary": summary}
 
 
-def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False, budget=None):
+def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False, budget=None,
+                       prefetched=None):
     """检查一部番：找新集/缺集 -> 去重 -> 限速转存 -> 洗版（优先级最低）。
     budget 为全轮共享额度 {left, interval}，防补齐一次提交太多触发风控。"""
     submitter = submitter or submit_transfer
@@ -1755,16 +1849,20 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     except Exception:
         pass
     stats = {"sources": []}
-    items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
-                                state=state, phase="site", stats=stats)
-    rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
-                                        state=state, phase="rss", stats=stats)
-    errors.extend(rss_errors)
-    seen_keys = {link_hash(i["links"][0]) if i.get("links") else normalize_title(i["title"])
-                 for i in items}
-    items = items + [i for i in rss_items
-                     if (link_hash(i["links"][0]) if i.get("links")
-                         else normalize_title(i["title"])) not in seen_keys]
+    if prefetched is not None:
+        # 后台分批已逐个来源查完，这里直接选源转存，不再联网检索
+        items, errors, stats["sources"] = prefetched
+    else:
+        items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
+                                    state=state, phase="site", stats=stats)
+        rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
+                                            state=state, phase="rss", stats=stats)
+        errors.extend(rss_errors)
+        seen_keys = {link_hash(i["links"][0]) if i.get("links") else normalize_title(i["title"])
+                     for i in items}
+        items = items + [i for i in rss_items
+                         if (link_hash(i["links"][0]) if i.get("links")
+                             else normalize_title(i["title"])) not in seen_keys]
     candidates = pick_candidates(sub, items, params)
     diagnostics = check_diagnostics(sub, items, params, candidates, stats.get("sources"))
     for err in errors:
@@ -1874,6 +1972,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             break
     state["seen_links"] = sorted(seen)[-5000:]
     sub["last_check"] = _now()
+    sub["check_progress"] = ""
     err_texts = list(errors) + [f"第{f['ep']}集转存失败：{f['error']}" for f in failed]
     sub["last_error"] = "；".join(err_texts)[:300]
     outcome = (f"本轮转存 {len(done)} 集" if done else "本轮没转存")
@@ -1902,7 +2001,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
 def _queue_retry(state, sub, ep, item, storage, error, wash=False):
     for job in state["jobs"]:
         if job["sub_id"] == sub["id"] and job["ep"] == ep and job["status"] == "pending":
-            job["attempts"] = min(job["attempts"] + 1, 2)
+            job["attempts"] = int(job.get("attempts") or 0) + 1
             job["next_at"] = _now() + retry_delay(job["attempts"])
             job["error"] = friendly_error(error)
             job["link"] = item["links"][0]; job["title"] = item["title"]; job["wash"] = wash
@@ -2011,19 +2110,19 @@ def _queue_retry_rss(state, monitor, item, storage, error):
         if job.get("rss_id") == monitor["id"] and job.get("link_hash") == digest and job["status"] == "pending":
             job["attempts"] += 1
             job["next_at"] = _now() + retry_delay(job["attempts"])
-            job["error"] = _clean_text(error, 200)
+            job["error"] = friendly_error(error)
             if job["attempts"] > MAX_RETRIES:
                 job["status"] = "failed"
             return job
     job = {"id": _uid("job"), "sub_id": "", "rss_id": monitor["id"], "ep": 0,
            "title": item["title"], "link": item["links"][0], "link_hash": digest,
            "storage": storage, "attempts": 1, "next_at": _now() + retry_delay(1),
-           "status": "pending", "error": _clean_text(error, 200), "created_at": _now()}
+           "status": "pending", "error": friendly_error(error), "created_at": _now()}
     state["jobs"].append(job)
     return job
 
 
-def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_run=False):
+def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_run=False, budget=None):
     """检查一条 RSS 监控：关键词过滤、链接哈希去重、自动转存。
 
     首次检查默认只把现有条目记为已见、不转存（transfer_existing 开才转）。
@@ -2035,11 +2134,11 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
     try:
         items = parse_feed(fetcher(monitor["url"]))
     except Exception as exc:
-        result["error"] = _clean_text(exc, 200)
+        result["error"] = friendly_error(exc)
         monitor["last_error"] = result["error"]
         monitor["last_status"] = "error"
         monitor["last_check"] = _now()
-        add_event(state, "error", f"RSS监控「{monitor['name']}」读取失败：{result['error']}")
+        add_event(state, "error", f"RSS监控「{monitor['name']}」读取失败：{result['error']}（详情：{_clean_text(exc, 200)}）")
         return result
     storage = resolve_storage(state, monitor, params)
     seen = set(monitor.get("seen") or [])
@@ -2062,6 +2161,16 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
         if digest in global_seen or ledger_blocks(state, digest):
             seen.add(digest)
             continue
+        # RSS监控也受限速额度约束：以前这里不限速连发，有风控风险
+        if budget is not None:
+            if budget["left"] <= 0:
+                result["remaining"] = result.get("remaining", 0) + 1
+                continue
+            sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
+            if budget.get("submitted"):
+                sleep_fn(budget["interval"])
+            budget["left"] -= 1
+            budget["submitted"] = budget.get("submitted", 0) + 1
         ledger_record(state, digest, "submitted", "", 0, item["title"], storage)
         try:
             receipt_result = submitter(params, item["title"], link, storage)
@@ -2069,8 +2178,12 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
             ledger_record(state, digest,
                           "unknown" if _ambiguous_error(exc) else "failed",
                           "", 0, item["title"], storage)
-            result["failed"].append({"title": item["title"], "error": _clean_text(exc, 200)})
+            result["failed"].append({"title": item["title"], "error": friendly_error(exc)})
             _queue_retry_rss(state, monitor, item, storage, str(exc))
+            if is_rate_limited(exc):
+                state["cooldown_until"] = _now() + 900
+                add_event(state, "error", "RSS监控遇到限流（429/770004），本轮立即停下冷却 15 分钟")
+                break
             continue
         ledger_record(state, digest, "confirmed", "", 0, item["title"],
                       storage, receipt=_receipt_summary(receipt_result))
@@ -2090,6 +2203,274 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
     if first and result["recorded"]:
         add_event(state, "rss", f"RSS监控「{monitor['name']}」首次检查，已记录现有 {result['recorded']} 条（不转存），之后的新条目会自动转存")
     return result
+
+
+# ---------------------------------------------------------------- 异步检查任务
+# 页面动作只有 15 秒上限，串行查 7 个来源必然超时被宿主杀（0.4.3 实机）。
+# 改法：页面只登记任务立即返回，心跳（每分钟）分批推进：每批查一个来源，
+# 进度落盘，页面刷新/自动轮询能看到「检查中：已查 X/Y 来源」。
+
+TASK_STALE_SECONDS = 900  # 任务 15 分钟没推进视为卡死，可重新登记不锁死
+
+
+def _task_active(task):
+    return bool(task) and task.get("status") in ("queued", "running")
+
+
+def enqueue_check(state, only_id="", reason="manual", force_retries=False):
+    """登记一轮检查任务。返回 (task, 是否新建, 给用户看的提示)。"""
+    task = state.get("check_task")
+    if _task_active(task):
+        if _now() - int(task.get("updated_at") or task.get("created_at") or 0) < TASK_STALE_SECONDS:
+            return task, False, "已经在检查了，稍等一会刷新看进度，不用重复点"
+        add_event(state, "error", "上次检查任务长时间没进展，已放弃并重新开始")
+        for sub in state["subscriptions"]:
+            sub["check_progress"] = ""
+    subs = sorted(state["subscriptions"], key=lambda x: int(x.get("last_check") or 0))
+    if only_id:
+        subs = [s for s in subs if s["id"] == only_id]
+        for job in state.get("jobs", []):  # 手动检查：失败队列马上可重提
+            if job.get("sub_id") == only_id and job["status"] == "pending":
+                job["next_at"] = 0
+    else:
+        subs = [s for s in subs if s.get("enabled") and not s.get("finished")
+                and not s.get("archived")]
+    task = {
+        "id": _uid("task"), "only_id": only_id, "reason": reason,
+        "status": "queued", "phase": "subs",
+        "created_at": _now(), "updated_at": _now(), "finished_at": 0,
+        "sub_ids": [s["id"] for s in subs], "sub_pos": 0,
+        "sources": None, "source_pos": 0, "items": [], "errors": [],
+        "source_labels": [], "results": [], "rss_results": [],
+        "monitor_pos": 0, "budget_left": None, "submitted": 0,
+        "force_retries": bool(force_retries),
+        "summary": "", "progress_text": "已开始检查，排队中…",
+    }
+    state["check_task"] = task
+    for sub in subs:
+        sub["check_progress"] = "检查排队中…"
+    if int(state.get("cooldown_until") or 0) > _now():
+        mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
+        return task, True, f"已登记检查；现在限流冷却中（还剩约 {mins} 分钟），冷却完自动开始"
+    return task, True, "已开始检查，后台慢慢查（防风控限速），稍后刷新看进度"
+
+
+def _task_source_plan(state, sub, params):
+    plan = [{"kind": "site", "label": site["name"], "site": site}
+            for site in enabled_sites(state)]
+    for label, url in _rss_sources(sub, params, sites_view(state)):
+        plan.append({"kind": "rss", "label": label, "url": url})
+    return plan
+
+
+def _dedupe_items(items):
+    deduped, seen = [], set()
+    for item in items:
+        key = link_hash(item["links"][0]) if item.get("links") else normalize_title(item["title"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
+
+
+def advance_check_task(state, params, context=None, fetcher=None, submitter=None,
+                       time_budget=100):
+    """心跳推进检查任务：每步查一个来源/一部番的转存/一条RSS监控，步步落盘。
+
+    time_budget 是本次心跳最多花多少秒（心跳总上限 280 秒，留足余量）。
+    返回任务状态摘要 dict；没有任务时返回 None。
+    """
+    task = state.get("check_task")
+    if not _task_active(task):
+        return None
+    deadline = time.time() + time_budget
+    fetcher = fetcher or make_fetcher(params, timeout=5)
+    if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
+        mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
+        task["progress_text"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完自动继续"
+        task["updated_at"] = _now()
+        if context:
+            save_state(state, context)
+        return task
+    task["status"] = "running"
+    limits = rate_limits(effective_params(state, params))
+    if task.get("budget_left") is None:
+        task["budget_left"] = limits["total"]
+    budget = {"left": int(task["budget_left"]), "interval": limits["interval"],
+              "submitted": int(task.get("submitted") or 0)}
+    if "_inventory" not in params:
+        try:
+            params = {**params, "_inventory": fetch_inventory(state, params)}
+        except Exception:
+            params = {**params, "_inventory": []}
+    subs = {s["id"]: s for s in state["subscriptions"]}
+
+    def persist():
+        task["budget_left"] = budget["left"]
+        task["submitted"] = budget.get("submitted", 0)
+        task["updated_at"] = _now()
+        if context:
+            save_state(state, context)
+
+    while time.time() < deadline:
+        if task["phase"] == "subs":
+            if task["sub_pos"] >= len(task["sub_ids"]):
+                task["phase"] = "retries" if task.get("only_id") else "rss"
+                persist()
+                continue
+            sub = subs.get(task["sub_ids"][task["sub_pos"]])
+            if sub is None:  # 检查途中被删了，跳过不锁死
+                task["sub_pos"] += 1
+                task["sources"] = None
+                persist()
+                continue
+            if task["sources"] is None:
+                task["sources"] = _task_source_plan(state, sub, params)
+                task["source_pos"] = 0
+                task["items"] = []
+                task["errors"] = []
+                task["source_labels"] = [s["label"] for s in task["sources"]]
+                sub["check_progress"] = f"检查中：已查 0/{len(task['sources'])} 来源"
+                task["progress_text"] = f"正在查《{sub['title']}》：已查 0/{len(task['sources'])} 来源"
+                persist()
+                continue
+            if task["source_pos"] < len(task["sources"]):
+                source = task["sources"][task["source_pos"]]
+                try:
+                    if source["kind"] == "site":
+                        found, errs = _fetch_site_source(
+                            sub, state, params, source["site"], fetcher,
+                            min(deadline, time.time() + 25))
+                    else:
+                        found = parse_feed(fetcher(source["url"]))
+                        for item in found:
+                            item["source"] = source["label"]
+                        errs = []
+                except Exception as exc:  # 单来源失败隔离，不拖死整轮
+                    found = []
+                    errs = [f"{source['label']}读取失败：{friendly_error(exc)}"]
+                    if is_rate_limited(exc):
+                        state["cooldown_until"] = _now() + 900
+                        add_event(state, "error", "检查遇到限流（429/770004），停下冷却 15 分钟", sub["id"])
+                task["items"] = (task["items"] + found)[:600]
+                task["errors"].extend(errs)
+                task["source_pos"] += 1
+                sub["check_progress"] = (f"检查中：已查 {task['source_pos']}/"
+                                         f"{len(task['sources'])} 来源")
+                task["progress_text"] = (f"正在查《{sub['title']}》：已查 "
+                                         f"{task['source_pos']}/{len(task['sources'])} 来源")
+                persist()
+                if int(state.get("cooldown_until") or 0) > _now():
+                    break
+                time.sleep(0.3)  # 来源之间串行限速
+                continue
+            # 来源查完：选源+限速转存（dry_run 语义与旧 check_all 一致）
+            try:
+                result = check_subscription(
+                    state, sub, params, fetcher, submitter,
+                    dry_run=not params.get("active", True) and not task.get("only_id"),
+                    budget=budget,
+                    prefetched=(_dedupe_items(task["items"]), task["errors"],
+                                task["source_labels"]))
+            except Exception as exc:
+                sub["check_progress"] = ""
+                sub["last_error"] = friendly_error(exc)
+                add_event(state, "error",
+                          f"《{sub['title']}》检查出错：{friendly_error(exc)}（详情：{_clean_text(exc, 200)}）",
+                          sub["id"])
+                result = {"title": sub["title"], "transferred": [], "washed": [],
+                          "remaining": 0, "summary": friendly_error(exc)}
+            task["results"].append({"title": result["title"],
+                                    "transferred": len(result.get("transferred") or []),
+                                    "washed": len(result.get("washed") or []),
+                                    "remaining": int(result.get("remaining") or 0),
+                                    "summary": result.get("summary") or ""})
+            task["sub_pos"] += 1
+            task["sources"] = None
+            task["items"] = []
+            task["errors"] = []
+            persist()
+            if int(state.get("cooldown_until") or 0) > _now():
+                break
+            continue
+        if task["phase"] == "rss":
+            monitors = [m for m in normalize_rss_monitors(state.get("rss_monitors"))
+                        if m.get("enabled")]
+            state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
+            if task["monitor_pos"] >= len(monitors):
+                task["phase"] = "retries"
+                persist()
+                continue
+            monitor = next((m for m in state["rss_monitors"]
+                            if m["id"] == monitors[task["monitor_pos"]]["id"]), None)
+            task["monitor_pos"] += 1
+            if monitor is not None:
+                try:
+                    r = check_rss_monitor(state, monitor, params, fetcher, submitter,
+                                          dry_run=not params.get("active", True),
+                                          budget=budget)
+                    task["rss_results"].append({"name": r["name"],
+                                                "transferred": len(r["transferred"])})
+                except Exception as exc:
+                    add_event(state, "error",
+                              f"RSS监控「{monitor['name']}」检查出错：{friendly_error(exc)}")
+            persist()
+            if int(state.get("cooldown_until") or 0) > _now():
+                break
+            continue
+        # retries 阶段：失败队列（受同一限速额度）
+        try:
+            run_retries(state, params, submitter,
+                        force=bool(task.get("only_id") or task.get("force_retries")),
+                        budget=budget)
+        except Exception as exc:
+            add_event(state, "error", f"重试转存出错：{friendly_error(exc)}")
+        _finish_check_task(state, task, params)
+        persist()
+        break
+    persist()
+    return task
+
+
+def _finish_check_task(state, task, params):
+    results = task.get("results") or []
+    rss_results = task.get("rss_results") or []
+    moved = sum(r["transferred"] for r in results)
+    washed = sum(r["washed"] for r in results)
+    rss_moved = sum(r["transferred"] for r in rss_results)
+    state["last_check"] = _now()
+    state["pending_fill"] = sum(r["remaining"] for r in results)
+    summary = f"检查 {len(results)} 部，转存 {moved} 集"
+    if washed:
+        summary += f"，洗版 {washed} 集"
+    if rss_results:
+        summary += f"；RSS监控转存 {rss_moved} 条"
+    if state["pending_fill"]:
+        summary += f"；排队补齐中，还剩 {state['pending_fill']} 集（限速分批，约 30 分钟后自动续补）"
+    if results and not moved and not washed:
+        summary += "（" + "；".join(f"《{r['title']}》{r['summary'] or '没找到可转存的新集'}"
+                                     for r in results[:3]) + "）"
+    summary += "；" + rules_summary(state, params)
+    state["last_result"] = summary
+    task["summary"] = summary
+    task["progress_text"] = "检查完成：" + summary
+    task["status"] = "done"
+    task["phase"] = "done"
+    task["finished_at"] = _now()
+    task["items"] = []
+    for sub in state["subscriptions"]:
+        sub["check_progress"] = ""
+    add_event(state, "check", summary)
+
+
+def check_task_view(state):
+    task = state.get("check_task")
+    if not isinstance(task, dict):
+        return None
+    return {"status": task.get("status"), "progress_text": task.get("progress_text") or "",
+            "summary": task.get("summary") or "",
+            "active": _task_active(task)}
 
 
 def check_all(state, params, fetcher=None, submitter=None, only_id=""):
@@ -2133,7 +2514,7 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
                 continue
             rss_results.append(check_rss_monitor(
                 state, monitor, params, fetcher, submitter,
-                dry_run=not params.get("active", True)))
+                dry_run=not params.get("active", True), budget=budget))
     retries = {"done": 0, "failed": 0}
     if int(state.get("cooldown_until") or 0) <= _now():
         retries = run_retries(state, params, submitter, force=bool(only_id), budget=budget)
@@ -2577,6 +2958,7 @@ def dashboard(state, params):
                                    or (state.get("global_storage") or {}).get("folder_path")),
         "timeline": state.get("timeline", [])[:100],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
+        "check_task": check_task_view(state),
         "last_check": state.get("last_check", 0),
         "last_result": state.get("last_result", ""),
         "calendar": {str(d): [s["title"] for s in subs
@@ -2607,13 +2989,17 @@ def handle_page_action(action, payload, context):
     if action == "dashboard":
         before = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
                   for x in state["subscriptions"]}
-        ensure_posters(state, params)
+        # 页面动作 15 秒上限：主页补海报每轮最多 1 部、总时长封顶，
+        # 剩下的下次打开/心跳再补，不能把主页拖超时
+        if not _task_active(state.get("check_task")):  # 检查中不写状态，避免覆盖任务进度
+            ensure_posters(state, {**params, "_fetch_deadline": time.time() + 6}, limit=1)
         after = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
                  for x in state["subscriptions"]}
         if before != after:
             save_state(state, context)
         return dashboard(state, params)
     if action == "poster_fix":
+        params = {**params, "_fetch_deadline": time.time() + 8}
         sub = _find_sub(state, payload.get("id"))
         now = _now()
         if now - int(sub.get("poster_fix_at") or 0) > 86400:
@@ -2641,6 +3027,7 @@ def handle_page_action(action, payload, context):
         return {**dashboard(state, params),
                 "note": "海报已修复" if sub["poster"] else "暂时没找到海报，6 小时后会自动重试"}
     if action == "add_sub":
+        params = {**params, "_fetch_deadline": time.time() + 8}
         sub = new_subscription(payload)
         if not sub["title"]:
             raise ValueError("请填写番剧名")
@@ -2715,7 +3102,10 @@ def handle_page_action(action, payload, context):
             if site_errors:
                 detail["note"] += "（" + "；".join(site_errors[:2]) + "）"
         cache = state.setdefault("poster_cache", {})
+        poster_deadline = time.time() + 4  # 搜索总时长封顶，海报补不完先出卡片
         for row in detail["results"][:6]:
+            if time.time() > poster_deadline:
+                break
             row["poster"] = normalize_poster_url(row.get("poster"))
             if not row.get("poster"):
                 meta = fetch_poster_meta(row["title"], params, cache=cache,
@@ -2760,14 +3150,16 @@ def handle_page_action(action, payload, context):
             state = save_and_verify(state, context, "global_pick", dict(state["global_pick"]))
             return {**dashboard(state, params), "saved_note": "已保存并生效：" + rules_summary(state, params)}
         return {"global_pick": effective_params(state, params)}
-    if action == "check_now":
-        result = check_all(state, {**params, "_page": True})
+    if action == "check_now" or action == "check_one":
+        # 异步：只登记任务立即返回，心跳分批推进（页面动作 15 秒内
+        # 串行查 7 个来源必然超时，0.4.3 实机已验证）
+        only_id = str(payload.get("id") or "") if action == "check_one" else ""
+        if only_id:
+            _find_sub(state, only_id)
+        task, created, note = enqueue_check(state, only_id=only_id)
         save_state(state, context)
-        return {**dashboard(state, params), "check": result}
-    if action == "check_one":
-        result = check_all(state, {**params, "_page": True}, only_id=str(payload.get("id") or ""))
-        save_state(state, context)
-        return {**dashboard(state, params), "check": result}
+        return {**dashboard(state, params), "note": note,
+                "check_task": check_task_view(state)}
     if action == "timeline":
         return {"timeline": state.get("timeline", [])[:100]}
     if action == "storage_providers":
@@ -2795,9 +3187,15 @@ def handle_page_action(action, payload, context):
         storage = resolve_storage(state, sub, params) if sub else state.get("global_storage") or {}
         return storage_verify(params, storage)
     if action == "retry_failed":
-        result = run_retries(state, params, force=True)
+        # 同样异步：重试要串行提交+间隔，页面里跑必超时
+        task, created, note = enqueue_check(state, reason="retry", force_retries=True)
+        if created:
+            task["sub_ids"] = []
+            task["phase"] = "retries"
+            note = "已开始重试失败的转存，后台限速慢慢提，稍后刷新看记录"
         save_state(state, context)
-        return {**dashboard(state, params), "retries": result}
+        return {**dashboard(state, params), "note": note,
+                "check_task": check_task_view(state)}
     if action == "site_add":
         site = new_site(payload)
         if any(normalize_title(x["name"]) == normalize_title(site["name"])
@@ -2869,7 +3267,7 @@ def handle_page_action(action, payload, context):
             raise ValueError("请粘贴资源站，一行一个")
         notes = []
         if payload.get("trial"):
-            for site in new_sites[:3]:  # 最多试搜前 3 个，避免批量导入等太久
+            for site in new_sites[:1]:  # 页面动作 15 秒上限，只试搜第 1 个，其余检查时验证
                 trial = trial_site(site, params)
                 if trial["pattern"]:
                     site["search_pattern"] = trial["pattern"]
@@ -2947,18 +3345,30 @@ def handle_page_action(action, payload, context):
 
 
 def run(params, context):
-    """心跳/手动运行：到间隔才真检查，避免每 5 分钟打资源站。"""
+    """心跳（每分钟）/手动运行：推进异步检查任务；到间隔自动登记一轮。
+
+    以前心跳直接整轮 check_all，多部番×多来源可能超过心跳时限被杀、
+    状态没落盘。改成分批推进、步步落盘，被杀也能下分钟续上。
+    """
     state = load_state(context)
     interval = int(str(params.get("interval") or "6")) * 3600
     manual = bool(params.get("manual"))
     elapsed = _now() - int(state.get("last_check") or 0)
     pending = int(state.get("pending_fill") or 0) > 0 and elapsed >= 1800
-    if not manual and elapsed < interval and not pending:
-        return {"skipped": True, "last_result": state.get("last_result", "")}
-    result = check_all(state, params)
+    if not _task_active(state.get("check_task")):
+        if manual:
+            enqueue_check(state, reason="manual-run")
+        elif elapsed >= interval:
+            enqueue_check(state, reason="schedule")
+        elif pending:
+            enqueue_check(state, reason="fill")
+        else:
+            return {"skipped": True, "last_result": state.get("last_result", "")}
+    task = advance_check_task(state, params, context=context)
     save_state(state, context)
-    print(result["summary"])
-    return result
+    summary = (task or {}).get("summary") or (task or {}).get("progress_text") or ""
+    print(summary)
+    return {"summary": summary, "check_task": check_task_view(state)}
 
 
 def search_resources(query, params, context):

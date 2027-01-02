@@ -1,394 +1,394 @@
 {
-  "author": "一颗糖",
-  "description": "订阅番剧：内置常用资源站与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
-  "entry": "plugin.py",
-  "heartbeat": {
-    "cron": "*/5 * * * *"
+ "author": "一颗糖",
+ "description": "订阅番剧：内置常用资源站与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
+ "entry": "plugin.py",
+ "heartbeat": {
+  "cron": "*/1 * * * *"
+ },
+ "id": "mikan-rss",
+ "inputs": [
+  {
+   "default": "",
+   "help": "从 TTD「实用工具 → OpenAPI」复制。自动转存和选存放目录要用。管理员可读取，请勿分享。",
+   "label": "OpenAPI 令牌",
+   "name": "token",
+   "type": "password"
   },
-  "id": "mikan-rss",
-  "inputs": [
-    {
-      "default": "",
-      "help": "从 TTD「实用工具 → OpenAPI」复制。自动转存和选存放目录要用。管理员可读取，请勿分享。",
-      "label": "OpenAPI 令牌",
-      "name": "token",
-      "type": "password"
-    },
-    {
-      "default": true,
-      "help": "关掉后定时只检查不转存，仍可手动点「立即检查」。",
-      "label": "自动检查并转存",
-      "name": "active",
-      "type": "switch"
-    },
-    {
-      "default": "6",
-      "label": "自动检查间隔",
-      "name": "interval",
-      "options": [
-        {
-          "label": "每 1 小时",
-          "value": "1"
-        },
-        {
-          "label": "每 3 小时",
-          "value": "3"
-        },
-        {
-          "label": "每 6 小时",
-          "value": "6"
-        },
-        {
-          "label": "每 12 小时",
-          "value": "12"
-        },
-        {
-          "label": "每 24 小时",
-          "value": "24"
-        }
-      ],
-      "type": "select"
-    },
-    {
-      "default": [
-        "115"
-      ],
-      "help": "默认只转 115。每部番还能单独选网盘和存放目录。",
-      "label": "转存到这些网盘",
-      "name": "providers",
-      "options": [
-        {
-          "label": "115",
-          "value": "115"
-        },
-        {
-          "label": "光鸭",
-          "value": "guangya"
-        },
-        {
-          "label": "123",
-          "value": "123"
-        }
-      ],
-      "type": "multiselect"
-    },
-    {
-      "default": true,
-      "help": "发现中间缺集时自动补。关掉则只追新集。",
-      "label": "自动补齐缺集",
-      "name": "fill_gaps",
-      "type": "switch"
-    },
-    {
-      "default": true,
-      "help": "总集数明确且全部收齐、并过完结缓冲后自动停追。",
-      "label": "收齐后自动停追",
-      "name": "auto_stop",
-      "type": "switch"
-    },
-    {
-      "default": "1080",
-      "help": " 侧栏「全局选择」里改的是同一份配置。",
-      "label": "分辨率偏好",
-      "name": "quality",
-      "options": [
-        {
-          "label": "最高画质",
-          "value": "auto"
-        },
-        {
-          "label": "4K",
-          "value": "2160"
-        },
-        {
-          "label": "1080P",
-          "value": "1080"
-        },
-        {
-          "label": "720P",
-          "value": "720"
-        },
-        {
-          "label": "不限",
-          "value": "any"
-        }
-      ],
-      "type": "select"
-    },
-    {
-      "default": "sc",
-      "help": " 侧栏「全局选择」里改的是同一份配置。",
-      "label": "字幕偏好",
-      "name": "subtitle",
-      "options": [
-        {
-          "label": "简体优先",
-          "value": "sc"
-        },
-        {
-          "label": "繁体优先",
-          "value": "tc"
-        },
-        {
-          "label": "简繁都行",
-          "value": "both"
-        },
-        {
-          "label": "不限",
-          "value": "any"
-        }
-      ],
-      "type": "select"
-    },
-    {
-      "default": "",
-      "help": "多个用逗号分隔，按顺序优先。留空不限。 侧栏「全局选择」里改的是同一份配置。",
-      "label": "优先字幕组",
-      "name": "groups",
-      "type": "text"
-    },
-    {
-      "default": "合集",
-      "help": "标题含这些词的资源跳过，逗号分隔。 侧栏「全局选择」里改的是同一份配置。",
-      "label": "排除关键词",
-      "name": "exclude",
-      "type": "text"
-    },
-    {
-      "default": "",
-      "help": "RSS 备用来源：检查时会和资源站一起查。一行一个地址。",
-      "label": "附加 RSS 地址（备用）",
-      "name": "feeds",
-      "type": "textarea"
-    },
-    {
-      "default": "",
-      "help": "留空走 TTD 全局代理。手动填 http://主机:端口。",
-      "label": "订阅代理（通常留空）",
-      "name": "proxy",
-      "type": "text"
-    },
-    {
-      "default": "",
-      "help": "改过 TTD 内部端口时才填。",
-      "label": "TTD 内部端口（通常留空）",
-      "name": "api_port",
-      "placeholder": "12366",
-      "type": "text"
-    },
-    {
-      "default": "any",
-      "label": "编码偏好",
-      "name": "codec",
-      "options": [
-        {
-          "label": "不限",
-          "value": "any"
-        },
-        {
-          "label": "H265（文件小）",
-          "value": "h265"
-        },
-        {
-          "label": "H264（兼容好）",
-          "value": "h264"
-        }
-      ],
-      "type": "select"
-    },
-    {
-      "default": "best",
-      "label": "每集下载方式",
-      "name": "pick_mode",
-      "options": [
-        {
-          "label": "只选最好的一个",
-          "value": "best"
-        },
-        {
-          "label": "全部都要",
-          "value": "all"
-        }
-      ],
-      "type": "select"
-    },
-    {
-      "default": false,
-      "help": "默认不要合集，只追单集。",
-      "label": "要合集",
-      "name": "allow_collection",
-      "type": "switch"
-    },
-    {
-      "default": "",
-      "help": "多个用逗号分隔，这些字幕组的资源不要。",
-      "label": "排除字幕组",
-      "name": "exclude_groups",
-      "type": "text"
-    },
-    {
-      "default": "",
-      "help": "逗号分隔，留空不限。侧栏「全局选择」里改的是同一份配置。",
-      "label": "只收标题里有这些词的",
-      "name": "must_include",
-      "type": "text"
-    },
-    {
-      "default": "",
-      "help": "逗号分隔。侧栏「全局选择」里改的是同一份配置。",
-      "label": "不要标题里有这些词的",
-      "name": "exclude_words",
-      "type": "text"
-    }
-  ],
-  "media_sources": [
-    {
-      "id": "rss",
-      "label": "自动追番 RSS",
-      "search": true
-    }
-  ],
-  "name": "自动追番",
-  "schema_version": 1,
-  "sidebar": {
-    "actions": [
-      "dashboard",
-      "add_sub",
-      "edit_sub",
-      "delete_sub",
-      "toggle_sub",
-      "search_anime",
-      "check_now",
-      "check_one",
-      "timeline",
-      "storage_providers",
-      "storage_browse",
-      "storage_set_global",
-      "storage_verify",
-      "retry_failed",
-      "site_add",
-      "site_edit",
-      "site_delete",
-      "site_toggle",
-      "site_import",
-      "rss_add",
-      "rss_edit",
-      "rss_delete",
-      "rss_toggle",
-      "rss_import",
-      "settings_view",
-      "global_pick",
-      "site_test",
-      "archive_sub",
-      "poster_fix"
-    ],
-    "icon": "📺",
-    "image_origins": [
-      "https://mikanani.me",
-      "https://mikanime.tv",
-      "https://lain.bgm.tv"
-    ],
-    "label": "自动追番",
-    "page_css": "page.css",
-    "page_html": "page.html",
-    "page_js": "page.js"
+  {
+   "default": true,
+   "help": "关掉后定时只检查不转存，仍可手动点「立即检查」。",
+   "label": "自动检查并转存",
+   "name": "active",
+   "type": "switch"
   },
-  "timeout": 280,
-  "ui": {
-    "components": [
-      {
+  {
+   "default": "6",
+   "label": "自动检查间隔",
+   "name": "interval",
+   "options": [
+    {
+     "label": "每 1 小时",
+     "value": "1"
+    },
+    {
+     "label": "每 3 小时",
+     "value": "3"
+    },
+    {
+     "label": "每 6 小时",
+     "value": "6"
+    },
+    {
+     "label": "每 12 小时",
+     "value": "12"
+    },
+    {
+     "label": "每 24 小时",
+     "value": "24"
+    }
+   ],
+   "type": "select"
+  },
+  {
+   "default": [
+    "115"
+   ],
+   "help": "默认只转 115。每部番还能单独选网盘和存放目录。",
+   "label": "转存到这些网盘",
+   "name": "providers",
+   "options": [
+    {
+     "label": "115",
+     "value": "115"
+    },
+    {
+     "label": "光鸭",
+     "value": "guangya"
+    },
+    {
+     "label": "123",
+     "value": "123"
+    }
+   ],
+   "type": "multiselect"
+  },
+  {
+   "default": true,
+   "help": "发现中间缺集时自动补。关掉则只追新集。",
+   "label": "自动补齐缺集",
+   "name": "fill_gaps",
+   "type": "switch"
+  },
+  {
+   "default": true,
+   "help": "总集数明确且全部收齐、并过完结缓冲后自动停追。",
+   "label": "收齐后自动停追",
+   "name": "auto_stop",
+   "type": "switch"
+  },
+  {
+   "default": "1080",
+   "help": " 侧栏「全局选择」里改的是同一份配置。",
+   "label": "分辨率偏好",
+   "name": "quality",
+   "options": [
+    {
+     "label": "最高画质",
+     "value": "auto"
+    },
+    {
+     "label": "4K",
+     "value": "2160"
+    },
+    {
+     "label": "1080P",
+     "value": "1080"
+    },
+    {
+     "label": "720P",
+     "value": "720"
+    },
+    {
+     "label": "不限",
+     "value": "any"
+    }
+   ],
+   "type": "select"
+  },
+  {
+   "default": "sc",
+   "help": " 侧栏「全局选择」里改的是同一份配置。",
+   "label": "字幕偏好",
+   "name": "subtitle",
+   "options": [
+    {
+     "label": "简体优先",
+     "value": "sc"
+    },
+    {
+     "label": "繁体优先",
+     "value": "tc"
+    },
+    {
+     "label": "简繁都行",
+     "value": "both"
+    },
+    {
+     "label": "不限",
+     "value": "any"
+    }
+   ],
+   "type": "select"
+  },
+  {
+   "default": "",
+   "help": "多个用逗号分隔，按顺序优先。留空不限。 侧栏「全局选择」里改的是同一份配置。",
+   "label": "优先字幕组",
+   "name": "groups",
+   "type": "text"
+  },
+  {
+   "default": "合集",
+   "help": "标题含这些词的资源跳过，逗号分隔。 侧栏「全局选择」里改的是同一份配置。",
+   "label": "排除关键词",
+   "name": "exclude",
+   "type": "text"
+  },
+  {
+   "default": "",
+   "help": "RSS 备用来源：检查时会和资源站一起查。一行一个地址。",
+   "label": "附加 RSS 地址（备用）",
+   "name": "feeds",
+   "type": "textarea"
+  },
+  {
+   "default": "",
+   "help": "留空走 TTD 全局代理。手动填 http://主机:端口。",
+   "label": "订阅代理（通常留空）",
+   "name": "proxy",
+   "type": "text"
+  },
+  {
+   "default": "",
+   "help": "改过 TTD 内部端口时才填。",
+   "label": "TTD 内部端口（通常留空）",
+   "name": "api_port",
+   "placeholder": "12366",
+   "type": "text"
+  },
+  {
+   "default": "any",
+   "label": "编码偏好",
+   "name": "codec",
+   "options": [
+    {
+     "label": "不限",
+     "value": "any"
+    },
+    {
+     "label": "H265（文件小）",
+     "value": "h265"
+    },
+    {
+     "label": "H264（兼容好）",
+     "value": "h264"
+    }
+   ],
+   "type": "select"
+  },
+  {
+   "default": "best",
+   "label": "每集下载方式",
+   "name": "pick_mode",
+   "options": [
+    {
+     "label": "只选最好的一个",
+     "value": "best"
+    },
+    {
+     "label": "全部都要",
+     "value": "all"
+    }
+   ],
+   "type": "select"
+  },
+  {
+   "default": false,
+   "help": "默认不要合集，只追单集。",
+   "label": "要合集",
+   "name": "allow_collection",
+   "type": "switch"
+  },
+  {
+   "default": "",
+   "help": "多个用逗号分隔，这些字幕组的资源不要。",
+   "label": "排除字幕组",
+   "name": "exclude_groups",
+   "type": "text"
+  },
+  {
+   "default": "",
+   "help": "逗号分隔，留空不限。侧栏「全局选择」里改的是同一份配置。",
+   "label": "只收标题里有这些词的",
+   "name": "must_include",
+   "type": "text"
+  },
+  {
+   "default": "",
+   "help": "逗号分隔。侧栏「全局选择」里改的是同一份配置。",
+   "label": "不要标题里有这些词的",
+   "name": "exclude_words",
+   "type": "text"
+  }
+ ],
+ "media_sources": [
+  {
+   "id": "rss",
+   "label": "自动追番 RSS",
+   "search": true
+  }
+ ],
+ "name": "自动追番",
+ "schema_version": 1,
+ "sidebar": {
+  "actions": [
+   "dashboard",
+   "add_sub",
+   "edit_sub",
+   "delete_sub",
+   "toggle_sub",
+   "search_anime",
+   "check_now",
+   "check_one",
+   "timeline",
+   "storage_providers",
+   "storage_browse",
+   "storage_set_global",
+   "storage_verify",
+   "retry_failed",
+   "site_add",
+   "site_edit",
+   "site_delete",
+   "site_toggle",
+   "site_import",
+   "rss_add",
+   "rss_edit",
+   "rss_delete",
+   "rss_toggle",
+   "rss_import",
+   "settings_view",
+   "global_pick",
+   "site_test",
+   "archive_sub",
+   "poster_fix"
+  ],
+  "icon": "📺",
+  "image_origins": [
+   "https://mikanani.me",
+   "https://mikanime.tv",
+   "https://lain.bgm.tv"
+  ],
+  "label": "自动追番",
+  "page_css": "page.css",
+  "page_html": "page.html",
+  "page_js": "page.js"
+ },
+ "timeout": 280,
+ "ui": {
+  "components": [
+   {
+    "children": [
+     {
+      "children": [
+       {
+        "text": "先填 OpenAPI 令牌，再到侧栏「自动追番」里添加番剧、选存放目录。全局默认目录在侧栏的「存放设置」里点选，不用手填。",
+        "type": "text"
+       },
+       {
+        "name": "token",
+        "type": "field"
+       },
+       {
         "children": [
-          {
-            "children": [
-              {
-                "text": "先填 OpenAPI 令牌，再到侧栏「自动追番」里添加番剧、选存放目录。全局默认目录在侧栏的「存放设置」里点选，不用手填。",
-                "type": "text"
-              },
-              {
-                "name": "token",
-                "type": "field"
-              },
-              {
-                "children": [
-                  {
-                    "name": "active",
-                    "type": "field"
-                  },
-                  {
-                    "name": "fill_gaps",
-                    "type": "field"
-                  },
-                  {
-                    "name": "auto_stop",
-                    "type": "field"
-                  },
-                  {
-                    "name": "interval",
-                    "type": "field"
-                  }
-                ],
-                "columns": 2,
-                "type": "grid"
-              },
-              {
-                "name": "providers",
-                "type": "field"
-              }
-            ],
-            "label": "基础设置",
-            "type": "group"
-          },
-          {
-            "children": [
-              {
-                "children": [
-                  {
-                    "name": "quality",
-                    "type": "field"
-                  },
-                  {
-                    "name": "subtitle",
-                    "type": "field"
-                  },
-                  {
-                    "name": "groups",
-                    "type": "field"
-                  },
-                  {
-                    "name": "exclude",
-                    "type": "field"
-                  }
-                ],
-                "columns": 2,
-                "type": "grid"
-              }
-            ],
-            "label": "追番偏好",
-            "type": "group"
-          },
-          {
-            "children": [
-              {
-                "name": "feeds",
-                "type": "field"
-              },
-              {
-                "name": "proxy",
-                "type": "field"
-              },
-              {
-                "name": "api_port",
-                "type": "field"
-              }
-            ],
-            "label": "高级设置",
-            "type": "group"
-          }
+         {
+          "name": "active",
+          "type": "field"
+         },
+         {
+          "name": "fill_gaps",
+          "type": "field"
+         },
+         {
+          "name": "auto_stop",
+          "type": "field"
+         },
+         {
+          "name": "interval",
+          "type": "field"
+         }
         ],
-        "type": "tabs"
-      }
+        "columns": 2,
+        "type": "grid"
+       },
+       {
+        "name": "providers",
+        "type": "field"
+       }
+      ],
+      "label": "基础设置",
+      "type": "group"
+     },
+     {
+      "children": [
+       {
+        "children": [
+         {
+          "name": "quality",
+          "type": "field"
+         },
+         {
+          "name": "subtitle",
+          "type": "field"
+         },
+         {
+          "name": "groups",
+          "type": "field"
+         },
+         {
+          "name": "exclude",
+          "type": "field"
+         }
+        ],
+        "columns": 2,
+        "type": "grid"
+       }
+      ],
+      "label": "追番偏好",
+      "type": "group"
+     },
+     {
+      "children": [
+       {
+        "name": "feeds",
+        "type": "field"
+       },
+       {
+        "name": "proxy",
+        "type": "field"
+       },
+       {
+        "name": "api_port",
+        "type": "field"
+       }
+      ],
+      "label": "高级设置",
+      "type": "group"
+     }
     ],
-    "width": "wide"
-  },
-  "version": "0.4.3"
+    "type": "tabs"
+   }
+  ],
+  "width": "wide"
+ },
+ "version": "0.4.4"
 }
