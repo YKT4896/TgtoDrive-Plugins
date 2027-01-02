@@ -120,6 +120,7 @@ def default_state():
         "subscriptions": [],
         "sites": [],
         "mikan_enabled": True,
+        "rss_monitors": [],
         "global_storage": {"provider": "115", "folder_id": "", "folder_path": ""},
         "seen_links": [],
         "jobs": [],
@@ -138,6 +139,7 @@ def _migrate_legacy(raw):
         state.update({k: raw[k] for k in state if k in raw})
         state["sites"] = normalize_sites(state.get("sites"))
         state["mikan_enabled"] = bool(state.get("mikan_enabled", True))
+        state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -265,6 +267,60 @@ def parse_site_lines(text, existing_templates=()):
 def site_url(site, keyword):
     """模板里的 {keyword} 换成番名（URL 编码）；没有占位符就是固定 RSS 源。"""
     return site["template"].replace("{keyword}", urllib.parse.quote(str(keyword or "")))
+
+
+# ---------------------------------------------------------------- RSS 监控
+
+def normalize_rss_monitors(raw):
+    monitors = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        name = _clean_text(item.get("name"), 60)
+        url = _clean_text(item.get("url"), 1000)
+        if not name or not url:
+            continue
+        storage = item.get("storage") if isinstance(item.get("storage"), dict) else {}
+        monitors.append({
+            "id": str(item.get("id") or _uid("rss")),
+            "name": name, "url": url,
+            "keywords": _clean_text(item.get("keywords"), 300),
+            "enabled": bool(item.get("enabled", True)),
+            "transfer_existing": bool(item.get("transfer_existing", False)),
+            "initialized": bool(item.get("initialized", False)),
+            "seen": [str(h) for h in (item.get("seen") or [])][-2000:],
+            "storage": {
+                "provider": storage.get("provider") if storage.get("provider") in PROVIDERS else "",
+                "folder_id": str(storage.get("folder_id") or ""),
+                "folder_path": _clean_text(storage.get("folder_path"), 500),
+            },
+            "created_at": int(item.get("created_at") or _now()),
+            "last_check": int(item.get("last_check") or 0),
+            "last_error": _clean_text(item.get("last_error"), 300),
+        })
+    return monitors
+
+
+def new_rss_monitor(data):
+    name = _clean_text((data or {}).get("name"), 60)
+    url = _clean_text((data or {}).get("url"), 1000)
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("RSS 地址要以 http:// 或 https:// 开头")
+    if not name:
+        name = urllib.parse.urlparse(url).netloc or "RSS 监控"
+    monitor = normalize_rss_monitors([{**(data or {}), "name": name, "url": url}])[0]
+    monitor["id"] = _uid("rss")
+    monitor["seen"] = []
+    monitor["initialized"] = False
+    return monitor
+
+
+def rss_keyword_match(monitor, title):
+    words = [w.strip().lower() for w in re.split(r"[,，]", monitor.get("keywords") or "") if w.strip()]
+    if not words:
+        return True
+    low = str(title or "").lower()
+    return any(w in low for w in words)
 
 
 # ---------------------------------------------------------------- 订阅模型
@@ -754,8 +810,8 @@ def run_retries(state, params, submitter=None, force=False):
             continue
         if not force and job["next_at"] > _now():
             continue
-        sub = subs.get(job["sub_id"])
-        if not sub:
+        sub = subs.get(job.get("sub_id"))
+        if not sub and not job.get("rss_id"):
             job["status"] = "failed"
             continue
         try:
@@ -766,16 +822,104 @@ def run_retries(state, params, submitter=None, force=False):
             job["next_at"] = _now() + retry_delay(job["attempts"])
             if job["attempts"] > MAX_RETRIES:
                 job["status"] = "failed"
-                add_event(state, "error", f"《{sub['title']}》第 {job['ep']} 集重试多次仍失败：{job['error']}", sub["id"])
+                if sub:
+                    add_event(state, "error", f"《{sub['title']}》第 {job['ep']} 集重试多次仍失败：{job['error']}", sub["id"])
+                else:
+                    add_event(state, "error", f"RSS监控重试多次仍失败：{job['title'][:60]}")
             failed += 1
             continue
         job["status"] = "done"
-        if job["ep"] not in sub["owned_eps"]:
-            sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
-        add_event(state, "transfer", f"《{sub['title']}》第 {job['ep']} 集重试转存成功", sub["id"])
+        if sub:
+            if job["ep"] not in sub["owned_eps"]:
+                sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+            add_event(state, "transfer", f"《{sub['title']}》第 {job['ep']} 集重试转存成功", sub["id"])
+        else:
+            monitor = next((m for m in state.get("rss_monitors") or []
+                            if m["id"] == job.get("rss_id")), None)
+            if monitor and job.get("link_hash"):
+                monitor["seen"] = sorted(set(monitor.get("seen") or []) | {job["link_hash"]})[-2000:]
+            add_event(state, "transfer", f"RSS监控「{monitor['name'] if monitor else ''}」重试转存成功：{job['title'][:60]}")
         done += 1
     state["jobs"] = [j for j in state["jobs"] if j["status"] == "pending"][-200:]
     return {"done": done, "failed": failed}
+
+
+def _queue_retry_rss(state, monitor, item, storage, error):
+    digest = link_hash(item["links"][0])
+    for job in state["jobs"]:
+        if job.get("rss_id") == monitor["id"] and job.get("link_hash") == digest and job["status"] == "pending":
+            job["attempts"] += 1
+            job["next_at"] = _now() + retry_delay(job["attempts"])
+            job["error"] = _clean_text(error, 200)
+            if job["attempts"] > MAX_RETRIES:
+                job["status"] = "failed"
+            return job
+    job = {"id": _uid("job"), "sub_id": "", "rss_id": monitor["id"], "ep": 0,
+           "title": item["title"], "link": item["links"][0], "link_hash": digest,
+           "storage": storage, "attempts": 1, "next_at": _now() + retry_delay(1),
+           "status": "pending", "error": _clean_text(error, 200), "created_at": _now()}
+    state["jobs"].append(job)
+    return job
+
+
+def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_run=False):
+    """检查一条 RSS 监控：关键词过滤、链接哈希去重、自动转存。
+
+    首次检查默认只把现有条目记为已见、不转存（transfer_existing 开才转）。
+    """
+    submitter = submitter or submit_transfer
+    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or "")))
+    result = {"rss_id": monitor["id"], "name": monitor["name"],
+              "transferred": [], "failed": [], "recorded": 0, "error": ""}
+    try:
+        items = parse_feed(fetcher(monitor["url"]))
+    except Exception as exc:
+        result["error"] = _clean_text(exc, 200)
+        monitor["last_error"] = result["error"]
+        monitor["last_check"] = _now()
+        add_event(state, "error", f"RSS监控「{monitor['name']}」读取失败：{result['error']}")
+        return result
+    storage = resolve_storage(state, monitor, params)
+    seen = set(monitor.get("seen") or [])
+    global_seen = set(state.get("seen_links") or [])
+    first = not monitor.get("initialized")
+    for item in items:
+        if not item.get("links") or not rss_keyword_match(monitor, item["title"]):
+            continue
+        link = item["links"][0]
+        digest = link_hash(link)
+        if digest in seen:
+            continue
+        if first and not monitor.get("transfer_existing"):
+            seen.add(digest)
+            result["recorded"] += 1
+            continue
+        if dry_run:
+            result["transferred"].append(item["title"])
+            continue
+        if digest in global_seen:
+            seen.add(digest)
+            continue
+        try:
+            submitter(params, item["title"], link, storage)
+        except Exception as exc:
+            result["failed"].append({"title": item["title"], "error": _clean_text(exc, 200)})
+            _queue_retry_rss(state, monitor, item, storage, str(exc))
+            continue
+        seen.add(digest)
+        global_seen.add(digest)
+        result["transferred"].append(item["title"])
+        add_event(state, "transfer",
+                  f"RSS监控「{monitor['name']}」：《{item['title'][:80]}》已转存到"
+                  f"{PROVIDER_LABELS.get(storage['provider'], '')}{storage.get('folder_path') or '默认目录'}")
+    monitor["seen"] = sorted(seen)[-2000:]
+    state["seen_links"] = sorted(global_seen)[-5000:]
+    monitor["initialized"] = True
+    monitor["last_check"] = _now()
+    monitor["last_error"] = ""
+    if first and result["recorded"]:
+        add_event(state, "rss", f"RSS监控「{monitor['name']}」首次检查，已记录现有 {result['recorded']} 条（不转存），之后的新条目会自动转存")
+    return result
 
 
 def check_all(state, params, fetcher=None, submitter=None, only_id=""):
@@ -789,12 +933,22 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
             continue
         results.append(check_subscription(state, sub, params, fetcher, submitter,
                                           dry_run=not params.get("active", True) and not only_id))
+    rss_results = []
+    if not only_id:
+        state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
+        for monitor in state["rss_monitors"]:
+            if not monitor.get("enabled"):
+                continue
+            rss_results.append(check_rss_monitor(
+                state, monitor, params, fetcher, submitter,
+                dry_run=not params.get("active", True)))
     retries = run_retries(state, params, submitter)
     state["last_check"] = _now()
     moved = sum(len(r["transferred"]) for r in results)
-    state["last_result"] = f"检查 {len(results)} 部，转存 {moved} 集"
+    rss_moved = sum(len(r["transferred"]) for r in rss_results)
+    state["last_result"] = f"检查 {len(results)} 部，转存 {moved} 集" + (f"；RSS监控转存 {rss_moved} 条" if rss_results else "")
     add_event(state, "check", state["last_result"])
-    return {"results": results, "retries": retries, "summary": state["last_result"]}
+    return {"results": results, "rss_results": rss_results, "retries": retries, "summary": state["last_result"]}
 
 
 def search_anime(keyword, params, fetcher=None):
@@ -827,6 +981,8 @@ def dashboard(state, params):
         "subscriptions": subs,
         "global_storage": state.get("global_storage") or {},
         "sites": sites_view(state),
+        "rss_monitors": [{k: v for k, v in m.items() if k != "seen"}
+                         for m in normalize_rss_monitors(state.get("rss_monitors"))],
         "providers": [{"id": p, "label": PROVIDER_LABELS[p]} for p in PROVIDERS],
         "timeline": state.get("timeline", [])[:50],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
@@ -989,6 +1145,62 @@ def handle_page_action(action, payload, context):
         save_state(state, context)
         return {**dashboard(state, params),
                 "import_result": {"added": len(new_sites), "skipped": skipped}}
+    if action == "rss_add":
+        monitor = new_rss_monitor(payload)
+        if any(m["url"] == monitor["url"] for m in normalize_rss_monitors(state.get("rss_monitors"))):
+            raise ValueError("已经有相同地址的 RSS 监控了")
+        state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors")) + [monitor]
+        add_event(state, "rss", f"已添加 RSS监控「{monitor['name']}」")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "rss_edit":
+        monitors = normalize_rss_monitors(state.get("rss_monitors"))
+        target = next((m for m in monitors if m["id"] == str(payload.get("id") or "")), None)
+        if not target:
+            raise ValueError("没找到这条 RSS 监控，可能已被删除")
+        updated = new_rss_monitor(payload)
+        updated["id"] = target["id"]
+        updated["seen"] = target["seen"]
+        updated["initialized"] = target["initialized"]
+        updated["enabled"] = target["enabled"]
+        updated["created_at"] = target["created_at"]
+        monitors[monitors.index(target)] = updated
+        state["rss_monitors"] = monitors
+        add_event(state, "rss", f"已更新 RSS监控「{updated['name']}」")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "rss_delete":
+        monitors = normalize_rss_monitors(state.get("rss_monitors"))
+        target = next((m for m in monitors if m["id"] == str(payload.get("id") or "")), None)
+        if not target:
+            raise ValueError("没找到这条 RSS 监控，可能已被删除")
+        state["rss_monitors"] = [m for m in monitors if m["id"] != target["id"]]
+        state["jobs"] = [j for j in state["jobs"] if j.get("rss_id") != target["id"]]
+        add_event(state, "rss", f"已删除 RSS监控「{target['name']}」（网盘文件不动）")
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "rss_toggle":
+        monitors = normalize_rss_monitors(state.get("rss_monitors"))
+        target = next((m for m in monitors if m["id"] == str(payload.get("id") or "")), None)
+        if not target:
+            raise ValueError("没找到这条 RSS 监控，可能已被删除")
+        target["enabled"] = not target["enabled"]
+        state["rss_monitors"] = monitors
+        save_state(state, context)
+        return dashboard(state, params)
+    if action == "rss_import":
+        existing = [m["url"] for m in normalize_rss_monitors(state.get("rss_monitors"))]
+        parsed, skipped = parse_site_lines(payload.get("text", ""), existing)
+        if not parsed and not skipped:
+            raise ValueError("请粘贴 RSS 地址，一行一个")
+        monitors = normalize_rss_monitors(state.get("rss_monitors"))
+        for site in parsed:
+            monitors.append(new_rss_monitor({"name": site["name"], "url": site["template"]}))
+        state["rss_monitors"] = monitors
+        add_event(state, "rss", f"批量导入 RSS监控 {len(parsed)} 条，跳过 {skipped} 条（重复或格式不对）")
+        save_state(state, context)
+        return {**dashboard(state, params),
+                "import_result": {"added": len(parsed), "skipped": skipped}}
     if action == "settings_view":
         safe = {k: v for k, v in params.items() if k != "token"}
         safe["token_set"] = bool(str(params.get("token") or "").strip())

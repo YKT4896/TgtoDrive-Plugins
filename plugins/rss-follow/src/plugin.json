@@ -205,6 +205,11 @@
       "site_delete",
       "site_toggle",
       "site_import",
+      "rss_add",
+      "rss_edit",
+      "rss_delete",
+      "rss_toggle",
+      "rss_import",
       "settings_view"
     ],
     "icon": "📺",

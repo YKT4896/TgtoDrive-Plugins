@@ -5,6 +5,7 @@ const byId = (id) => root.querySelector("#" + id);
 let DATA = null;
 let pendingDelete = "";
 let pendingSiteDelete = "";
+let pendingRssDelete = "";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 async function call(action, payload) {
@@ -341,6 +342,105 @@ function openSites() {
     } catch (e) { notice("导入失败：" + (e.message || e)); }
   };
 }
+function openRss() {
+  const monitors = (DATA && DATA.rss_monitors) || [];
+  openModal("RSS监控", `
+    <p class="zf-hint">单独盯任意 RSS：有新条目就自动转存到你选的目录。首次检查默认只记录现有条目、不转存，之后的新条目才转；想连现有的也转，打开下面「首次也转存现有」。</p>
+    <div id="rss-list">${monitors.map((x) => `
+      <div class="zf-site">
+        <div class="zf-site-main">
+          <b>${esc(x.name)}</b>
+          <span class="zf-tag ${x.enabled ? "zf-tag-ok" : ""}">${x.enabled ? "监控中" : "已暂停"}</span>
+          <div class="zf-storage">${esc(x.url)}</div>
+          <div class="zf-storage">${x.keywords ? "关键词：" + esc(x.keywords) : "不过滤，全部转存"}｜${esc(storageText({storage_resolved: {provider: (x.storage || {}).provider || "", folder_path: (x.storage || {}).folder_path || "", scope: (x.storage || {}).folder_id || (x.storage || {}).provider ? "sub" : "global"}}))}</div>
+          ${x.last_error ? `<div class="zf-storage">上次出错：${esc(x.last_error)}</div>` : ""}
+        </div>
+        <div class="zf-row">
+          <button class="zf-btn" data-rss-toggle="${esc(x.id)}">${x.enabled ? "暂停" : "继续监控"}</button>
+          <button class="zf-btn" data-rss-edit="${esc(x.id)}">编辑</button>
+          <button class="zf-btn" data-rss-del="${esc(x.id)}">删除</button>
+        </div>
+      </div>`).join("") || '<p class="zf-hint">还没有 RSS 监控，在下面添加。</p>'}</div>
+    <hr>
+    <h3 id="rss-form-title">添加 RSS 监控</h3>
+    <div class="zf-field"><label>名称（留空用域名）</label><input id="rss-name" placeholder="例如：某字幕组新番"></div>
+    <div class="zf-field"><label>RSS 地址</label><input id="rss-url" placeholder="https://example.org/feed.xml"></div>
+    <div class="zf-field"><label>关键词过滤（选填，逗号分隔）</label>
+      <input id="rss-keywords" placeholder="例如：1080P, 简日">
+      <p class="zf-hint">标题含任一关键词才转存；留空则全部转存。</p></div>
+    ${storageFields("r", {})}
+    <div class="zf-field"><label><input type="checkbox" id="rss-existing" style="width:auto"> 首次也转存现有条目（默认关，只记录不转）</label></div>
+    <div class="zf-row"><button class="zf-btn zf-primary" id="rss-save">添加</button></div>
+    <hr>
+    <h3>批量导入（一行一个）</h3>
+    <div class="zf-field"><label>粘贴多个 RSS，一口气导入</label>
+      <textarea id="rss-import" rows="5" placeholder="字幕组A|https://a.example/feed.xml&#10;https://b.example/rss"></textarea>
+      <p class="zf-hint">一行一个：「名称|地址」或只写地址。重复自动去重；导入的监控首次只记录不转存，存放用全局目录，可再逐条编辑。</p></div>
+    <div class="zf-row"><button class="zf-btn zf-primary" id="rss-import-go">批量导入</button></div>`);
+  bindStoragePicker("r");
+  let editingId = "";
+  const rerender = (data, msg) => { render(data); openRss(); if (msg) notice(msg); };
+  root.querySelectorAll("button[data-rss-toggle]").forEach((b) => {
+    b.onclick = async () => {
+      try { rerender(await call("rss_toggle", {id: b.dataset.rssToggle})); }
+      catch (e) { notice("操作失败：" + (e.message || e)); }
+    };
+  });
+  root.querySelectorAll("button[data-rss-edit]").forEach((b) => {
+    b.onclick = () => {
+      const x = monitors.find((v) => v.id === b.dataset.rssEdit);
+      if (!x) return;
+      editingId = x.id;
+      $("#rss-name").value = x.name;
+      $("#rss-url").value = x.url;
+      $("#rss-keywords").value = x.keywords || "";
+      $("#rss-existing").checked = !!x.transfer_existing;
+      byId("r-provider").value = (x.storage || {}).provider || "";
+      byId("r-folder-id").value = (x.storage || {}).folder_id || "";
+      byId("r-folder-path").value = (x.storage || {}).folder_path || "";
+      $("#rss-form-title").textContent = "编辑 RSS 监控";
+      $("#rss-save").textContent = "保存修改";
+    };
+  });
+  root.querySelectorAll("button[data-rss-del]").forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.rssDel;
+      if (pendingRssDelete !== id) {
+        pendingRssDelete = id;
+        notice("再点一次「删除」确认删掉这条 RSS 监控，网盘文件不受影响。");
+        return;
+      }
+      pendingRssDelete = "";
+      try { rerender(await call("rss_delete", {id}), "RSS 监控已删除"); }
+      catch (e) { notice("删除失败：" + (e.message || e)); }
+    };
+  });
+  $("#rss-save").onclick = async () => {
+    const payload = {
+      name: $("#rss-name").value.trim(),
+      url: $("#rss-url").value.trim(),
+      keywords: $("#rss-keywords").value.trim(),
+      transfer_existing: $("#rss-existing").checked,
+      storage: readStorage("r"),
+    };
+    try {
+      const data = editingId
+        ? await call("rss_edit", {id: editingId, ...payload})
+        : await call("rss_add", payload);
+      rerender(data, editingId ? "RSS 监控已保存" : "已添加，点「立即检查」开始监控（首次只记录不转存）");
+    } catch (e) { notice("保存失败：" + (e.message || e)); }
+  };
+  $("#rss-import-go").onclick = async () => {
+    const text = $("#rss-import").value;
+    if (!text.trim()) { notice("先粘贴 RSS 地址，一行一个"); return; }
+    try {
+      const data = await call("rss_import", {text});
+      const r = data.import_result || {};
+      rerender(data, `批量导入完成：新增 ${r.added || 0} 条，跳过 ${r.skipped || 0} 条（重复或格式不对）`);
+    } catch (e) { notice("导入失败：" + (e.message || e)); }
+  };
+}
+$("#btn-rss").onclick = openRss;
 $("#btn-sites").onclick = openSites;
 $("#btn-add").onclick = openAdd;
 $("#btn-storage").onclick = openStorage;
