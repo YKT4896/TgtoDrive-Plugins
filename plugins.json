@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "追番订阅",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "订阅番剧：RSS（蜜柑）与番剧资源站双来源，卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.0/mikan-rss-v0.3.0.zip",
-      "sha256": "ae500d7ab428d8c9bead985bf62415a74d95082bd4d10670401284389afaf596",
-      "size": 20034,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.1/mikan-rss-v0.3.1.zip",
+      "sha256": "c9586bfcffff08633891bc1df07db7048064fe15c4cc7daee6b9e96de40bc88b",
+      "size": 20035,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.3.0 为干净重写版，照追更订阅的界面/功能/参数对齐，来源换番剧资源站。存放目录可全局+每番点选；转存到指定目录的字段未经实机验证，如未落到所选目录请反馈。升级请保留原插件和持久卷。"
+      "notice": "0.3.1 修复 heartbeat cron 少一段导致插件市场安装报错（改为 5 段）。干净重写版，照追更订阅的界面/功能/参数对齐，来源换番剧资源站。存放目录可全局+每番点选；转存到指定目录的字段未经实机验证，如未落到所选目录请反馈。升级请保留原插件和持久卷。"
     }
   ]
 }

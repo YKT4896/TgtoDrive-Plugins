@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""追番订阅 0.3.0 —— TgtoDrive 插件。
+"""追番订阅 0.3.1 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
