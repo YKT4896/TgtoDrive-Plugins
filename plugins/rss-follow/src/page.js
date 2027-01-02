@@ -64,10 +64,9 @@ function render(data) {
   DATA = data;
   const st = data.stats || {};
   $("#summary").textContent =
-    `上次检查：${fmtTime(data.last_check)}${data.last_result ? "（" + data.last_result + "）" : ""}`;
-  $("#hero-stats").innerHTML =
-    `<span>共 ${st.total || 0} 部</span><span>追更中 ${st.active || 0}</span>` +
-    `<span>真缺集 ${st.gaps || 0}</span><span>转存中 ${st.transferring || 0}</span><span>已完结 ${st.finished || 0}</span>`;
+    `共 ${st.total || 0} 部 · 追更中 ${st.active || 0} 部` +
+    (st.gaps ? ` · 缺 ${st.gaps} 集` : "") +
+    (st.transferring ? ` · 转存中 ${st.transferring} 集` : "");
   const cards = $("#cards");
   const filter = DATA._subFilter || "all";
   const kw = (DATA._subKw || "").trim();
@@ -86,8 +85,8 @@ function render(data) {
   const bar = $("#filter-bar");
   if (bar) {
     const searching = !!DATA._searchOpen || !!kw;
-    bar.innerHTML = [["all", "全部"], ["active", "追更中"], ["gaps", "缺集"],
-      ["finished", "已完结"], ["paused", "已暂停"], ["stale", "7天没进展"], ["archived", "已归档"]]
+    bar.innerHTML = [["all", "全部"], ["gaps", "缺集"],
+      ["finished", "已完结"], ["paused", "已暂停"], ["archived", "已归档"]]
       .map(([k, label]) => `<button class="zf-btn ${filter === k ? "zf-primary" : ""}" data-filter="${k}">${label}</button>`).join("")
       + (searching
         ? `<input id="sub-search" placeholder="搜我追的番" value="${esc(kw)}"><button class="zf-btn zf-search-toggle" id="sub-search-close" aria-label="关闭搜索">✕</button>`
@@ -135,34 +134,31 @@ function render(data) {
   } else if (!visible.length) {
     cards.innerHTML = `<div class="zf-empty">这个分类里还没有番。</div>`;
   } else {
+    const checking = DATA._checking || {};
     cards.innerHTML = visible.map((s) => {
       const p = s.progress || {};
       const owned = (p.owned || []).length;
       const transferring = (p.transferring || []).length;
-      const pct = p.total ? Math.min(100, Math.round(((owned + transferring) / p.total) * 100)) : (p.latest ? 60 : 0);
-      // 卡片精简（参考追更订阅）：一行看清已到几集、缺几集；长诊断进记录
-      const gapLine = p.gaps && p.gaps.length
-        ? `<div class="zf-line zf-gap-line">缺 ${p.gaps.length} 集（${esc(s.gap_text || "")}），会自动补</div>` : "";
-      const nextBits = [];
-      if (s.next_ep_text) nextBits.push("预计播出 " + s.next_ep_text);
-      if (s.next_check_at) nextBits.push("预计检查 " + new Date(s.next_check_at * 1000).toLocaleString("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false}));
+      const pct = p.total ? Math.min(100, Math.round(((owned + transferring) / p.total) * 100)) : 0;
+      const isChecking = !!(checking[s.id] || s.checking);
+      const step = s.check_step || (checking[s.id] ? "排队中，马上开始…" : "");
       return `<article class="zf-card" data-card="${s.id}">
         ${filter === "finished" ? `<input type="checkbox" class="zf-card-check" data-batch="${s.id}" ${batch[s.id] ? "checked" : ""} aria-label="勾选批量取消">` : ""}
-        <button type="button" class="zf-card-poster" data-poster="${s.id}" title="点海报看这部的追更记录">
+        <button type="button" class="zf-card-poster" data-poster="${s.id}" title="点开看这部的情况">
           ${posterHtml(s.poster, s.title, "zf-poster", s.id)}
-          <span class="zf-badge ${badgeClass(s, p)}">${esc(s.status)}</span>
+          <span class="zf-badge ${badgeClass(s, p)}">${esc(isChecking ? "检查中" : s.status)}</span>
         </button>
-        <div class="zf-card-body">
+        <div class="zf-card-body" data-detail="${s.id}" title="点开看这部的情况">
           <h3>${esc(s.title)}${s.year ? ` <span class="zf-year">${esc(s.year)}</span>` : ""}</h3>
-          <div class="zf-line zf-card-line">${esc(s.card_line || stockText)}</div>
-          <div class="zf-progress"><i style="width:${pct}%"></i></div>
-          ${gapLine}
-          ${nextBits.length ? `<div class="zf-line">${esc(nextBits.join(" · "))}</div>` : ""}
-          ${s.check_progress ? `<div class="zf-line" style="color:#2563eb;font-weight:700">${esc(s.check_progress)}</div>` : ""}
-          ${s.cooldown_text ? `<div class="zf-line" style="color:#b45309;font-weight:700">${esc(s.cooldown_text)}</div>` : ""}
-          ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}（详情点海报看记录）</div>` : ""}
+          <div class="zf-line zf-card-line">${esc(s.card_line || "")}</div>
+          ${p.total ? `<div class="zf-progress"><i style="width:${pct}%"></i></div>` : ""}
+          ${isChecking ? `<div class="zf-check-step"><span class="zf-spin"></span>${esc(step)}
+            <div class="zf-progress zf-check-bar"><i style="width:${s.check_pct || 8}%"></i></div></div>` : ""}
+          ${s.cooldown_text && !isChecking ? `<div class="zf-line">${esc(s.cooldown_text)}</div>` : ""}
+          ${s.inventory_note ? `<div class="zf-line">${esc(s.inventory_note)}</div>` : ""}
+          ${s.user_error ? `<div class="zf-error">${esc(s.user_error)}</div>` : ""}
           <div class="zf-card-btns">
-            <button class="zf-btn" data-act="check" data-id="${s.id}">立即检查</button>
+            <button class="zf-btn ${isChecking ? "" : "zf-primary"}" data-act="check" data-id="${s.id}" ${isChecking ? "disabled" : ""}>${isChecking ? "检查中…" : "立即检查"}</button>
             <button class="zf-btn" data-act="edit" data-id="${s.id}">编辑</button>
             <button class="zf-btn" data-menu="${s.id}" aria-label="更多操作">···</button>
           </div>
@@ -174,11 +170,12 @@ function render(data) {
     b.onclick = () => cardAction(b.dataset.act, b.dataset.id);
   });
   cards.querySelectorAll("button[data-poster]").forEach((b) => {
-    b.onclick = () => {
-      DATA._recScope = b.dataset.poster;
-      render(DATA);
-      const panel = $("#records-panel");
-      if (panel) panel.scrollIntoView({behavior: "smooth", block: "start"});
+    b.onclick = () => openDetail(b.dataset.poster);
+  });
+  cards.querySelectorAll("[data-detail]").forEach((el) => {
+    el.onclick = (ev) => {
+      if (ev.target.closest("button,input,.zf-menu")) return;
+      openDetail(el.dataset.detail);
     };
   });
   cards.querySelectorAll("input[data-batch]").forEach((c) => {
@@ -213,6 +210,31 @@ function render(data) {
     };
   });
   renderRecords(data);
+}
+function shortText(t) {
+  const s = String(t || "");
+  const cut = s.split(/[。；]/)[0];
+  return cut.length > 70 ? cut.slice(0, 70) + "…" : (s.includes("。") ? cut + "。" : cut);
+}
+function openDetail(id) {
+  const s = (DATA.subscriptions || []).find((x) => x.id === id);
+  if (!s) return;
+  const rows = (DATA.timeline || []).filter((e) => e.sub_id === id).slice(0, 12);
+  const isChecking = !!((DATA._checking || {})[id] || s.checking);
+  openModal(s.title, `
+    <div class="zf-confirm">${posterHtml(s.poster, s.title, "zf-confirm-poster", s.id)}
+      <div><h3>${esc(s.title)}</h3>
+      <div class="zf-line zf-card-line">${esc(s.card_line || "")}</div>
+      ${s.next_ep_text ? `<div class="zf-line">${esc(s.next_ep_text)}</div>` : ""}
+      ${s.inventory_note ? `<div class="zf-line">${esc(s.inventory_note)}</div>` : ""}
+      ${s.user_error ? `<div class="zf-error">${esc(s.user_error)}</div>` : ""}
+      ${isChecking ? `<div class="zf-check-step"><span class="zf-spin"></span>${esc(s.check_step || "排队中，马上开始…")}</div>` : ""}
+      </div></div>
+    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="detail-check" ${isChecking ? "disabled" : ""}>${isChecking ? "检查中…" : "立即检查这部"}</button></div>
+    <h3>最近记录</h3>
+    ${rows.length ? rows.map((e) => `<div class="zf-line" style="padding:4px 0"><time style="opacity:.6">${fmtTime(e.ts)}</time> ${esc(shortText(e.text))}</div>`).join("") : '<p class="zf-hint">还没有记录，点上面「立即检查这部」开始。</p>'}`);
+  const btn = $("#detail-check");
+  if (btn) btn.onclick = () => { closeModal(); cardAction("check", id); };
 }
 function renderRecords(data) {
   const tlFilter = DATA._tlFilter || "all";
@@ -250,7 +272,10 @@ function renderRecords(data) {
           <div class="zf-rec-head" data-rec="${gi}"><b>${esc(g.title)}</b><time>${esc(g.day)}</time>
             <span class="zf-rec-sum">${esc(sum)}</span><span>${open ? "▾" : "▸"}</span></div>
           ${open ? `<div class="zf-rec-body">${g.items.map((e) =>
-            `<div><time>${fmtTime(e.ts)}</time>${esc(e.text)}</div>`).join("")}</div>` : ""}
+            `<div><time>${fmtTime(e.ts)}</time>${esc(shortText(e.text))}` +
+            (e.detail || e.text.length > 90
+              ? `<details class="zf-rec-detail"><summary>详情</summary>${esc(e.detail || e.text)}</details>` : "") +
+            `</div>`).join("")}</div>` : ""}
         </div>`;
       }).join("") || `<div class="zf-rec">暂无记录</div>`);
   root.querySelectorAll("button[data-tl]").forEach((b) => {
@@ -269,13 +294,19 @@ function renderRecords(data) {
 let pollTimer = null;
 // 轮询别太勤：TTD 同一插件任务串行，心跳检查占着时页面动作会排队，
 // 每 5 秒刷一次只会把队列堆满、连心跳都被跳过（0.4.4 卡住根因之一）
-const POLL_MS = 30000; // 只在检查中轮询且降频，不占插件队列影响搜索等其他功能
+const POLL_MS = 5000; // 检查中 5 秒轮询只读状态（dashboard 不联网），让进度看得见
 function maybePoll(data) {
   const task = data && data.check_task;
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   if (task && task.active) {
-    if (task.progress_text) notice(task.progress_text + "（页面会自动刷新进度）");
+    DATA._wasChecking = true;
+    if (task.progress_text) notice(task.progress_text);
     pollTimer = setTimeout(refresh, POLL_MS);
+  } else if (DATA && DATA._wasChecking) {
+    DATA._wasChecking = false;
+    DATA._checking = {};
+    render(DATA);
+    if (task && task.summary) notice(task.summary);
   }
 }
 async function refresh() {
@@ -298,8 +329,18 @@ async function cardAction(act, id) {
   const sub = (DATA.subscriptions || []).find((s) => s.id === id);
   try {
     if (act === "check") {
-      const d = await call("check_one", {id});
-      render(d); notice(d.note || "已开始检查，稍后刷新看进度"); maybePoll(d);
+      // 点了立刻有反应：本卡按钮变检查中、本卡显示排队，不等后端返回
+      DATA._checking = DATA._checking || {};
+      DATA._checking[id] = true;
+      render(DATA);
+      notice(`正在检查《${sub.title}》，看这张卡上的进度`);
+      const d = await TTD.call("check_one", {id});
+      const keep = DATA._checking;
+      render(d);
+      DATA._checking = keep;
+      render(DATA);
+      notice(d.note || `正在检查《${sub.title}》`);
+      maybePoll(d);
     }
     if (act === "toggle") render(await call("toggle_sub", {id}));
     if (act === "archive") { render(await call("archive_sub", {id})); notice(sub.archived ? "已取消归档，恢复追更" : "已归档，不再检查这部番"); }
@@ -422,10 +463,10 @@ function subForm(sub) {
       <input id="f-owned" value="${esc((s.owned_eps || []).join(","))}" placeholder="例如：1,2,3">
       <p class="zf-hint">填了就不会重复下载这些集，只补缺的。</p></div>
     <div class="zf-field"><label>这部番怎么挑资源</label>
-      <div class="zf-seg" id="f-pick-seg">${[["", "跟随全局选择"], ["best", "只选最好的一个"], ["all", "全部都要"]]
+      <div class="zf-seg" id="f-pick-seg">${[["", "跟随全局默认"], ["best", "只选最好的一个"], ["all", "全部都要"]]
         .map(([v, t]) => `<button type="button" data-v="${v}" class="${(((s.pick || {}).pick_mode) || "") === v ? "zf-on" : ""}">${t}</button>`).join("")}</div>
       <select id="f-pick-mode" hidden>
-        <option value="">跟随全局选择</option>
+        <option value="">跟随全局默认</option>
         <option value="best" ${(s.pick || {}).pick_mode === "best" ? "selected" : ""}>只选最好的一个</option>
         <option value="all" ${(s.pick || {}).pick_mode === "all" ? "selected" : ""}>全部都要</option>
       </select></div>
@@ -486,9 +527,9 @@ function followGlobalHtml() {
   return `<label class="zf-follow">
       <input type="radio" name="follow-global" checked>
       <span><b>跟随全局默认</b>
-      <small>按全局选择挑资源（${esc(globalPickSummary())}），存到：${esc(globalStorageSummary())}</small></span>
+      <small>按挑资源设置挑资源（${esc(globalPickSummary())}），存到：${esc(globalStorageSummary())}</small></span>
     </label>
-    ${notSet ? `<p class="zf-hint">全局还没设过也没关系，先用上面的默认；想改去主页「全局选择」和「存放设置」，不用在这里填。</p>` : ""}
+    ${notSet ? `<p class="zf-hint">全局还没设过也没关系，先用上面的默认；想改去主页「挑资源设置」和「存放设置」，不用在这里填。</p>` : ""}
     <p class="zf-hint">这部番想特殊处理，添加后在它的「编辑/存放」高级设置里改。</p>`;
 }
 function openAdd() {
@@ -851,9 +892,9 @@ function openSettings() {
     <div class="zf-group"><h3>资源站（主来源）</h3>
       <p class="zf-hint">找新集先搜这些站，已启用 ${sites} 个。只填网址，一行一个批量添加。</p>
       <button class="zf-btn zf-primary" id="set-sites">管理资源站</button></div>
-    <div class="zf-group"><h3>全局选择</h3>
+    <div class="zf-group"><h3>挑资源设置</h3>
       <p class="zf-hint">所有番都按这个挑：${esc(globalPickSummary())}</p>
-      <button class="zf-btn zf-primary" id="set-pick">改全局选择</button></div>
+      <button class="zf-btn zf-primary" id="set-pick">改挑资源设置</button></div>
     <div class="zf-group"><h3>存放设置</h3>
       <p class="zf-hint">新集默认存到：${esc(globalStorageSummary())}</p>
       <button class="zf-btn zf-primary" id="set-storage">改存放目录</button></div>
@@ -871,14 +912,21 @@ function openSettings() {
 }
 $("#btn-settings").onclick = openSettings;
 $("#btn-add").onclick = openAdd;
-$("#btn-records").onclick = () => {
-  const panel = $("#records-panel");
-  if (panel) panel.scrollIntoView({behavior: "smooth", block: "start"});
-};
 $("#btn-check").onclick = async () => {
-  notice("正在检查全部订阅…结果看下面追更记录。");
-  try { const d = await call("check_now"); render(d); notice(d.note || "已开始检查，稍后刷新看进度"); maybePoll(d); }
-  catch (e) { notice("检查失败：" + (e.message || e)); }
+  const btn = $("#btn-check");
+  btn.disabled = true; btn.textContent = "检查中…";
+  DATA._checking = {};
+  (DATA.subscriptions || []).forEach((s) => { if (s.enabled && !s.finished) DATA._checking[s.id] = true; });
+  render(DATA);
+  notice("正在检查全部，看卡片上的进度");
+  try {
+    const d = await TTD.call("check_now", {});
+    const keep = DATA._checking;
+    render(d); DATA._checking = keep; render(DATA);
+    notice(d.note || "正在检查，看卡片上的进度");
+    maybePoll(d);
+  } catch (e) { notice("检查失败：" + (e.message || e)); }
+  finally { btn.disabled = false; btn.textContent = "立即追更"; }
 };
 refresh();
 
@@ -887,7 +935,7 @@ function openGlobalPick() {
   const sel = (id, label, value, options) => `<div class="zf-field"><label>${label}</label>
     <select id="${id}">${options.map(([v, t]) =>
       `<option value="${v}" ${String(value ?? "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
-  openModal("全局选择", `
+  openModal("挑资源设置", `
     <p class="zf-hint">这部番在所有资源站、所有备用源里的资源都会纳入候选，怎么挑按这里的规则。所有番都按这个挑，每部番也能在编辑里单独改。</p>
     <div class="zf-row">
       <button class="zf-btn" data-preset="daily">日常推荐</button>
@@ -956,7 +1004,7 @@ function openGlobalPick() {
         allow_collection: $("#gp-collection").checked,
         fill_speed: $("#gp-speed").value, wash_enabled: $("#gp-wash").checked});
       render(out); closeModal();
-      notice(out.saved_note || "已保存并生效，之后所有番都按这个挑。");
+      notice(out.saved_note || "已保存，之后所有番都按这个挑。");
     } catch (e) { btn.disabled = false; btn.textContent = "保存";
       notice("保存失败，你填的还在：" + (e.message || e)); }
   };

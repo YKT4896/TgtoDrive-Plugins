@@ -134,3 +134,12 @@
 .zf-gap-line{color:#b91c1c;font-weight:800;font-size:14px}
 .zf-result-main{display:flex;flex-direction:column;gap:6px;align-items:stretch;text-align:left;padding:0;border:0;background:transparent;color:inherit;cursor:pointer;font-size:15px;min-width:0}
 .zf-quick{width:100%;padding:9px 6px;font-size:15px}
+
+.zf-check-step{font-size:14px;font-weight:700;color:#2563eb;display:flex;flex-direction:column;gap:5px}
+.zf-spin{display:inline-block;width:14px;height:14px;border:2.5px solid rgba(37,99,235,.3);border-top-color:#2563eb;border-radius:50%;animation:zfspin .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes zfspin{to{transform:rotate(360deg)}}
+.zf-check-bar i{transition:width .5s}
+.zf-rec-detail{font-size:12px;opacity:.75;margin-top:2px}
+.zf-rec-detail summary{cursor:pointer}
+.zf-card-body{cursor:pointer}
+.zf-card-btns{grid-template-columns:1.4fr 1fr 44px}

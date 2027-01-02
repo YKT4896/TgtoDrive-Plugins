@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.9"
+VERSION = "0.4.11"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -295,8 +295,11 @@ def save_state(state, context):
     tmp.replace(path)
 
 
-def add_event(state, kind, text, sub_id=""):
-    state["timeline"].insert(0, {"ts": _now(), "kind": kind, "text": _clean_text(text, 300), "sub_id": sub_id})
+def add_event(state, kind, text, sub_id="", detail=""):
+    entry = {"ts": _now(), "kind": kind, "text": _clean_text(text, 300), "sub_id": sub_id}
+    if detail:
+        entry["detail"] = _clean_text(detail, 800)
+    state["timeline"].insert(0, entry)
     del state["timeline"][MAX_TIMELINE:]
 
 
@@ -594,27 +597,53 @@ def progress_of(sub, state=None):
             "submitted_complete": bool(total and all(e in submitted for e in range(1, total + 1)))}
 
 
+def _inventory_note(sub, prog):
+    """库存对不上时给用户一句话原因+下一步；没检查过不提库存。"""
+    if prog["inventory_known"] or not sub.get("last_check"):
+        return ""
+    reason = str(sub.get("inventory_reason") or "")
+    if "令牌" in reason:
+        return "还没填 TTD 令牌，库里有几集暂时对不上。去插件设置填令牌后点「立即检查」。"
+    if "库存服务器" in reason:
+        return "TTD 还没配库存，库里有几集暂时对不上。去「影视发现→库存管理」配好后点「立即检查」。"
+    if "没匹配" in reason or "译名" in reason:
+        return "库里没对上这部（名字可能不一样），先按转存记录显示。整理入库后会自动对上，不用管。"
+    return "库里有几集暂时没对上，先按转存记录显示，稍后检查会自动再对。"
+
+
+def _user_error(state, sub):
+    """只把需要用户处理的事放卡片；换站重试等内部事只进记录。"""
+    failed = [j for j in state.get("jobs") or []
+              if j.get("sub_id") == sub.get("id") and j.get("status") == "failed"]
+    if failed:
+        return "有集转存失败了，点「立即检查」会再试一次。"
+    err = str(sub.get("last_error") or "")
+    for key, msg in (("令牌", "还没填 TTD 令牌，去插件设置填好再检查。"),
+                     ("目录不存在", "存放目录不见了，点「编辑」重新选一个。"),
+                     ("未登录", "网盘还没登录，去 TTD 里登录后再检查。")):
+        if key in err:
+            return msg
+    return ""
+
+
 def sub_view(state, sub, params):
     prog = progress_of(sub, state)
     storage = resolve_storage(state, sub, params)
+    checked = bool(sub.get("last_check"))
     if sub.get("archived"):
         status = "已归档"
-    elif sub.get("finished"):
-        status = "已完结"
+    elif sub.get("finished") or prog["complete"]:
+        status = "已收齐"
     elif not sub.get("enabled"):
         status = "已暂停"
-    elif prog["complete"]:
-        status = "已收齐"
-    elif prog["submitted_complete"] and not prog["inventory_known"]:
-        status = "待入库核对"
+    elif not checked and not prog["latest"]:
+        status = "还没检查"
     elif prog["gaps"]:
         status = f"缺 {len(prog['gaps'])} 集"
     elif prog["transferring"]:
-        status = "转存中待整理"
-    elif prog["latest"]:
-        status = "追更中"
+        status = "转存中"
     else:
-        status = "待首集"
+        status = "追更中"
     weekday = int(sub.get("air_weekday") or 0)
     next_text = sub.get("next_ep_date") or ""
     if not next_text and weekday and not sub.get("finished") and not sub.get("archived"):
@@ -622,32 +651,61 @@ def sub_view(state, sub, params):
     cooldown_text = ""
     if int(state.get("cooldown_until") or 0) > _now():
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
-        src = state.get("cooldown_source") or ""
-        cooldown_text = f"限流冷却中，还剩约 {mins} 分钟" + (f"（来源：{src}）" if src else "")
-    # 卡片一行看清（参考追更订阅排版）：网盘 · 已到 S01E10/12 · 缺 E11、E12
-    season = int(sub.get("season") or 1)
+        cooldown_text = f"先休息 {mins} 分钟防限流，到点自动继续"
+    # 卡片只留一行大白话状态
     arrived = prog["latest_owned"] or prog["latest_submitted"]
-    card = f"{PROVIDER_LABELS.get(storage['provider'], storage['provider'])}网盘"
-    if arrived:
-        card += f" · 已到 S{season:02d}E{arrived:02d}" + (f"/{prog['total']}" if prog["total"] else "")
-    elif prog["total"]:
-        card += f" · 共 {prog['total']} 集"
-    if prog["gaps"]:
-        card += f" · 缺 {len(prog['gaps'])} 集（{ep_ranges(prog['gaps'])}）"
-    if prog["transferring"]:
-        card += f" · 转存中待整理 {len(prog['transferring'])} 集"
-        if not prog["gaps"]:
-            card += " · 真缺 0 集"
-    if prog["complete"]:
-        card += " · 全集"
-    if not prog["inventory_known"]:
-        card += " · 库存未知按提交估算"
-    interval = int(str(params.get("interval") or "6")) * 3600
-    next_check = (int(sub.get("last_check") or 0) + interval) if sub.get("last_check") else 0
+    if not checked and not arrived:
+        card = "还没检查，点「立即检查」开始找集"
+    elif prog["complete"]:
+        card = f"已收齐，共 {prog['total']} 集"
+    else:
+        bits = []
+        if arrived:
+            bits.append(f"已到第 {arrived} 集" + (f" / 共 {prog['total']} 集" if prog["total"] else ""))
+        if prog["gaps"]:
+            bits.append(f"缺第 {ep_ranges(prog['gaps'])} 集，会自动补")
+        if prog["transferring"]:
+            bits.append(f"转存中 {len(prog['transferring'])} 集，整理好就进库")
+        if arrived and not prog["gaps"] and not prog["transferring"]:
+            bits.append("没有缺集")
+        if not bits:
+            bits.append("还没找到集，点「立即检查」再找找")
+        card = " · ".join(bits)
+    # 本卡检查进度（只认本卡 id，防串卡）
+    step, pct, ahead = "", 0, 0
+    task = state.get("check_task") or {}
+    queue = state.get("check_queue") or []
+    if _task_active(task):
+        ids = task.get("sub_ids") or []
+        pos = int(task.get("sub_pos") or 0)
+        if sub["id"] in ids:
+            idx = ids.index(sub["id"])
+            if idx > pos:
+                ahead = idx - pos
+                step = f"排队中，前面还有 {ahead} 部"
+            elif idx == pos:
+                step = sub.get("check_progress") or "正在检查…"
+                total_src = len(task.get("sources") or [])
+                if total_src:
+                    pct = min(90, 10 + int(70 * int(task.get("source_pos") or 0) / total_src))
+                else:
+                    pct = 10
+                if "转存" in step:
+                    pct = 90
+        elif sub["id"] in queue:
+            ahead = len(ids) - pos + queue.index(sub["id"])
+            step = f"排队中，前面还有 {ahead} 部"
+    elif sub["id"] in queue:
+        ahead = queue.index(sub["id"])
+        step = f"排队中，前面还有 {ahead} 部" if ahead else "排队中，马上开始"
     return {**sub, "progress": prog, "storage_resolved": storage, "status": status,
             "next_ep_text": next_text, "cooldown_text": cooldown_text,
             "card_line": card, "gap_text": ep_ranges(prog["gaps"]),
-            "next_check_at": next_check}
+            "inventory_note": _inventory_note(sub, prog),
+            "user_error": _user_error(state, sub),
+            "check_step": step, "check_pct": pct, "queue_ahead": ahead,
+            "checking": bool(step), "next_check_at": 0}
+
 
 # ---------------------------------------------------------------- 资源解析与选源
 
@@ -1091,7 +1149,7 @@ def rules_summary(state, params):
     glob = state.get("global_storage") or {}
     store = PROVIDER_LABELS.get(glob.get("provider") or "115", "115") + "·" + (glob.get("folder_path") or "TTD默认目录")
     ladder = "→".join(f"{x}P" if x < 2160 else "4K" for x in quality_ladder(eff))
-    return (f"生效规则：分辨率优先{ladder}（命中优先档就定下，没有就用下一档）、"
+    return (f"现在这样挑：分辨率优先{ladder}（有优先档就用，没有就用下一档）、"
             f"{sub_t}、存放 {store}、补齐速度 {speed}、洗版 {wash}")
 
 
@@ -1913,7 +1971,7 @@ def fetch_inventory(state, params, caller=None):
             servers = data if isinstance(data, list) else (data or {}).get("servers") or (data or {}).get("items") or []
             servers = [r for r in servers if isinstance(r, dict) and (r.get("id") or r.get("server_id"))]
             if not servers:
-                reason = "TTD 还没配置库存服务器（影视发现→库存管理），库存未知"
+                reason = "TTD 还没配置库存服务器（影视发现→库存管理）"
             else:
                 server = servers[0]
                 if len(servers) > 1 and params.get("inventory_server"):
@@ -1946,7 +2004,7 @@ def fetch_inventory(state, params, caller=None):
             reason = "库存接口读取失败：" + friendly_error(exc)
             works = []
     else:
-        reason = "未填 TTD 令牌，库存未知"
+        reason = "未填 TTD 令牌"
     cache.update(ts=_now(), works=works, reason=reason); cache.pop("items", None)
     return works
 
@@ -2001,7 +2059,7 @@ def refresh_inventory(state, params, subs=None, caller=None, force=False):
         if row is None:
             sub["inventory_known"] = False
             sub["inventory_at"] = _now()
-            sub["inventory_reason"] = reason or "库存里没匹配到这部番（译名可能不同），按提交记录估算"
+            sub["inventory_reason"] = reason or "库存里没匹配到这部番（译名可能不同）"
             continue
         present = missing = None
         if isinstance(row.get("present"), list) or isinstance(row.get("episodes"), list) or isinstance(row.get("eps"), list):
@@ -2030,7 +2088,7 @@ def refresh_inventory(state, params, subs=None, caller=None, force=False):
         if present is None:
             sub["inventory_known"] = False
             sub["inventory_at"] = _now()
-            sub["inventory_reason"] = "库存返回里没有集号，按提交记录估算"
+            sub["inventory_reason"] = "库存返回里没有集号"
             continue
         sub["inventory_eps"] = present
         sub["inventory_missing"] = missing or []
@@ -2310,7 +2368,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     candidates = pick_candidates(sub, items, params)
     diagnostics = check_diagnostics(sub, items, params, candidates, stats.get("sources"))
     for err in errors:
-        add_event(state, "error", f"《{sub['title']}》{err}", sub["id"])
+        add_event(state, "error", f"《{sub['title']}》有个站这次查不了，已自动换站。", sub["id"], detail=err)
     if params.get("pick_mode") == "all":
         all_cands = pick_all_candidates(sub, items, params)
         wanted = [ep for ep in all_cands
@@ -2451,25 +2509,22 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     state["seen_links"] = sorted(seen)[-5000:]
     sub["last_check"] = _now()
     sub["check_progress"] = ""
-    err_texts = list(errors) + [f"第{f['ep']}集转存失败：{f['error']}" for f in failed]
-    sub["last_error"] = "；".join(err_texts)[:300]
-    outcome = (f"本轮转存 {len(done)} 集" if done else "本轮没转存")
+    # 来源换站等内部事只进记录详情，不上卡片吓用户
+    sub["last_error"] = "；".join(f"第{f['ep']}集转存失败：{f['error']}" for f in failed)[:300]
+    outcome = (f"找到并转存 {len(done)} 集" if done else "没找到新集")
     if not done and skipped and not remaining and not failed:
-        outcome += "（要补的集以前都已提交转存，正在待整理入库，不用重复点检查）"
+        outcome = "要补的集都已在转存，整理好就进库，不用重复点"
     if washed:
-        outcome += f"，洗版 {len(washed)} 集（旧文件没删）"
+        outcome += f"，换了 {len(washed)} 集更好的版本"
     if remaining:
-        outcome += (f"，排队补齐中，还剩 {remaining} 集（限速防风控，"
-                    + ("下分钟自动继续提交下一集）" if budget.get("batch_left") is not None
-                       else "约 30 分钟后自动续补）"))
-    if skipped:
-        outcome += f"，{len(skipped)} 集以前提交过已跳过"
+        outcome += f"，还剩 {remaining} 集排队慢慢补"
     if failed:
-        outcome += f"，{len(failed)} 集转存失败已排队重试（{failed[0]['error']}）"
+        outcome += f"，{len(failed)} 集没转成，会自动再试"
     if cooled:
-        outcome += "，已遇限流停下冷却 15 分钟"
-    sub["last_check_summary"] = diagnostics["summary"] + "；" + outcome
-    add_event(state, "check", f"《{sub['title']}》检查完成：{sub['last_check_summary']}", sub["id"])
+        outcome += "，先休息 15 分钟防限流"
+    sub["last_check_summary"] = outcome
+    add_event(state, "check", f"《{sub['title']}》{outcome}。", sub["id"],
+              detail=diagnostics["summary"] + ("；" + "；".join(errors) if errors else ""))
     if check_finished(sub, params) and not remaining:
         sub["finished"] = True
         sub["enabled"] = False
@@ -2717,18 +2772,33 @@ def _task_active(task):
 
 
 def enqueue_check(state, only_id="", reason="manual", force_retries=False):
-    """登记一轮检查任务。返回 (task, 是否新建, 给用户看的提示)。"""
+    """登记检查。每张卡只查自己：已有任务在跑时，本卡进队列排队，
+    不再返回别人的任务（点了芙莉莲、动的却是循环利息就是这么来的）。"""
     task = state.get("check_task")
+    queue = state.setdefault("check_queue", [])
     if _task_active(task):
         if _now() - int(task.get("updated_at") or task.get("created_at") or 0) < TASK_STALE_SECONDS:
-            return task, False, "已经在检查了，稍等一会刷新看进度，不用重复点"
-        add_event(state, "error", "上次检查任务长时间没进展，已放弃并重新开始")
+            if only_id:
+                if only_id in (task.get("sub_ids") or []):
+                    ahead = max(0, (task["sub_ids"].index(only_id) - int(task.get("sub_pos") or 0)))
+                    return task, False, (f"这部已经在检查了，前面还有 {ahead} 部" if ahead
+                                         else "这部正在检查，看卡片上的进度")
+                if only_id not in queue:
+                    queue.append(only_id)
+                ahead = max(0, len(task.get("sub_ids") or []) - int(task.get("sub_pos") or 0)) + queue.index(only_id)
+                sub = next((x for x in state["subscriptions"] if x["id"] == only_id), None)
+                if sub:
+                    sub["check_progress"] = f"排队中，前面还有 {ahead} 部"
+                return task, False, f"已排队，前面还有 {ahead} 部，轮到会自动查这部"
+            return task, False, "已经在检查了，看卡片上的进度，不用重复点"
+        add_event(state, "error", "上次检查长时间没进展，已重新开始")
         for sub in state["subscriptions"]:
             sub["check_progress"] = ""
+        queue.clear()
     subs = sorted(state["subscriptions"], key=lambda x: int(x.get("last_check") or 0))
     if only_id:
         subs = [s for s in subs if s["id"] == only_id]
-        for job in state.get("jobs", []):  # 手动检查：失败队列马上可重提
+        for job in state.get("jobs", []):
             if job.get("sub_id") == only_id and job["status"] == "pending":
                 job["next_at"] = 0
     else:
@@ -2743,15 +2813,17 @@ def enqueue_check(state, only_id="", reason="manual", force_retries=False):
         "source_labels": [], "results": [], "rss_results": [],
         "monitor_pos": 0, "budget_left": None, "submitted": 0, "sub_submitted": 0, "sub_washed": 0,
         "force_retries": bool(force_retries),
-        "summary": "", "progress_text": "已开始检查，排队中…",
+        "summary": "", "progress_text": "排队中，马上开始…",
     }
     state["check_task"] = task
-    for sub in subs:
-        sub["check_progress"] = "检查排队中…"
+    for i, sub in enumerate(subs):
+        sub["check_progress"] = "排队中，马上开始…" if i == 0 else f"排队中，前面还有 {i} 部"
     if int(state.get("cooldown_until") or 0) > _now():
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
-        return task, True, f"已登记检查；现在限流冷却中（还剩约 {mins} 分钟），冷却完自动开始"
-    return task, True, "已开始检查，后台慢慢查（防风控限速），稍后刷新看进度"
+        return task, True, f"已排队，先休息 {mins} 分钟防限流，到点自动查"
+    if only_id and subs:
+        return task, True, f"正在检查《{subs[0]['title']}》，看这张卡上的进度"
+    return task, True, "正在检查，看卡片上的进度"
 
 
 def _task_source_plan(state, sub, params):
@@ -2855,7 +2927,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
     fetcher = fetcher or make_fetcher(params, timeout=2.5)
     if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
-        task["progress_text"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完自动继续"
+        task["progress_text"] = f"先休息 {mins} 分钟防限流，到点自动继续"
         task["updated_at"] = _now()
         if context:
             save_state(state, context)
@@ -2897,8 +2969,8 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 task["items"] = []
                 task["errors"] = []
                 task["source_labels"] = [s["label"] for s in task["sources"]]
-                sub["check_progress"] = f"检查中：已查 0/{len(task['sources'])} 来源"
-                task["progress_text"] = f"正在查《{sub['title']}》：已查 0/{len(task['sources'])} 来源"
+                sub["check_progress"] = f"正在查{task['sources'][0]['label']}…" if task["sources"] else "正在找集…"
+                task["progress_text"] = f"正在查《{sub['title']}》…"
                 persist()
                 continue
             if task["source_pos"] < len(task["sources"]):
@@ -2909,7 +2981,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                         state, sub, params, task["items"],
                         task["source_pos"], len(task["sources"]))
                     task["source_pos"] = len(task["sources"])
-                    sub["check_progress"] = "目标集已找齐，开始转存"
+                    sub["check_progress"] = "找到了，正在转存…"
                     persist()
                     continue
                 try:
@@ -2936,10 +3008,11 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 task["items"] = (task["items"] + found)[:600]
                 task["errors"].extend(errs)
                 task["source_pos"] += 1
-                sub["check_progress"] = (f"检查中：已查 {task['source_pos']}/"
-                                         f"{len(task['sources'])} 来源")
-                task["progress_text"] = (f"正在查《{sub['title']}》：已查 "
-                                         f"{task['source_pos']}/{len(task['sources'])} 来源")
+                nxt = (task["sources"][task["source_pos"]]["label"]
+                       if task["source_pos"] < len(task["sources"]) else "")
+                sub["check_progress"] = (f"正在查{nxt}…（{task['source_pos'] + 1}/{len(task['sources'])}）"
+                                         if nxt else "查完了，正在挑合适的集…")
+                task["progress_text"] = f"正在查《{sub['title']}》…"
                 persist()
                 if int(state.get("cooldown_until") or 0) > _now():
                     break
@@ -2975,9 +3048,9 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                     and int(state.get("cooldown_until") or 0) <= _now()):
                 # 本批只提交了 1 集（防占住插件），这部番还没转完：
                 # 保留已查到的候选，下分钟心跳接着提交下一集，不用重查来源
-                sub["check_progress"] = (f"转存中：本轮已转 {task['sub_submitted']} 集，"
-                                         f"还剩 {remaining} 集排队（限速分批）")
-                task["progress_text"] = f"正在转存《{sub['title']}》：" + sub["check_progress"]
+                sub["check_progress"] = (f"转存中：已转 {task['sub_submitted']} 集，"
+                                         f"还剩 {remaining} 集慢慢补")
+                task["progress_text"] = f"《{sub['title']}》" + sub["check_progress"]
                 persist()
                 break
             task["results"].append({"title": result["title"],
@@ -3040,27 +3113,39 @@ def _finish_check_task(state, task, params):
     rss_moved = sum(r["transferred"] for r in rss_results)
     state["last_check"] = _now()
     state["pending_fill"] = sum(r["remaining"] for r in results)
-    summary = f"检查 {len(results)} 部，转存 {moved} 集"
+    if len(results) == 1:
+        summary = f"《{results[0]['title']}》检查完成"
+    else:
+        summary = f"检查完成：共 {len(results)} 部"
+    if moved:
+        summary += f"，转存 {moved} 集"
+    elif results:
+        summary += "，没找到新集"
     if washed:
-        summary += f"，洗版 {washed} 集"
-    if rss_results:
-        summary += f"；RSS监控转存 {rss_moved} 条"
+        summary += f"，换了 {washed} 集更好的版本"
+    if rss_moved:
+        summary += f"，备用网址转存 {rss_moved} 条"
     if state["pending_fill"]:
-        summary += f"；排队补齐中，还剩 {state['pending_fill']} 集（限速分批，约 30 分钟后自动续补）"
-    if results and not moved and not washed:
-        summary += "（" + "；".join(f"《{r['title']}》{r['summary'] or '没找到可转存的新集'}"
-                                     for r in results[:3]) + "）"
-    summary += "；" + rules_summary(state, params)
+        summary += f"，还剩 {state['pending_fill']} 集排队慢慢补"
+    summary += "。"
     state["last_result"] = summary
     task["summary"] = summary
-    task["progress_text"] = "检查完成：" + summary
+    task["progress_text"] = summary
     task["status"] = "done"
     task["phase"] = "done"
     task["finished_at"] = _now()
     task["items"] = []
     for sub in state["subscriptions"]:
-        sub["check_progress"] = ""
+        if sub["id"] in (task.get("sub_ids") or []):
+            sub["check_progress"] = ""
     add_event(state, "check", summary)
+    # 排队的下一张卡自动开查（每卡只查自己）
+    queue = state.get("check_queue") or []
+    while queue:
+        nxt = queue.pop(0)
+        if any(x["id"] == nxt for x in state["subscriptions"]):
+            enqueue_check(state, only_id=nxt, reason="queued")
+            break
 
 
 def check_task_view(state):
@@ -3068,21 +3153,24 @@ def check_task_view(state):
     if not isinstance(task, dict):
         return None
     progress = task.get("progress_text") or ""
+    ahead = 0
     if _task_active(task):
+        ids = task.get("sub_ids") or []
+        ahead = max(0, len(ids) - int(task.get("sub_pos") or 0) - 1) + len(state.get("check_queue") or [])
         idle = _now() - int(task.get("updated_at") or task.get("created_at") or _now())
         if idle > 120:
-            # 排队超过 2 分钟没推进：把原因说清，不让用户干等猜
-            progress += (f"（已排队 {idle // 60} 分钟没推进：多半是心跳还没轮到"
-                         "或插件正忙，稍等会自动继续；超过 15 分钟可重新点立即检查）")
-    return {"status": task.get("status"), "progress_text": progress,
-            "summary": task.get("summary") or "",
-            "active": _task_active(task)}
+            progress += f"（等了 {idle // 60} 分钟，后台忙完会自动继续）"
+    return {"id": task.get("id") or "", "status": task.get("status"),
+            "progress_text": progress, "summary": task.get("summary") or "",
+            "active": _task_active(task), "queue_ahead": ahead,
+            "only_id": task.get("only_id") or "",
+            "finished_at": int(task.get("finished_at") or 0)}
 
 
 def check_all(state, params, fetcher=None, submitter=None, only_id=""):
     if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
-        state["last_result"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完再查（防风控）"
+        state["last_result"] = f"先休息 {mins} 分钟防限流，到点再查。"
         return {"results": [], "rss_results": [], "retries": {"done": 0, "failed": 0},
                 "summary": state["last_result"]}
     limits = rate_limits(effective_params(state, params))
@@ -3128,9 +3216,8 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
     if state["pending_fill"]:
         state["last_result"] += f"；排队补齐中，还剩 {state['pending_fill']} 集（限速分批）"
     if results and not moved and not washed:
-        state["last_result"] += "（" + "；".join(
-            f"《{r['title']}》{r.get('summary') or '没找到可转存的新集'}" for r in results[:3]) + "）"
-    state["last_result"] += "；" + rules_summary(state, params)
+        state["last_result"] += "，没找到新集"
+    state["last_result"] += "。"
     add_event(state, "check", state["last_result"])
     return {"results": results, "rss_results": rss_results, "retries": retries, "summary": state["last_result"]}
 
@@ -3974,7 +4061,7 @@ def handle_page_action(action, payload, context):
                 state["global_pick"]["fill_speed"] = "slow"
             state["global_pick"]["wash_enabled"] = bool(state["global_pick"].get("wash_enabled", True))
             state["global_pick"]["allow_collection"] = bool(state["global_pick"].get("allow_collection", False))
-            add_event(state, "settings", "全局选择已保存并生效：" + rules_summary(state, params))
+            add_event(state, "settings", "全局选择已保存。" + rules_summary(state, params))
             state = save_and_verify(state, context, "global_pick", dict(state["global_pick"]))
             return {**dashboard(state, params), "saved_note": "已保存并生效：" + rules_summary(state, params)}
         return {"global_pick": effective_params(state, params)}
@@ -4004,7 +4091,7 @@ def handle_page_action(action, payload, context):
             "folder_path": _clean_text(payload.get("folder_path"), 500),
         }
         add_event(state, "storage",
-                  f"全局存放已保存并生效：{PROVIDER_LABELS[state['global_storage']['provider']]}"
+                  f"存放目录已保存：{PROVIDER_LABELS[state['global_storage']['provider']]}"
                   f" {state['global_storage']['folder_path'] or 'TTD默认目录'}"
                   "（转存目录由 TTD 默认存放决定，插件选的目录仅作记录）")
         state = save_and_verify(state, context, "global_storage", dict(state["global_storage"]))
