@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.4 —— TgtoDrive 插件。
+"""自动追番 0.4.5 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -1195,7 +1195,7 @@ def submit_transfer(params, title, link, storage):
         item["url"] = link
     else:
         item.update(link_type="offline", link=link)
-    preview = ttd_call(params, "/api/media/resources/preview", {"items": [item]})
+    preview = ttd_call(params, "/api/media/resources/preview", {"items": [item]}, timeout=5)
     if isinstance(preview, list):  # 回执形状兼容：直接给列表也认
         rows = preview
     elif isinstance(preview, dict):
@@ -1218,13 +1218,13 @@ def submit_transfer(params, title, link, storage):
     if kind.startswith("share"):
         provider = row.get("provider") or storage["provider"]
         payload.update(provider=provider, share_url=share_url)
-        result = ttd_call(params, "/api/media/resources/transfer", payload)
+        result = ttd_call(params, "/api/media/resources/transfer", payload, timeout=5)
     else:
         allowed = row.get("supported_targets")
         if allowed is not None and storage["provider"] not in allowed:
             raise RuntimeError(f"这个资源不支持转到{PROVIDER_LABELS.get(storage['provider'], storage['provider'])}")
         payload.update(provider=storage["provider"], link=share_url)
-        result = ttd_call(params, "/api/media/resources/offline", payload)
+        result = ttd_call(params, "/api/media/resources/offline", payload, timeout=5)
     if isinstance(result, dict):
         if str(result.get("submitted_count", 1)) != "1":
             raise RuntimeError("TTD 没有受理转存任务（submitted_count="
@@ -1898,8 +1898,15 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         if submitted_here >= limits["per_sub"] or budget["left"] <= 0:
             remaining += len(queue) - idx
             break
-        if budget.get("submitted"):
+        if budget.get("batch_left") is not None and budget["batch_left"] <= 0:
+            # 心跳小批次：本批最多提交 1 集，剩下的下分钟心跳继续，
+            # 不能在心跳里 sleep 等间隔把插件占住（页面会排队堵死）
+            remaining += len(queue) - idx
+            break
+        if budget.get("submitted") and budget.get("batch_left") is None:
             sleep_fn(budget["interval"])  # 提交之间留间隔，串行防风控
+        if budget.get("batch_left") is not None:
+            budget["batch_left"] -= 1
         budget["left"] -= 1
         budget["submitted"] = budget.get("submitted", 0) + 1
         submitted_here += 1
@@ -1947,7 +1954,13 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             if submitted_here >= limits["per_sub"] or budget["left"] <= 0:
                 remaining += 1
                 continue
-            sleep_fn(budget["interval"])
+            if budget.get("batch_left") is not None and budget["batch_left"] <= 0:
+                remaining += 1
+                continue
+            if budget.get("batch_left") is None:
+                sleep_fn(budget["interval"])
+            else:
+                budget["batch_left"] -= 1
             budget["left"] -= 1; budget["submitted"] += 1; submitted_here += 1
             ledger_record(state, more_digest, "submitted", sub["id"], ep, more["title"], storage)
             try:
@@ -2040,8 +2053,12 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
             continue
         if budget["left"] <= 0:
             break
-        if budget.get("submitted"):
+        if budget.get("batch_left") is not None and budget["batch_left"] <= 0:
+            break  # 心跳小批次：本批提交额度用完，下分钟继续
+        if budget.get("submitted") and budget.get("batch_left") is None:
             sleep_fn(budget["interval"])
+        if budget.get("batch_left") is not None:
+            budget["batch_left"] -= 1
         budget["left"] -= 1; budget["submitted"] = budget.get("submitted", 0) + 1
         if entry.get("status") == "unknown":
             verdict = verify_receipt(params, entry.get("receipt"))
@@ -2163,12 +2180,15 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
             continue
         # RSS监控也受限速额度约束：以前这里不限速连发，有风控风险
         if budget is not None:
-            if budget["left"] <= 0:
+            if budget["left"] <= 0 or (budget.get("batch_left") is not None
+                                       and budget["batch_left"] <= 0):
                 result["remaining"] = result.get("remaining", 0) + 1
                 continue
             sleep_fn = params.get("_sleep") or (time.sleep if submitter is submit_transfer else (lambda _: None))
-            if budget.get("submitted"):
+            if budget.get("submitted") and budget.get("batch_left") is None:
                 sleep_fn(budget["interval"])
+            if budget.get("batch_left") is not None:
+                budget["batch_left"] -= 1
             budget["left"] -= 1
             budget["submitted"] = budget.get("submitted", 0) + 1
         ledger_record(state, digest, "submitted", "", 0, item["title"], storage)
@@ -2242,7 +2262,7 @@ def enqueue_check(state, only_id="", reason="manual", force_retries=False):
         "sub_ids": [s["id"] for s in subs], "sub_pos": 0,
         "sources": None, "source_pos": 0, "items": [], "errors": [],
         "source_labels": [], "results": [], "rss_results": [],
-        "monitor_pos": 0, "budget_left": None, "submitted": 0,
+        "monitor_pos": 0, "budget_left": None, "submitted": 0, "sub_submitted": 0, "sub_washed": 0,
         "force_retries": bool(force_retries),
         "summary": "", "progress_text": "已开始检查，排队中…",
     }
@@ -2274,18 +2294,26 @@ def _dedupe_items(items):
     return deduped
 
 
-def advance_check_task(state, params, context=None, fetcher=None, submitter=None,
-                       time_budget=100):
-    """心跳推进检查任务：每步查一个来源/一部番的转存/一条RSS监控，步步落盘。
+BATCH_SECONDS = 8  # 心跳单批封顶秒数：TTD 同一插件任务串行不重叠，
+# 心跳占太久页面动作就排队报「插件正在运行或排队」（0.4.4 实机卡住根因：
+# 单批预算 100 秒 + 页面每 5 秒轮询排队堆积，心跳触发还会被跳过）。
 
-    time_budget 是本次心跳最多花多少秒（心跳总上限 280 秒，留足余量）。
+
+def advance_check_task(state, params, context=None, fetcher=None, submitter=None,
+                       time_budget=BATCH_SECONDS):
+    """心跳推进检查任务：每批只做一小步（查一个来源或提交 1 集），步步落盘。
+
+    单批封顶约 8 秒就返回，把插件让给页面动作；下分钟心跳继续。
+    提交间隔靠心跳节奏（每分钟一批）天然满足，不在心跳里 sleep。
     返回任务状态摘要 dict；没有任务时返回 None。
     """
     task = state.get("check_task")
     if not _task_active(task):
         return None
     deadline = time.time() + time_budget
-    fetcher = fetcher or make_fetcher(params, timeout=5)
+    # 请求层总时长也压进本批预算，代理逐个试不能拖出批次
+    params = {**params, "_fetch_deadline": deadline}
+    fetcher = fetcher or make_fetcher(params, timeout=4)
     if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
         task["progress_text"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完自动继续"
@@ -2298,7 +2326,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
     if task.get("budget_left") is None:
         task["budget_left"] = limits["total"]
     budget = {"left": int(task["budget_left"]), "interval": limits["interval"],
-              "submitted": int(task.get("submitted") or 0)}
+              "submitted": int(task.get("submitted") or 0), "batch_left": 1}
     if "_inventory" not in params:
         try:
             params = {**params, "_inventory": fetch_inventory(state, params)}
@@ -2340,8 +2368,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 try:
                     if source["kind"] == "site":
                         found, errs = _fetch_site_source(
-                            sub, state, params, source["site"], fetcher,
-                            min(deadline, time.time() + 25))
+                            sub, state, params, source["site"], fetcher, deadline)
                     else:
                         found = parse_feed(fetcher(source["url"]))
                         for item in found:
@@ -2363,6 +2390,8 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                 persist()
                 if int(state.get("cooldown_until") or 0) > _now():
                     break
+                if time.time() + 1 >= deadline:
+                    break  # 本批时间到，返回让页面动作插队，下分钟继续
                 time.sleep(0.3)  # 来源之间串行限速
                 continue
             # 来源查完：选源+限速转存（dry_run 语义与旧 check_all 一致）
@@ -2381,19 +2410,35 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                           sub["id"])
                 result = {"title": sub["title"], "transferred": [], "washed": [],
                           "remaining": 0, "summary": friendly_error(exc)}
+            moved_here = len(result.get("transferred") or []) + len(result.get("washed") or [])
+            task["sub_submitted"] = int(task.get("sub_submitted") or 0) + moved_here
+            task["sub_washed"] = int(task.get("sub_washed") or 0) + len(result.get("washed") or [])
+            remaining = int(result.get("remaining") or 0)
+            if (remaining and budget["left"] > 0
+                    and task["sub_submitted"] < limits["per_sub"]
+                    and int(state.get("cooldown_until") or 0) <= _now()):
+                # 本批只提交了 1 集（防占住插件），这部番还没转完：
+                # 保留已查到的候选，下分钟心跳接着提交下一集，不用重查来源
+                sub["check_progress"] = (f"转存中：本轮已转 {task['sub_submitted']} 集，"
+                                         f"还剩 {remaining} 集排队（限速分批）")
+                task["progress_text"] = f"正在转存《{sub['title']}》：" + sub["check_progress"]
+                persist()
+                break
             task["results"].append({"title": result["title"],
-                                    "transferred": len(result.get("transferred") or []),
-                                    "washed": len(result.get("washed") or []),
-                                    "remaining": int(result.get("remaining") or 0),
+                                    "transferred": task["sub_submitted"] - task["sub_washed"],
+                                    "washed": task["sub_washed"],
+                                    "remaining": remaining,
                                     "summary": result.get("summary") or ""})
             task["sub_pos"] += 1
+            task["sub_submitted"] = 0
+            task["sub_washed"] = 0
             task["sources"] = None
             task["items"] = []
             task["errors"] = []
             persist()
             if int(state.get("cooldown_until") or 0) > _now():
                 break
-            continue
+            break  # 一部番处理完就返回本批，让页面动作插队
         if task["phase"] == "rss":
             monitors = [m for m in normalize_rss_monitors(state.get("rss_monitors"))
                         if m.get("enabled")]
@@ -2416,9 +2461,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                     add_event(state, "error",
                               f"RSS监控「{monitor['name']}」检查出错：{friendly_error(exc)}")
             persist()
-            if int(state.get("cooldown_until") or 0) > _now():
-                break
-            continue
+            break  # 一条 RSS 监控一批，让页面动作插队
         # retries 阶段：失败队列（受同一限速额度）
         try:
             run_retries(state, params, submitter,
@@ -2468,7 +2511,14 @@ def check_task_view(state):
     task = state.get("check_task")
     if not isinstance(task, dict):
         return None
-    return {"status": task.get("status"), "progress_text": task.get("progress_text") or "",
+    progress = task.get("progress_text") or ""
+    if _task_active(task):
+        idle = _now() - int(task.get("updated_at") or task.get("created_at") or _now())
+        if idle > 120:
+            # 排队超过 2 分钟没推进：把原因说清，不让用户干等猜
+            progress += (f"（已排队 {idle // 60} 分钟没推进：多半是心跳还没轮到"
+                         "或插件正忙，稍等会自动继续；超过 15 分钟可重新点立即检查）")
+    return {"status": task.get("status"), "progress_text": progress,
             "summary": task.get("summary") or "",
             "active": _task_active(task)}
 
@@ -2991,8 +3041,11 @@ def handle_page_action(action, payload, context):
                   for x in state["subscriptions"]}
         # 页面动作 15 秒上限：主页补海报每轮最多 1 部、总时长封顶，
         # 剩下的下次打开/心跳再补，不能把主页拖超时
-        if not _task_active(state.get("check_task")):  # 检查中不写状态，避免覆盖任务进度
-            ensure_posters(state, {**params, "_fetch_deadline": time.time() + 6}, limit=1)
+        if _task_active(state.get("check_task")):
+            # 检查进行中：dashboard 只读快速返回，不联网补海报、不写状态，
+            # 不和心跳抢插件（同一插件任务串行，慢了页面就报排队）
+            return dashboard(state, params)
+        ensure_posters(state, {**params, "_fetch_deadline": time.time() + 6}, limit=1)
         after = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
                  for x in state["subscriptions"]}
         if before != after:

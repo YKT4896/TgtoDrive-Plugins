@@ -263,17 +263,30 @@ function renderRecords(data) {
   });
 }
 let pollTimer = null;
+// 轮询别太勤：TTD 同一插件任务串行，心跳检查占着时页面动作会排队，
+// 每 5 秒刷一次只会把队列堆满、连心跳都被跳过（0.4.4 卡住根因之一）
+const POLL_MS = 20000;
 function maybePoll(data) {
   const task = data && data.check_task;
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   if (task && task.active) {
     if (task.progress_text) notice(task.progress_text + "（页面会自动刷新进度）");
-    pollTimer = setTimeout(refresh, 5000);
+    pollTimer = setTimeout(refresh, POLL_MS);
   }
 }
 async function refresh() {
   try { const d = await call("dashboard"); render(d); maybePoll(d); }
-  catch (e) { notice("加载失败：" + (e.message || e)); }
+  catch (e) {
+    const msg = String((e && e.message) || e || "");
+    if (/正在运行|排队|超时|timeout/i.test(msg)) {
+      // 后台检查占着插件时排队是正常的，不报「加载失败」吓人
+      notice("后台检查中，稍等一会页面会自动刷新进度");
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(refresh, POLL_MS);
+    } else {
+      notice("加载失败：" + msg);
+    }
+  }
 }
 async function cardAction(act, id) {
   const sub = (DATA.subscriptions || []).find((s) => s.id === id);

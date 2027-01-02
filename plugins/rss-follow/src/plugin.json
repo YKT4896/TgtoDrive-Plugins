@@ -3,7 +3,7 @@
  "description": "订阅番剧：内置常用资源站与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
  "entry": "plugin.py",
  "heartbeat": {
-  "cron": "*/1 * * * *"
+  "cron": "* * * * *"
  },
  "id": "mikan-rss",
  "inputs": [
@@ -390,5 +390,5 @@
   ],
   "width": "wide"
  },
- "version": "0.4.4"
+ "version": "0.4.5"
 }
