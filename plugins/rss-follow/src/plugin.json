@@ -1,6 +1,6 @@
 {
   "author": "一颗糖",
-  "description": "订阅番剧：蜜柑与番剧资源站双来源（顶部「资源站设置」可加站、批量导入），卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
+  "description": "订阅番剧：先搜你的资源站找新集，查不到再用 RSS 备用。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
   "entry": "plugin.py",
   "heartbeat": {
     "cron": "*/5 * * * *"
@@ -112,7 +112,8 @@
           "value": "any"
         }
       ],
-      "type": "select"
+      "type": "select",
+      "help": " 侧栏「全局选择」里改的是同一份配置。"
     },
     {
       "default": "sc",
@@ -136,26 +137,27 @@
           "value": "any"
         }
       ],
-      "type": "select"
+      "type": "select",
+      "help": " 侧栏「全局选择」里改的是同一份配置。"
     },
     {
       "default": "",
-      "help": "多个用逗号分隔，按顺序优先。留空不限。",
+      "help": "多个用逗号分隔，按顺序优先。留空不限。 侧栏「全局选择」里改的是同一份配置。",
       "label": "优先字幕组",
       "name": "groups",
       "type": "text"
     },
     {
       "default": "合集",
-      "help": "标题含这些词的资源跳过，逗号分隔。",
+      "help": "标题含这些词的资源跳过，逗号分隔。 侧栏「全局选择」里改的是同一份配置。",
       "label": "排除关键词",
       "name": "exclude",
       "type": "text"
     },
     {
       "default": "",
-      "help": "选填。每行一个 RSS/Atom 地址，检查时一起查。更方便的管法：侧栏「自动追番」顶部「资源站设置」，可添加/开关/批量导入。这里已填的继续生效。",
-      "label": "附加 RSS 地址（也可在侧栏「资源站设置」里管）",
+      "help": "RSS 是备用来源：资源站查不到新集时才查这里。一行一个地址。",
+      "label": "附加 RSS 地址（备用）",
       "name": "feeds",
       "type": "textarea"
     },
@@ -173,6 +175,56 @@
       "name": "api_port",
       "placeholder": "12366",
       "type": "text"
+    },
+    {
+      "default": "any",
+      "label": "编码偏好",
+      "name": "codec",
+      "type": "select",
+      "options": [
+        {
+          "label": "不限",
+          "value": "any"
+        },
+        {
+          "label": "H265（文件小）",
+          "value": "h265"
+        },
+        {
+          "label": "H264（兼容好）",
+          "value": "h264"
+        }
+      ]
+    },
+    {
+      "default": "best",
+      "label": "每集下载方式",
+      "name": "pick_mode",
+      "type": "select",
+      "options": [
+        {
+          "label": "只选最好的一个",
+          "value": "best"
+        },
+        {
+          "label": "全部都要",
+          "value": "all"
+        }
+      ]
+    },
+    {
+      "default": false,
+      "label": "要合集",
+      "name": "allow_collection",
+      "type": "switch",
+      "help": "默认不要合集，只追单集。"
+    },
+    {
+      "default": "",
+      "label": "排除字幕组",
+      "name": "exclude_groups",
+      "type": "text",
+      "help": "多个用逗号分隔，这些字幕组的资源不要。"
     }
   ],
   "media_sources": [
@@ -210,7 +262,9 @@
       "rss_delete",
       "rss_toggle",
       "rss_import",
-      "settings_view"
+      "settings_view",
+      "global_pick",
+      "site_test"
     ],
     "icon": "📺",
     "image_origins": [

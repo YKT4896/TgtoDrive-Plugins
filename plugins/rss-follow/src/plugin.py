@@ -122,6 +122,8 @@ def default_state():
         "mikan_enabled": True,
         "rss_monitors": [],
         "global_storage": {"provider": "115", "folder_id": "", "folder_path": ""},
+        "poster_cache": {},
+        "global_pick": {},
         "seen_links": [],
         "jobs": [],
         "timeline": [],
@@ -140,6 +142,8 @@ def _migrate_legacy(raw):
         state["sites"] = normalize_sites(state.get("sites"))
         state["mikan_enabled"] = bool(state.get("mikan_enabled", True))
         state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
+        if not isinstance(state.get("poster_cache"), dict):
+            state["poster_cache"] = {}
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -200,16 +204,17 @@ def normalize_sites(raw):
     for item in raw or []:
         if not isinstance(item, dict):
             continue
-        name = _clean_text(item.get("name"), 60)
         template = _clean_text(item.get("template") or item.get("url") or "", 1000)
-        if not name or not template:
+        if not template:
             continue
+        name = _clean_text(item.get("name"), 60) or urllib.parse.urlparse(template).netloc or "资源站"
         sites.append({
             "id": str(item.get("id") or _uid("site")),
             "name": name,
             "template": template,
             "enabled": bool(item.get("enabled", True)),
             "builtin": False,
+            "search_pattern": _clean_text(item.get("search_pattern"), 1000),
         })
     return sites
 
@@ -222,14 +227,14 @@ def sites_view(state):
 
 
 def new_site(data):
-    name = _clean_text((data or {}).get("name"), 60)
-    template = _clean_text((data or {}).get("template"), 1000)
-    if not name:
-        raise ValueError("请填写资源站名称")
+    # 只填网址就够了，显示名称自动用域名生成（旧数据带名称的保留）
+    template = _clean_text((data or {}).get("template") or (data or {}).get("url"), 1000)
     if not template.lower().startswith(("http://", "https://")):
-        raise ValueError("RSS 地址模板要以 http:// 或 https:// 开头")
+        raise ValueError("请填写资源站网址，要以 http:// 或 https:// 开头")
+    name = _clean_text((data or {}).get("name"), 60) or urllib.parse.urlparse(template).netloc or "资源站"
     return {"id": _uid("site"), "name": name, "template": template,
-            "enabled": bool((data or {}).get("enabled", True)), "builtin": False}
+            "enabled": bool((data or {}).get("enabled", True)), "builtin": False,
+            "search_pattern": _clean_text((data or {}).get("search_pattern"), 1000)}
 
 
 def parse_site_lines(text, existing_templates=()):
@@ -276,10 +281,10 @@ def normalize_rss_monitors(raw):
     for item in raw or []:
         if not isinstance(item, dict):
             continue
-        name = _clean_text(item.get("name"), 60)
         url = _clean_text(item.get("url"), 1000)
-        if not name or not url:
+        if not url:
             continue
+        name = _clean_text(item.get("name"), 60) or urllib.parse.urlparse(url).netloc or "RSS 监控"
         storage = item.get("storage") if isinstance(item.get("storage"), dict) else {}
         monitors.append({
             "id": str(item.get("id") or _uid("rss")),
@@ -305,7 +310,7 @@ def new_rss_monitor(data):
     name = _clean_text((data or {}).get("name"), 60)
     url = _clean_text((data or {}).get("url"), 1000)
     if not url.lower().startswith(("http://", "https://")):
-        raise ValueError("RSS 地址要以 http:// 或 https:// 开头")
+        raise ValueError("请填写网址，要以 http:// 或 https:// 开头")
     if not name:
         name = urllib.parse.urlparse(url).netloc or "RSS 监控"
     monitor = normalize_rss_monitors([{**(data or {}), "name": name, "url": url}])[0]
@@ -336,8 +341,14 @@ def new_subscription(data):
         "season": max(1, int(data.get("season") or 1)),
         "total_eps": max(0, int(data.get("total_eps") or 0)),
         "poster": _clean_text(data.get("poster"), 500),
+        "poster_tried_at": int(data.get("poster_tried_at") or 0),
+        "pick": data.get("pick") if isinstance(data.get("pick"), dict) else {},
         "source": data.get("source") if data.get("source") in ("rss", "site") else "rss",
-        "feed_url": _clean_text(data.get("feed_url"), 1000),
+        "feed_url": ([_clean_text(f, 1000) for f in (data.get("feeds") or []) if _clean_text(f, 1000)]
+                     or [_clean_text(data.get("feed_url"), 1000)])[0],
+        "feeds": list(dict.fromkeys(
+            [_clean_text(f, 1000) for f in (data.get("feeds") or []) if _clean_text(f, 1000)]
+            or ([_clean_text(data.get("feed_url"), 1000)] if _clean_text(data.get("feed_url"), 1000) else [])))[:20],
         "keyword": _clean_text(data.get("keyword")) or title,
         "enabled": bool(data.get("enabled", True)),
         "finished": bool(data.get("finished", False)),
@@ -474,6 +485,14 @@ def score_release(title, params, sub=None):
         word = word.strip()
         if word and word.lower() in low:
             return None
+    for word in re.split(r"[,，]", str(params.get("exclude_groups") or "")):
+        word = word.strip()
+        if word and word.lower() in low:
+            return None
+    if not params.get("allow_collection") and any(w in text for w in ("合集", "全集", "01-12", "1-12")):
+        # 合集默认不要（exclude 里通常也有「合集」，这里兜底区间合集）
+        if re.search(r"\[\s*\d{1,3}\s*[-~]\s*\d{1,3}", text) or "合集" in text or "全集" in text:
+            return None
     score = 0
     quality = str(params.get("quality") or "1080")
     found_q = 0
@@ -500,7 +519,14 @@ def score_release(title, params, sub=None):
         if group.lower() in low:
             score += 50 - idx * 5
             break
-    if "hevc" in low or "h265" in low or "x265" in low:
+    codec = str(params.get("codec") or "any")
+    is265 = any(w in low for w in ("hevc", "h265", "x265"))
+    is264 = any(w in low for w in ("h264", "x264", "avc"))
+    if codec == "h265":
+        score += 25 if is265 else (-10 if is264 else 0)
+    elif codec == "h264":
+        score += 25 if is264 else (-10 if is265 else 0)
+    elif is265:
         score += 5
     return score
 
@@ -526,6 +552,46 @@ def pick_candidates(sub, items, params):
         if current is None or score > current[0]:
             best[ep] = (score, item)
     return {ep: item for ep, (score, item) in sorted(best.items())}
+
+
+def pick_all_candidates(sub, items, params):
+    """每集全部候选按全局规则打分排序（全部都要模式用）。"""
+    owned = set(sub.get("owned_eps") or [])
+    by_ep = {}
+    for item in items:
+        if not item.get("links") or not title_matches(sub, item["title"]):
+            continue
+        season, ep = parse_episode(item["title"])
+        if ep is None or season != int(sub.get("season") or 1) or ep in owned:
+            continue
+        score = score_release(item["title"], params, sub)
+        if score is None:
+            continue
+        by_ep.setdefault(ep, []).append((score, item))
+    return {ep: [it for _, it in sorted(v, key=lambda x: -x[0])]
+            for ep, v in sorted(by_ep.items())}
+
+
+def effective_params(state, params, sub=None):
+    """全局选择与插件设置同一份：插件设置打底，侧栏「全局选择」覆盖，每番再覆盖。"""
+    eff = dict(params or {})
+    eff.update({k: v for k, v in (state.get("global_pick") or {}).items() if v not in ("", None)})
+    if sub:
+        eff.update({k: v for k, v in (sub.get("pick") or {}).items() if v not in ("", None)})
+    return eff
+
+
+def pick_reason(item):
+    """这集为什么选它：来源 + 字幕组 + 分辨率。"""
+    text = item.get("title") or ""
+    group = re.match(r"\s*[\[【]([^\]】]{1,30})[\]】]", text)
+    q = next((f"{x}P" for x in (2160, 1440, 1080, 720, 480) if f"{x}p" in text.lower()), "")
+    parts = [item.get("source") or "RSS备用"]
+    if group:
+        parts.append("字幕组 " + group.group(1))
+    if q:
+        parts.append(q)
+    return "，".join(parts)
 
 
 def wanted_episodes(sub, candidates, params):
@@ -699,53 +765,348 @@ def submit_transfer(params, title, link, storage):
     return result
 
 
+# ---------------------------------------------------------------- 资源站全站搜索（主来源）
+# 资源站只填网址即可：自动探测常见搜索入口，解析结果页 HTML。
+# 只抓公开页面、串行限速；遇登录/验证码明确报错走 RSS 备用，不绕过。
+
+_SEARCH_PATTERNS = (
+    "/search?keyword={keyword}",
+    "/search?q={keyword}",
+    "/?s={keyword}",
+    "/search.php?keyword={keyword}",
+    "/index.php?m=vod-search&wd={keyword}",
+    "/search/{keyword}",
+)
+_KNOWN_HOSTS = {
+    "dmhy.org": "https://share.dmhy.org/topics/list?keyword={keyword}",
+    "mikanani.me": "https://mikanani.me/Home/Search?searchstr={keyword}",
+}
+_NAV_WORDS = ("首页", "登录", "注册", "排行榜", "分类", "关于", "帮助", "广告", "下一页", "上一页")
+
+
+def site_search_urls(site, keyword):
+    """生成候选搜索地址（按优先级）：手动模板 > 缓存模式 > 已知站 > 改查询参数 > 常见路径。"""
+    template = str(site.get("template") or "")
+    kw = urllib.parse.quote(str(keyword or ""))
+    urls = []
+    def add(u):
+        if u and u not in urls:
+            urls.append(u)
+    if "{keyword}" in template:
+        add(template.replace("{keyword}", kw))
+        return urls
+    if site.get("search_pattern"):
+        add(site["search_pattern"].replace("{keyword}", kw))
+    parsed = urllib.parse.urlparse(template)
+    host = parsed.netloc.lower()
+    for known, pat in _KNOWN_HOSTS.items():
+        if host.endswith(known):
+            add(pat.replace("{keyword}", kw))
+    qs = urllib.parse.parse_qsl(parsed.query)
+    for key in ("keyword", "q", "wd", "s", "search", "query", "kw", "name", "searchstr"):
+        if any(k == key for k, _ in qs):
+            new_qs = [(k, keyword if k == key else v) for k, v in qs]
+            add(urllib.parse.urlunparse(parsed._replace(
+                query=urllib.parse.urlencode(new_qs))))
+            break
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    for pat in _SEARCH_PATTERNS:
+        add(origin + pat.replace("{keyword}", kw))
+    return urls
+
+
+def _abs_url(base, url):
+    return urllib.parse.urljoin(base, str(url or "").strip())
+
+
+def parse_site_html(html_text, base_url, keyword):
+    """解析搜索结果页：提取标题/详情链接/海报，过滤导航广告，按相关度排序去重。"""
+    text = str(html_text or "")
+    if any(w in text for w in ("验证码", "captcha", "请登录后", "登录后查看")) and "magnet:" not in text:
+        raise ValueError("这个站要登录或验证码，搜不了；可改填手动模板，或用 RSS 备用")
+    # 内嵌 JSON 结果（如蜜柑搜索页 mikan-data）：直接读 items
+    jm = re.search(r"<script[^>]+type=[\"']application/json[\"'][^>]*>(.*?)</script>", text, re.I | re.S)
+    if jm:
+        try:
+            data = json.loads(jm.group(1))
+            rows = {}
+            for item in data.get("items") or []:
+                title = item.get("title") or ""
+                name = extract_show_name(title, keyword)
+                if _relevance(keyword, name) < 0.12:
+                    continue
+                season, ep = parse_episode(title)
+                k = normalize_title(name) + f"#{season or 1}"
+                row = rows.setdefault(k, {"title": name, "season": season or 1, "latest_ep": 0,
+                                          "feed_url": "", "feeds": [], "keyword": name,
+                                          "samples": [], "score": _relevance(keyword, name),
+                                          "poster": "", "year": "",
+                                          "detail_url": item.get("episodeUrl") or "", "_items": []})
+                row["latest_ep"] = max(row["latest_ep"], ep or 0)
+                if item.get("hash"):
+                    row["_items"].append({"title": title,
+                                          "links": ["magnet:?xt=urn:btih:" + item["hash"]],
+                                          "link": "magnet:?xt=urn:btih:" + item["hash"],
+                                          "published": item.get("publishedAt") or ""})
+                if len(row["samples"]) < 3:
+                    row["samples"].append(title[:120])
+            if rows:
+                return sorted(rows.values(), key=lambda r: -r["score"])[:20]
+        except (ValueError, AttributeError):
+            pass
+    # 图片索引：位置 -> (src, alt)
+    images = []
+    for m in re.finditer(r"<img[^>]+>", text, re.I):
+        tag = m.group(0)
+        src = re.search(r"(?:data-src|data-original|src)\s*=\s*[\"']([^\"']+)[\"']", tag, re.I)
+        alt = re.search(r"alt\s*=\s*[\"']([^\"']*)[\"']", tag, re.I)
+        if src and not src.group(1).startswith("data:"):
+            images.append((m.start(), _abs_url(base_url, src.group(1)),
+                           (alt.group(1) if alt else "").strip()))
+    results, seen = [], set()
+    for m in re.finditer(r"<a[^>]+href\s*=\s*[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", text, re.I | re.S):
+        href, inner = m.group(1), m.group(2)
+        title = re.sub(r"<[^>]+>", " ", inner)
+        title = re.sub(r"\s+", " ", title).strip()
+        img_in = re.search(r"(?:data-src|data-original|src)\s*=\s*[\"']([^\"']+)[\"']", inner, re.I)
+        poster = _abs_url(base_url, img_in.group(1)) if img_in else ""
+        if not poster:  # 找附近的图片（同一卡片内）
+            near = [(abs(pos - m.start()), src, alt) for pos, src, alt in images
+                    if abs(pos - m.start()) < 800]
+            if near:
+                near.sort()
+                poster = near[0][1]
+                if len(title) < 4 and near[0][2]:
+                    title = near[0][2]
+        if len(title) < 4 or any(w == title for w in _NAV_WORDS):
+            continue
+        if re.search(r"/(login|register|user|about|help|rank|category)", href, re.I):
+            continue
+        name = extract_show_name(title, title)
+        score = _relevance(keyword, name)
+        if score < 0.12 and normalize_title(keyword) not in normalize_title(title):
+            continue
+        detail = _abs_url(base_url, href)
+        key = normalize_title(name) + "|" + detail
+        if key in seen:
+            continue
+        seen.add(key)
+        season, ep = parse_episode(title)
+        year = re.search(r"(20\d{2})", title)
+        results.append({
+            "title": name, "season": season or 1, "latest_ep": ep or 0,
+            "feed_url": "", "feeds": [], "keyword": name, "samples": [title[:120]],
+            "score": score, "poster": poster, "year": year.group(1) if year else "",
+            "detail_url": detail,
+        })
+    results.sort(key=lambda r: (-r["score"], -r["latest_ep"]))
+    # 同一部番多条合并：保留海报/最高集数
+    merged = {}
+    for r in results:
+        k = normalize_title(r["title"]) + f"#{r['season']}"
+        if k in merged:
+            old = merged[k]
+            old["latest_ep"] = max(old["latest_ep"], r["latest_ep"])
+            old["poster"] = old["poster"] or r["poster"]
+            old["samples"] = (old["samples"] + r["samples"])[:3]
+        else:
+            merged[k] = r
+    return list(merged.values())[:20]
+
+
+def search_one_site(site, keyword, params, fetcher=None, deadline=None):
+    """在一个资源站里搜番名。返回 (结果列表, 命中的搜索模式或空, 错误或空)。"""
+    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=3))
+    last_err = ""
+    for url in site_search_urls(site, keyword)[:6]:
+        if deadline and time.time() > deadline:
+            break
+        try:
+            body = fetcher(url)
+        except Exception as exc:
+            last_err = _clean_text(exc, 100)
+            continue
+        # RSS 模板站：直接解析 feed
+        if body.lstrip().startswith("<?xml") or "<rss" in body[:500] or "<feed" in body[:500]:
+            items = parse_feed(body)
+            rows = {}
+            for item in items:
+                name = extract_show_name(item["title"], keyword)
+                if _relevance(keyword, name) < 0.12:
+                    continue
+                season, ep = parse_episode(item["title"])
+                k = normalize_title(name) + f"#{season or 1}"
+                row = rows.setdefault(k, {"title": name, "season": season or 1, "latest_ep": 0,
+                                          "feed_url": url, "feeds": [url], "keyword": name,
+                                          "samples": [], "score": _relevance(keyword, name),
+                                          "poster": "", "year": "", "detail_url": ""})
+                row["latest_ep"] = max(row["latest_ep"], ep or 0)
+                row.setdefault("_items", []).append(item)
+                if len(row["samples"]) < 3:
+                    row["samples"].append(item["title"][:120])
+            if rows:
+                pattern = url.replace(urllib.parse.quote(str(keyword)), "{keyword}")
+                return sorted(rows.values(), key=lambda r: -r["score"]), pattern, ""
+            continue
+        try:
+            rows = parse_site_html(body, url, keyword)
+        except ValueError as exc:
+            return [], "", str(exc)
+        if rows:
+            pattern = url.replace(urllib.parse.quote(str(keyword)), "{keyword}")
+            return rows, pattern, ""
+    return [], "", last_err
+
+
+def search_sites(keyword, state, params, fetcher=None):
+    """优先搜全部已添加资源站（自定义站），合并海报卡片并标来源。"""
+    deadline = time.time() + 12
+    merged, errors = {}, []
+    custom = [s for s in normalize_sites(state.get("sites")) if s.get("enabled", True)]
+    for site in custom:
+        rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
+        if pattern and site.get("search_pattern") != pattern:
+            for saved in state.get("sites") or []:
+                if saved.get("id") == site.get("id"):
+                    saved["search_pattern"] = pattern  # 缓存模式，下次直达
+        if err and not rows:
+            errors.append(f"资源站「{site['name']}」：{err}")
+        for row in rows:
+            row["source"] = f"资源站「{site['name']}」"
+            k = normalize_title(row["title"]) + f"#{row['season']}"
+            if k in merged:
+                old = merged[k]
+                old["latest_ep"] = max(old["latest_ep"], row["latest_ep"])
+                old["poster"] = old["poster"] or row["poster"]
+                old["feeds"] = list(dict.fromkeys(old["feeds"] + row["feeds"]))
+                if row["source"] not in old["source"]:
+                    old["source"] += "、" + row["source"]
+            else:
+                merged[k] = row
+    results = sorted(merged.values(), key=lambda r: (-r["score"], -r["latest_ep"]))[:20]
+    for r in results:
+        r.pop("_items", None)
+    return results, errors, bool(custom)
+
+
+def site_items_for_sub(sub, state, params, fetcher=None):
+    """检查时先搜资源站找这部番的资源条目（含可转存链接）。"""
+    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=5))
+    keyword = sub.get("keyword") or sub["title"]
+    items, errors = [], []
+    deadline = time.time() + 60
+    for site in [s for s in normalize_sites(state.get("sites")) if s.get("enabled", True)]:
+        rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
+        if err and not rows:
+            errors.append(f"资源站「{site['name']}」搜索失败：{err}")
+            continue
+        for row in rows:
+            if row.get("_items"):
+                for item in row["_items"]:
+                    if item.get("links"):
+                        items.append({**item, "source": f"资源站「{site['name']}」"})
+                continue
+            links = extract_links(" ".join(row.get("samples") or []))
+            detail = row.get("detail_url") or ""
+            if not links and detail:
+                try:
+                    body = fetcher(detail)
+                    links = extract_links(body)
+                    if not links:
+                        errors.append(f"资源站「{site['name']}」详情页没提取到可转存链接")
+                except Exception as exc:
+                    errors.append(f"资源站「{site['name']}」详情页读取失败：{_clean_text(exc, 80)}")
+            for sample in row.get("samples") or [row["title"]]:
+                if links:
+                    items.append({"title": sample, "link": links[0],
+                                  "links": list(dict.fromkeys(links)),
+                                  "published": "", "source": f"资源站「{site['name']}」"})
+    return items, errors
+
+
 # ---------------------------------------------------------------- 检查引擎
 
-def fetch_items(sub, params, fetcher=None, sites=None):
-    """拉这部番的资源列表：自己的 RSS + 已启用资源站 + 设置里的附加 RSS。
+def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
+    """拉这部番的资源：资源站是主来源，RSS 是备用。
 
-    串行逐个查（单请求超时由 http_get 的 10 秒上限保证）；某个站失败
-    只记错误、不影响其他源。结果按链接/标题去重合并。
+    phase="site" 只查资源站；phase="rss" 只查 RSS（这部番挂的多个 RSS
+    + 蜜柑备用 + 设置附加 RSS）；phase="all" 两者都查。串行、单源失败隔离。
     """
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or "")))
+    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=5))
     keyword = sub.get("keyword") or sub["title"]
-    sources = []  # (来源名, url)
-    if sub.get("feed_url"):
-        sources.append(("这部番的 RSS", sub["feed_url"]))
-    for site in sites or []:
-        if site.get("enabled", True):
-            sources.append((f"资源站「{site['name']}」", site_url(site, keyword)))
-    for line in str(params.get("feeds") or "").splitlines():
-        line = line.strip()
-        if line:
-            sources.append(("附加 RSS", line.replace("{keyword}", urllib.parse.quote(keyword))))
-    items, errors, seen_urls, seen_items = [], [], set(), set()
-    for label, url in sources:
-        if url in seen_urls:
-            continue
-        seen_urls.add(url)
-        try:
-            found = parse_feed(fetcher(url))
-        except Exception as exc:
-            errors.append(f"{label}读取失败：{_clean_text(exc, 120)}")
-            continue
-        for item in found:
-            key = link_hash(item["links"][0]) if item.get("links") else normalize_title(item["title"])
-            if key in seen_items:
+    items, errors = [], []
+    if phase in ("all", "site") and state is not None:
+        site_items, site_errors = site_items_for_sub(sub, state, params, fetcher)
+        items.extend(site_items)
+        errors.extend(site_errors)
+    if phase in ("all", "rss"):
+        sources = []
+        feeds = list(sub.get("feeds") or [])
+        if sub.get("feed_url") and sub["feed_url"] not in feeds:
+            feeds.append(sub["feed_url"])
+        for i, feed in enumerate(feeds):
+            sources.append((f"RSS备用{'' if len(feeds) == 1 else i + 1}", feed))
+        for site in sites or []:
+            if site.get("id") == MIKAN_SITE_ID and site.get("enabled", True):
+                sources.append(("RSS备用（蜜柑）", site_url(site, keyword)))
+        for line in str(params.get("feeds") or "").splitlines():
+            line = line.strip()
+            if line:
+                sources.append(("RSS备用（附加）",
+                                line.replace("{keyword}", urllib.parse.quote(keyword))))
+        seen_urls = set()
+        for label, url in sources:
+            if url in seen_urls:
                 continue
-            seen_items.add(key)
-            items.append(item)
-    return items, errors
+            seen_urls.add(url)
+            try:
+                found = parse_feed(fetcher(url))
+            except Exception as exc:
+                errors.append(f"{label}读取失败：{_clean_text(exc, 120)}")
+                continue
+            for item in found:
+                item["source"] = label
+                items.append(item)
+    # 按链接去重合并（同链接多源只留先到的，资源站优先）
+    deduped, seen = [], set()
+    for item in items:
+        key = link_hash(item["links"][0]) if item.get("links") else normalize_title(item["title"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped, errors
 
 
 def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False):
     """检查一部番：找新集/缺集 -> 去重 -> 转存（或只报告）。返回本轮摘要。"""
     submitter = submitter or submit_transfer
-    items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state))
+    params = effective_params(state, params, sub)
+    # 资源站为主：先查资源站，有新集就用；没有/失败再查 RSS 备用
+    items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
+                                state=state, phase="site")
+    candidates = pick_candidates(sub, items, params)
+    if not wanted_episodes(sub, candidates, params):
+        rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
+                                            state=state, phase="rss")
+        errors.extend(rss_errors)
+        seen_keys = {link_hash(i["links"][0]) if i.get("links") else normalize_title(i["title"])
+                     for i in items}
+        items = items + [i for i in rss_items
+                         if (link_hash(i["links"][0]) if i.get("links")
+                             else normalize_title(i["title"])) not in seen_keys]
+        candidates = pick_candidates(sub, items, params)
     for err in errors:
         add_event(state, "error", f"《{sub['title']}》{err}", sub["id"])
-    candidates = pick_candidates(sub, items, params)
-    wanted = wanted_episodes(sub, candidates, params)
+    if params.get("pick_mode") == "all":
+        all_cands = pick_all_candidates(sub, items, params)
+        wanted = [ep for ep in all_cands
+                  if ep > progress_of(sub)["latest"] or params.get("fill_gaps", True)]
+        candidates = {ep: all_cands[ep][0] for ep in wanted}
+        extra = {ep: all_cands[ep][1:] for ep in wanted}
+    else:
+        wanted = wanted_episodes(sub, candidates, params)
+        extra = {}
     storage = resolve_storage(state, sub, params)
     seen = set(state.get("seen_links") or [])
     done, failed, skipped = [], [], []
@@ -772,7 +1133,20 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         done.append(ep)
         add_event(state, "transfer",
                   f"《{sub['title']}》第 {ep} 集已转存到{PROVIDER_LABELS.get(storage['provider'], '')}"
-                  f"{storage.get('folder_path') or '默认目录'}", sub["id"])
+                  f"{storage.get('folder_path') or '默认目录'}（选它因为：{pick_reason(item)}）", sub["id"])
+        for more in extra.get(ep, []):  # 全部都要：同集其他候选也转（链接去重）
+            more_digest = link_hash(more["links"][0])
+            if more_digest in seen:
+                continue
+            try:
+                submitter(params, more["title"], more["links"][0], storage)
+            except Exception as exc:
+                failed.append({"ep": ep, "error": _clean_text(exc, 200)})
+                _queue_retry(state, sub, ep, more, storage, str(exc))
+                continue
+            seen.add(more_digest)
+            add_event(state, "transfer",
+                      f"《{sub['title']}》第 {ep} 集另一个版本也已转存（{pick_reason(more)}）", sub["id"])
     state["seen_links"] = sorted(seen)[-5000:]
     sub["last_check"] = _now()
     sub["last_error"] = "；".join(errors)[:300]
@@ -1054,13 +1428,18 @@ def extract_show_name(title, fallback=""):
     旧实现直接在第一个【/[处截断，「[组] 用【循环利息】…」会截成空名。
     """
     text = _clean_text(title)
+    text = re.sub(r"★[^★]*★", " ", text)                            # ★01月新番★
     text = re.sub(r"^\s*[\[【][^\]】]*[\]】]\s*", "", text)      # 字幕组前缀
+    text = text.strip(" [【")
     text = re.split(r"\s+/\s+", text)[0]                          # 英文别名
     text = re.split(r"\s[-–—]\s*\d{1,4}\b", text)[0]             # - 07 集号
     text = re.sub(r"[\[【]\s*\d{1,4}\s*[\]】].*$", "", text)      # [07] 集号
     text = re.sub(r"[\[【(（][^\]】)）]*(?:1080|720|2160|4K|WebRip|HEVC|AAC|简|繁|字幕)[^\]】)）]*[\]】)）].*$",
                   "", text, flags=re.I)
-    text = text.strip(" -–—·")
+    text = re.sub(r"\s*第\s*\d{1,4}\s*[集话話回]\s*$", "", text)
+    text = re.sub(r"\s*第[一二三四五六七八九十\d]+[季期]\s*$", "", text)
+    text = re.sub(r"(?i)\s*(?:season\s*\d+|s\d{1,2})\s*$", "", text)
+    text = text.strip(" -–—·[【]】")
     return text or fallback
 
 
@@ -1090,7 +1469,7 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
         for item in items:
             season, ep = parse_episode(item["title"])
             name = extract_show_name(item["title"], variant)
-            key = normalize_title(name)
+            key = normalize_title(name) + f"#{season or 1}"
             if not key:
                 continue
             # 只按原词算相关度（宽词如「魔力」命中不虚高），变体命中给小加成
@@ -1102,19 +1481,91 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
                     # 订阅源用登记名搜，保证后续检查只收这部番；
                     # 关键词同理，避免「魔力」这类宽词误收别的番。
                     "feed_url": MIKAN_TEMPLATE.format(keyword=urllib.parse.quote(name)),
-                    "keyword": name, "samples": [], "score": score,
+                    "keyword": name, "samples": [], "score": score, "poster": "", "year": "",
+                    "source": "RSS备用（蜜柑）", "feeds": [],
                 }
             row["score"] = max(row["score"], score)
+            feed = MIKAN_TEMPLATE.format(keyword=urllib.parse.quote(variant))
+            if feed not in row["feeds"]:
+                row["feeds"].append(feed)
             row["latest_ep"] = max(row["latest_ep"], ep or 0)
             if len(row["samples"]) < 3 and item["title"][:120] not in row["samples"]:
                 row["samples"].append(item["title"][:120])
         if found and max(r["score"] for r in found.values()) >= 0.5:
             break
-    results = sorted(found.values(),
-                     key=lambda r: (-r["score"], -r["latest_ep"], r["title"]))[:20]
+    ranked = sorted(found.values(),
+                    key=lambda r: (-r["score"], -r["latest_ep"], r["title"]))
+    results = [r for r in ranked if r["score"] >= 0.12][:20] or ranked[:3]
     best = results[0]["score"] if results else 0
     suggestions = [v for v in variants if v not in tried][:6] if best < 0.5 else []
     return {"results": results, "suggestions": suggestions, "tried": tried}
+
+
+# ---------------------------------------------------------------- 海报
+
+def fetch_poster(title, params, fetcher=None, cache=None):
+    return fetch_poster_meta(title, params, fetcher, cache)["poster"]
+
+
+def fetch_poster_meta(title, params, fetcher=None, cache=None):
+    """按番名找海报（Bangumi 封面，lain.bgm.tv 已在 image_origins 放行）。
+
+    带缓存（含查不到的负缓存，7 天内不重复查）；失败返回空串不抛错。
+    """
+    title = _clean_text(title)
+    if not title:
+        return {"poster": "", "year": ""}
+    key = normalize_title(title)
+    if cache is not None and key in cache:
+        entry = cache[key] or {}
+        if _now() - int(entry.get("ts") or 0) < 7 * 86400:
+            return {"poster": entry.get("poster") or "", "year": entry.get("year") or ""}
+    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=3))
+    poster, year = "", ""
+    for kw in search_variants(title)[:2]:
+        url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
+               + "?type=2&responseGroup=small&max_results=5")
+        try:
+            data = json.loads(fetcher(url))
+        except Exception:
+            continue
+        best, best_score, best_year = "", 0.0, ""
+        for item in (data.get("list") or []):
+            names = [item.get("name_cn") or "", item.get("name") or ""]
+            score = max(_relevance(title, n) for n in names if n) if any(names) else 0
+            images = item.get("images") or {}
+            img = images.get("large") or images.get("common") or images.get("medium") or ""
+            if img and score > best_score:
+                best, best_score = img, score
+                best_year = str(item.get("air_date") or "")[:4]
+        if best and best_score >= 0.3:
+            poster, year = best, best_year
+            break
+    if cache is not None:
+        cache[key] = {"poster": poster, "year": year, "ts": _now()}
+    return {"poster": poster, "year": year}
+
+
+def ensure_posters(state, params, fetcher=None, limit=3):
+    """给没海报的已订阅番自动补海报（打开页面时调用，串行限速）。
+
+    每轮最多补 limit 部；查过没找到的 7 天内不重复查。返回补齐数量。
+    """
+    cache = state.setdefault("poster_cache", {})
+    done = 0
+    for sub in state.get("subscriptions") or []:
+        if done >= limit:
+            break
+        if sub.get("poster"):
+            continue
+        if _now() - int(sub.get("poster_tried_at") or 0) < 7 * 86400 and sub.get("poster_tried_at"):
+            continue
+        poster = fetch_poster(sub.get("title") or sub.get("keyword"), params, fetcher, cache)
+        sub["poster_tried_at"] = _now()
+        if poster:
+            sub["poster"] = poster
+            done += 1
+    return done
 
 
 # ---------------------------------------------------------------- 入口与页面动作
@@ -1129,6 +1580,7 @@ def dashboard(state, params):
         "rss_monitors": [{k: v for k, v in m.items() if k != "seen"}
                          for m in normalize_rss_monitors(state.get("rss_monitors"))],
         "providers": [{"id": p, "label": PROVIDER_LABELS[p]} for p in PROVIDERS],
+        "global_pick": effective_params(state, params),
         "timeline": state.get("timeline", [])[:50],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
         "last_check": state.get("last_check", 0),
@@ -1154,6 +1606,8 @@ def handle_page_action(action, payload, context):
     payload = payload or {}
     state = load_state(context)
     if action == "dashboard":
+        if ensure_posters(state, params):
+            save_state(state, context)
         return dashboard(state, params)
     if action == "add_sub":
         sub = new_subscription(payload)
@@ -1162,6 +1616,10 @@ def handle_page_action(action, payload, context):
         if any(normalize_title(s["title"]) == normalize_title(sub["title"])
                and s["season"] == sub["season"] for s in state["subscriptions"]):
             raise ValueError("这部番已经在订阅了")
+        if not sub["poster"]:
+            sub["poster"] = fetch_poster(sub["title"], params,
+                                          cache=state.setdefault("poster_cache", {}))
+            sub["poster_tried_at"] = _now()
         state["subscriptions"].append(sub)
         add_event(state, "add", f"已订阅《{sub['title']}》", sub["id"])
         save_state(state, context)
@@ -1191,7 +1649,52 @@ def handle_page_action(action, payload, context):
         save_state(state, context)
         return dashboard(state, params)
     if action == "search_anime":
-        return search_anime_detail(payload.get("keyword", ""), params)
+        keyword = payload.get("keyword", "")
+        site_results, site_errors, has_sites = search_sites(keyword, state, params)
+        if site_results:
+            detail = {"results": site_results, "suggestions": [], "tried": [],
+                      "source": "site", "note": "已先查你的资源站"}
+        else:
+            detail = search_anime_detail(keyword, params)
+            detail["source"] = "rss"
+            detail["note"] = ("资源站没查到，已用 RSS 备用搜索" if has_sites
+                              else "还没添加资源站，先用 RSS 备用搜索；添加资源站后会优先查资源站")
+            if site_errors:
+                detail["note"] += "（" + "；".join(site_errors[:2]) + "）"
+        cache = state.setdefault("poster_cache", {})
+        for row in detail["results"][:6]:
+            if not row.get("poster"):
+                meta = fetch_poster_meta(row["title"], params, cache=cache)
+                row["poster"] = meta["poster"]
+                row["year"] = row.get("year") or meta["year"]
+        save_state(state, context)
+        return detail
+    if action == "site_test":
+        site = next((x for x in sites_view(state) if x["id"] == str(payload.get("id") or "")), None)
+        if not site:
+            raise ValueError("没找到这个资源站")
+        if site.get("builtin"):
+            detail = search_anime_detail("芙莉莲", params)
+            return {"note": f"蜜柑备用搜索可用，试搜「芙莉莲」找到 {len(detail['results'])} 部"}
+        rows, pattern, err = search_one_site(site, "芙莉莲", params)
+        if pattern:
+            for saved in state.get("sites") or []:
+                if saved.get("id") == site["id"]:
+                    saved["search_pattern"] = pattern
+            save_state(state, context)
+        if rows:
+            return {"note": f"这个站能搜：试搜「芙莉莲」找到 {len(rows)} 部，第一部《{rows[0]['title']}》"}
+        return {"note": "这个站没搜到结果" + (f"（{err}）" if err else "，可能需要手动模板或用 RSS 备用")}
+    if action == "global_pick":
+        if payload.get("save"):
+            state["global_pick"] = {k: payload[k] for k in
+                                    ("quality", "subtitle", "groups", "exclude_groups",
+                                     "codec", "pick_mode", "allow_collection")
+                                    if k in payload}
+            add_event(state, "settings", "全局选择规则已保存，所有番都按这个挑")
+            save_state(state, context)
+            return dashboard(state, params)
+        return {"global_pick": effective_params(state, params)}
     if action == "check_now":
         result = check_all(state, params)
         save_state(state, context)

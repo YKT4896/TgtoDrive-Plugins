@@ -26,6 +26,12 @@ function fmtTime(ts) {
   if (!ts) return "还没检查过";
   return new Date(ts * 1000).toLocaleString("zh-CN", {hour12: false});
 }
+function posterHtml(url, title, cls) {
+  const first = esc(String(title || "番").trim().slice(0, 1) || "番");
+  return url
+    ? `<img class="${cls}" src="${esc(url)}" alt="" loading="lazy" onerror="this.outerHTML='<div class=\'${cls} zf-poster-empty\'>${first}</div>'">`
+    : `<div class="${cls} zf-poster-empty">${first}</div>`;
+}
 function storageText(s) {
   const st = s.storage_resolved || {};
   const label = {115: "115", guangya: "光鸭", 123: "123"}[st.provider] || st.provider || "115";
@@ -40,7 +46,7 @@ function render(data) {
     `｜上次检查：${fmtTime(data.last_check)}${data.last_result ? "（" + data.last_result + "）" : ""}`;
   const cards = $("#cards");
   if (!data.subscriptions || !data.subscriptions.length) {
-    cards.innerHTML = `<div class="zf-empty">还没有订阅。点右上角「＋ 添加番剧」，搜到想追的番就能订阅。</div>`;
+    cards.innerHTML = `<div class="zf-empty">还没有追的番。<br>点上面大按钮「＋ 添加番剧」，输入番名搜一下，点中就能追。</div>`;
   } else {
     cards.innerHTML = data.subscriptions.map((s) => {
       const p = s.progress || {};
@@ -50,7 +56,7 @@ function render(data) {
       const nextTag = s.next_ep_date ? `<span class="zf-tag">下一集 ${esc(s.next_ep_date)}</span>` : "";
       return `<article class="zf-card">
         <div class="zf-card-top">
-          ${s.poster ? `<img class="zf-poster" src="${esc(s.poster)}" alt="">` : `<div class="zf-poster"></div>`}
+          ${posterHtml(s.poster, s.title, "zf-poster")}
           <div>
             <h3>${esc(s.title)}</h3>
             <div class="zf-tags">
@@ -73,8 +79,16 @@ function render(data) {
       </article>`;
     }).join("");
   }
-  $("#timeline").innerHTML = (data.timeline || []).map((e) =>
-    `<li><time>${fmtTime(e.ts)}</time>${esc(e.text)}</li>`).join("") || "<li>暂无记录</li>";
+  const filter = DATA._tlFilter || "all";
+  const rows = (data.timeline || []).filter((e) =>
+    filter === "all" || (filter === "transfer" ? e.kind === "transfer" : e.kind === "error"));
+  $("#timeline").innerHTML =
+    `<li class="zf-row">${[["all", "全部"], ["transfer", "只看转存"], ["error", "只看出错"]]
+      .map(([k, label]) => `<button class="zf-btn ${filter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}</li>`
+    + (rows.map((e) => `<li><time>${fmtTime(e.ts)}</time>${esc(e.text)}</li>`).join("") || "<li>暂无记录</li>");
+  root.querySelectorAll("button[data-tl]").forEach((b) => {
+    b.onclick = () => { DATA._tlFilter = b.dataset.tl; render(DATA); };
+  });
   cards.querySelectorAll("button[data-act]").forEach((b) => {
     b.onclick = () => cardAction(b.dataset.act, b.dataset.id);
   });
@@ -173,17 +187,33 @@ function readStorage(prefix) {
 }
 function subForm(sub) {
   const s = sub || {};
-  return `<div class="zf-field"><label>番剧名</label><input id="f-title" value="${esc(s.title || "")}" placeholder="例如：葬送的芙莉莲"></div>
-  <div class="zf-row">
-    <div class="zf-field"><label>第几季</label><input id="f-season" type="number" min="1" value="${s.season || 1}"></div>
-    <div class="zf-field"><label>总集数（不知道填 0）</label><input id="f-total" type="number" min="0" value="${s.total_eps || 0}"></div>
-  </div>
-  <div class="zf-field"><label>这部番自己的 RSS 地址（可留空）</label>
-    <input id="f-feed" value="${esc(s.feed_url || "")}" placeholder="搜番订阅会自动填好；手动订阅可填资源站的 RSS">
-    <p class="zf-hint">来源有三种：上面搜番（蜜柑）自动填、这里手动填 RSS、顶部「资源站设置」里启用的资源站检查时自动一起查，不用每部番重复填。</p></div>
-  <div class="zf-field"><label>搜索关键词（留空用番剧名）</label><input id="f-keyword" value="${esc(s.keyword || "")}"></div>
+  return `<div class="zf-field"><label>番剧名</label><input id="f-title" value="${esc(s.title || "")}" placeholder="搜番点选后会自动填好"></div>
+  <div class="zf-step">存到哪里？（不选就用默认目录）</div>
   ${storageFields("f", s.storage)}
-  <div class="zf-row"><button class="zf-btn zf-primary" id="f-save">保存</button></div>`;
+  <details class="zf-advanced"><summary>高级设置（一般不用改）</summary>
+    <div class="zf-row">
+      <div class="zf-field"><label>第几季</label><input id="f-season" type="number" min="1" value="${s.season || 1}"></div>
+      <div class="zf-field"><label>总集数（不知道填 0）</label><input id="f-total" type="number" min="0" value="${s.total_eps || 0}"></div>
+    </div>
+    <div class="zf-field"><label>这部番自己的网址（RSS，可留空）</label>
+      <input id="f-feed" value="${esc(s.feed_url || "")}" placeholder="搜番点选后会自动填好">
+      <p class="zf-hint">手动添加时才需要填；资源站里启用的站检查时会自动一起查。</p></div>
+    <div class="zf-field"><label>搜索关键词（留空用番剧名）</label><input id="f-keyword" value="${esc(s.keyword || "")}"></div>
+    <div class="zf-field"><label>这部番的备用网址（RSS，可多个，一行一个）</label>
+      <textarea id="f-feeds" rows="3" placeholder="一行一个网址">${esc((s.feeds || []).join("\n"))}</textarea>
+      <p class="zf-hint">资源站是主来源，这些是备用：资源站查不到新集时才查。不同字幕组的都可以加。</p></div>
+    <div class="zf-field"><label>我已经有这些集（逗号分隔，选填）</label>
+      <input id="f-owned" value="${esc((s.owned_eps || []).join(","))}" placeholder="例如：1,2,3">
+      <p class="zf-hint">填了就不会重复下载这些集，只补缺的。</p></div>
+    <div class="zf-field"><label>这部番怎么挑资源</label>
+      <select id="f-pick-mode">
+        <option value="">跟随全局选择</option>
+        <option value="best" ${(s.pick || {}).pick_mode === "best" ? "selected" : ""}>只选最好的一个</option>
+        <option value="all" ${(s.pick || {}).pick_mode === "all" ? "selected" : ""}>全部都要</option>
+      </select></div>
+    <input type="hidden" id="f-poster" value="${esc(s.poster || "")}">
+  </details>
+  <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="f-save">保存，开始追番</button></div>`;
 }
 function readSubForm() {
   return {
@@ -192,39 +222,55 @@ function readSubForm() {
     total_eps: Number($("#f-total").value || 0),
     feed_url: $("#f-feed").value.trim(),
     keyword: $("#f-keyword").value.trim(),
+    poster: $("#f-poster") ? $("#f-poster").value.trim() : "",
+    feeds: $("#f-feeds") ? $("#f-feeds").value.split("\n").map((x) => x.trim()).filter(Boolean) : [],
+    owned_eps: $("#f-owned") ? $("#f-owned").value.split(/[,，\s]+/).map(Number).filter((n) => n > 0) : [],
+    pick: $("#f-pick-mode") && $("#f-pick-mode").value ? {pick_mode: $("#f-pick-mode").value} : {},
     storage: readStorage("f"),
   };
 }
 function openAdd() {
   openModal("添加番剧", `
-    <p class="zf-hint">三种来源都会查：搜番（蜜柑）、手动填的 RSS、以及「资源站设置」里已启用的资源站。</p>
-    <div class="zf-field"><label>先搜一下（蜜柑）</label>
-      <div class="zf-row"><input id="s-keyword" placeholder="输入番剧名"><button class="zf-btn" id="s-go">搜索</button></div>
-      <div id="s-results"></div></div>
-    <hr>${subForm(null)}`);
+    <p class="zf-hint">输入番名就会搜你添加的全部资源站；查不到再用 RSS 备用。不用填任何网址。</p>
+    <div class="zf-step">第 1 步：输入番名，点搜索</div>
+    <div class="zf-row"><input id="s-keyword" class="zf-big-input" placeholder="例如：葬送的芙莉莲"><button class="zf-btn zf-primary zf-big" id="s-go">搜索</button></div>
+    <div class="zf-step">第 2 步：点中你要追的那部</div>
+    <div id="s-results"><p class="zf-hint">搜索结果会显示在这里，带海报，点卡片就能选。</p></div>
+    <div class="zf-step">第 3 步：选好存放目录，点保存</div>
+    ${subForm(null)}`);
   bindStoragePicker("f");
   const doSearch = async (kw) => {
     if (!kw) return;
     $("#s-keyword").value = kw;
-    $("#s-results").innerHTML = "搜索中…（搜不到会自动换关键词多试几路）";
+    $("#s-results").innerHTML = "<p>正在搜索…搜不到会自动换关键词多试几次。</p>";
     try {
       const res = await call("search_anime", {keyword: kw});
-      const list = (res.results || []).map((r, i) =>
-        `<p><button class="zf-btn" data-i="${i}">订阅</button> ${esc(r.title)}（已更新到第 ${r.latest_ep} 集）</p>`).join("");
+      const list = (res.results || []).length
+        ? `<div class="zf-results">${res.results.map((r, i) => `
+          <button type="button" class="zf-result" data-i="${i}">
+            ${posterHtml(r.poster, r.title, "zf-result-poster")}
+            <span class="zf-result-title">${esc(r.title)}</span>
+            <span class="zf-result-meta">${r.year ? esc(r.year) + " 年 · " : ""}第 ${r.season || 1} 季 · 已更新到第 ${r.latest_ep} 集</span>
+            <span class="zf-result-meta">来源：${esc(r.source || "RSS备用")}${(r.feeds || []).length > 1 ? " · " + r.feeds.length + " 个备用源" : ""}</span>
+          </button>`).join("")}</div>` : "";
       const sugg = (res.suggestions || []).length
-        ? `<p>没找到对的？译名可能不一样，点一个备选词再搜：${res.suggestions.map((s) =>
+        ? `<p>没找到对的？名字可能和登记的不一样，点一个词再搜：${res.suggestions.map((s) =>
             `<button class="zf-btn" data-sugg="${esc(s)}">${esc(s)}</button>`).join(" ")}</p>` : "";
-      $("#s-results").innerHTML = list + sugg
-        || `<p>没搜到「${esc(kw)}」。可以换个更短的关键词（只留核心词）再试，`
-          + `或者直接在下面手动填 RSS 地址订阅。</p>` + sugg;
+      $("#s-results").innerHTML = (res.note ? `<p class="zf-hint">${esc(res.note)}</p>` : "") + list + sugg
+        || `<p>没搜到「${esc(kw)}」。试试只输入名字里最核心的几个字，`
+          + `或者在下面「高级设置」里手动填网址添加。</p>` + sugg;
       $("#s-results").querySelectorAll("button[data-i]").forEach((b) => {
         b.onclick = () => {
           const r = res.results[Number(b.dataset.i)];
+          $("#s-results").querySelectorAll(".zf-result").forEach((x) => x.classList.remove("zf-selected"));
+          b.classList.add("zf-selected");
           $("#f-title").value = r.title;
           $("#f-season").value = r.season || 1;
           $("#f-feed").value = r.feed_url;
           $("#f-keyword").value = r.keyword;
-          notice("已填好，选好存放目录后点保存。");
+          if ($("#f-poster")) $("#f-poster").value = r.poster || "";
+          if ($("#f-feeds")) $("#f-feeds").value = (r.feeds || []).join("\n");
+          notice("已选好《" + r.title + "》，选好存放目录后点最下面「保存，开始追番」。");
         };
       });
       $("#s-results").querySelectorAll("button[data-sugg]").forEach((b) => {
@@ -234,6 +280,7 @@ function openAdd() {
   };
   $("#s-go").onclick = () => doSearch($("#s-keyword").value.trim());
   $("#f-save").onclick = async () => {
+    if (!$("#f-title").value.trim()) { notice("先在第 1 步搜番并点中一部，或者在番剧名里填名字。"); return; }
     try { render(await call("add_sub", readSubForm())); closeModal(); notice("已订阅，点「立即检查」就能开始追。"); }
     catch (e) { notice("保存失败：" + (e.message || e)); }
   };
@@ -248,13 +295,13 @@ function openEdit(sub) {
 }
 async function openStorage() {
   const g = (DATA && DATA.global_storage) || {};
-  openModal("存放设置（全局默认）", `
-    <p>新订阅和没单独选目录的番，都存到这里。可以选成和「资源未识别」同一个目录，转存完自动被整理接手；不选则用 TTD 默认存放目录。</p>
+  openModal("存放设置", `
+    <p class="zf-hint">追到的新集默认存到这里。不选也可以，会用 TTD 的默认目录。选成和「资源未识别」同一个目录，转存完会自动被整理接手。</p>
     ${storageFields("g", {provider: g.provider || "115", folder_id: g.folder_id, folder_path: g.folder_path})}
     <div class="zf-row">
-      <button class="zf-btn zf-primary" id="g-save">保存全局存放</button>
-      <button class="zf-btn" id="g-verify">核对目录</button>
-      <button class="zf-btn" id="g-retry">重试失败转存</button>
+      <button class="zf-btn zf-primary zf-big" id="g-save">保存</button>
+      <button class="zf-btn" id="g-verify">检查目录能不能用</button>
+      <button class="zf-btn" id="g-retry">重试失败的转存</button>
     </div><p id="g-note"></p>`);
   bindStoragePicker("g");
   $("#g-save").onclick = async () => {
@@ -273,7 +320,7 @@ async function openStorage() {
 function openSites() {
   const sites = (DATA && DATA.sites) || [];
   openModal("资源站设置", `
-    <p class="zf-hint">检查每部番时，已启用的资源站都会一起查，合并去重后选最好的源。地址模板里写 <b>{keyword}</b> 代表番名，检查时自动替换；不写就当固定 RSS 源。</p>
+    <p class="zf-hint">这里是找新集的网站。检查时已启用的站都会一起查。平时不用管，蜜柑已经内置好了；想加别的站，在下面粘贴网址就行。</p>
     <div id="site-list">${sites.map((x) => `
       <div class="zf-site">
         <div class="zf-site-main">
@@ -283,23 +330,23 @@ function openSites() {
         </div>
         <div class="zf-row">
           <button class="zf-btn" data-site-toggle="${esc(x.id)}">${x.enabled ? "停用" : "启用"}</button>
+          <button class="zf-btn" data-site-test="${esc(x.id)}">试一下能不能搜</button>
           ${x.builtin ? "" : `<button class="zf-btn" data-site-edit="${esc(x.id)}">编辑</button>
           <button class="zf-btn" data-site-del="${esc(x.id)}">删除</button>`}
         </div>
       </div>`).join("")}</div>
     <hr>
     <h3 id="site-form-title">添加资源站</h3>
-    <div class="zf-field"><label>名称</label><input id="site-name" placeholder="例如：动漫花园"></div>
-    <div class="zf-field"><label>RSS 地址模板</label>
-      <input id="site-template" placeholder="https://example.org/rss?search={keyword}">
-      <p class="zf-hint">{keyword} 会换成番名；没有 {keyword} 就每次都查这个固定地址。</p></div>
-    <div class="zf-row"><button class="zf-btn zf-primary" id="site-save">添加</button></div>
-    <hr>
-    <h3>批量导入（一行一个）</h3>
-    <div class="zf-field"><label>粘贴多个资源站，一口气导入</label>
-      <textarea id="site-import" rows="6" placeholder="动漫花园|https://example.org/rss?search={keyword}&#10;https://another.example/feed.xml"></textarea>
-      <p class="zf-hint">一行一个：可以写「名称|地址模板」，也可以只写地址（自动用域名当名称）。空行跳过，重复地址自动去重。</p></div>
-    <div class="zf-row"><button class="zf-btn zf-primary" id="site-import-go">批量导入</button></div>`);
+    <div class="zf-field"><label>网址</label>
+      <input id="site-template" class="zf-big-input" placeholder="把资源站网址粘贴到这里">
+      <p class="zf-hint">只填网址就行，名字会自动用域名。网址里写 {keyword} 会自动换成番名。</p></div>
+    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="site-save">添加</button></div>
+    <details class="zf-advanced"><summary>批量添加（一次加很多个）</summary>
+      <div class="zf-field"><label>一行一个网址，粘贴进来</label>
+        <textarea id="site-import" rows="6" placeholder="https://example.org/rss?search={keyword}&#10;https://another.example/feed.xml"></textarea>
+        <p class="zf-hint">一行一个网址。重复的会自动跳过。</p></div>
+      <div class="zf-row"><button class="zf-btn zf-primary" id="site-import-go">批量添加</button></div>
+    </details>`);
   let editingId = "";
   const rerender = (data, msg) => { render(data); openSites(); if (msg) notice(msg); };
   root.querySelectorAll("button[data-site-toggle]").forEach((b) => {
@@ -308,12 +355,20 @@ function openSites() {
       catch (e) { notice("操作失败：" + (e.message || e)); }
     };
   });
+  root.querySelectorAll("button[data-site-test]").forEach((b) => {
+    b.onclick = async () => {
+      notice("正在试搜这个站…");
+      try {
+        const r = await call("site_test", {id: b.dataset.siteTest});
+        notice(r.note || "试搜完成");
+      } catch (e) { notice("试搜失败：" + (e.message || e)); }
+    };
+  });
   root.querySelectorAll("button[data-site-edit]").forEach((b) => {
     b.onclick = () => {
       const x = sites.find((v) => v.id === b.dataset.siteEdit);
       if (!x) return;
       editingId = x.id;
-      $("#site-name").value = x.name;
       $("#site-template").value = x.template;
       $("#site-form-title").textContent = "编辑资源站";
       $("#site-save").textContent = "保存修改";
@@ -333,7 +388,7 @@ function openSites() {
     };
   });
   $("#site-save").onclick = async () => {
-    const payload = {name: $("#site-name").value.trim(), template: $("#site-template").value.trim()};
+    const payload = {template: $("#site-template").value.trim()};
     try {
       const data = editingId
         ? await call("site_edit", {id: editingId, ...payload})
@@ -343,18 +398,18 @@ function openSites() {
   };
   $("#site-import-go").onclick = async () => {
     const text = $("#site-import").value;
-    if (!text.trim()) { notice("先粘贴资源站，一行一个"); return; }
+    if (!text.trim()) { notice("先粘贴网址，一行一个"); return; }
     try {
       const data = await call("site_import", {text});
       const r = data.import_result || {};
-      rerender(data, `批量导入完成：新增 ${r.added || 0} 个，跳过 ${r.skipped || 0} 个（重复或格式不对）`);
+      rerender(data, `添加完成：新增 ${r.added || 0} 个，跳过 ${r.skipped || 0} 个（重复或网址不对）`);
     } catch (e) { notice("导入失败：" + (e.message || e)); }
   };
 }
 function openRss() {
   const monitors = (DATA && DATA.rss_monitors) || [];
-  openModal("RSS监控", `
-    <p class="zf-hint">单独盯任意 RSS：有新条目就自动转存到你选的目录。首次检查默认只记录现有条目、不转存，之后的新条目才转；想连现有的也转，打开下面「首次也转存现有」。</p>
+  openModal("盯网址自动转存", `
+    <p class="zf-hint">盯住一个网址，有新内容就自动存到网盘。第一次只记下现有的、不转存，之后出现新的才转。</p>
     <div id="rss-list">${monitors.map((x) => `
       <div class="zf-site">
         <div class="zf-site-main">
@@ -369,23 +424,26 @@ function openRss() {
           <button class="zf-btn" data-rss-edit="${esc(x.id)}">编辑</button>
           <button class="zf-btn" data-rss-del="${esc(x.id)}">删除</button>
         </div>
-      </div>`).join("") || '<p class="zf-hint">还没有 RSS 监控，在下面添加。</p>'}</div>
+      </div>`).join("") || '<p class="zf-hint">还没有监控，在下面粘贴网址添加。</p>'}</div>
     <hr>
-    <h3 id="rss-form-title">添加 RSS 监控</h3>
-    <div class="zf-field"><label>名称（留空用域名）</label><input id="rss-name" placeholder="例如：某字幕组新番"></div>
-    <div class="zf-field"><label>RSS 地址</label><input id="rss-url" placeholder="https://example.org/feed.xml"></div>
-    <div class="zf-field"><label>关键词过滤（选填，逗号分隔）</label>
-      <input id="rss-keywords" placeholder="例如：1080P, 简日">
-      <p class="zf-hint">标题含任一关键词才转存；留空则全部转存。</p></div>
-    ${storageFields("r", {})}
-    <div class="zf-field"><label><input type="checkbox" id="rss-existing" style="width:auto"> 首次也转存现有条目（默认关，只记录不转）</label></div>
-    <div class="zf-row"><button class="zf-btn zf-primary" id="rss-save">添加</button></div>
-    <hr>
-    <h3>批量导入（一行一个）</h3>
-    <div class="zf-field"><label>粘贴多个 RSS，一口气导入</label>
-      <textarea id="rss-import" rows="5" placeholder="字幕组A|https://a.example/feed.xml&#10;https://b.example/rss"></textarea>
-      <p class="zf-hint">一行一个：「名称|地址」或只写地址。重复自动去重；导入的监控首次只记录不转存，存放用全局目录，可再逐条编辑。</p></div>
-    <div class="zf-row"><button class="zf-btn zf-primary" id="rss-import-go">批量导入</button></div>`);
+    <h3 id="rss-form-title">添加监控</h3>
+    <div class="zf-field"><label>网址</label>
+      <input id="rss-url" class="zf-big-input" placeholder="把要盯的网址粘贴到这里">
+      <p class="zf-hint">只填网址就行，名字会自动用域名。</p></div>
+    <details class="zf-advanced"><summary>高级设置（一般不用改）</summary>
+      <div class="zf-field"><label>只转标题里有这些词的（选填，逗号分隔）</label>
+        <input id="rss-keywords" placeholder="例如：1080P, 简日">
+        <p class="zf-hint">留空就是全部都转。</p></div>
+      ${storageFields("r", {})}
+      <div class="zf-field"><label><input type="checkbox" id="rss-existing" style="width:auto"> 第一次也把现有的转存（默认关）</label></div>
+    </details>
+    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="rss-save">添加</button></div>
+    <details class="zf-advanced"><summary>批量添加（一次加很多个）</summary>
+      <div class="zf-field"><label>一行一个网址，粘贴进来</label>
+        <textarea id="rss-import" rows="5" placeholder="https://a.example/feed.xml&#10;https://b.example/rss"></textarea>
+        <p class="zf-hint">一行一个网址。重复的会自动跳过。</p></div>
+      <div class="zf-row"><button class="zf-btn zf-primary" id="rss-import-go">批量添加</button></div>
+    </details>`);
   bindStoragePicker("r");
   let editingId = "";
   const rerender = (data, msg) => { render(data); openRss(); if (msg) notice(msg); };
@@ -400,7 +458,6 @@ function openRss() {
       const x = monitors.find((v) => v.id === b.dataset.rssEdit);
       if (!x) return;
       editingId = x.id;
-      $("#rss-name").value = x.name;
       $("#rss-url").value = x.url;
       $("#rss-keywords").value = x.keywords || "";
       $("#rss-existing").checked = !!x.transfer_existing;
@@ -426,7 +483,6 @@ function openRss() {
   });
   $("#rss-save").onclick = async () => {
     const payload = {
-      name: $("#rss-name").value.trim(),
       url: $("#rss-url").value.trim(),
       keywords: $("#rss-keywords").value.trim(),
       transfer_existing: $("#rss-existing").checked,
@@ -441,11 +497,11 @@ function openRss() {
   };
   $("#rss-import-go").onclick = async () => {
     const text = $("#rss-import").value;
-    if (!text.trim()) { notice("先粘贴 RSS 地址，一行一个"); return; }
+    if (!text.trim()) { notice("先粘贴网址，一行一个"); return; }
     try {
       const data = await call("rss_import", {text});
       const r = data.import_result || {};
-      rerender(data, `批量导入完成：新增 ${r.added || 0} 条，跳过 ${r.skipped || 0} 条（重复或格式不对）`);
+      rerender(data, `添加完成：新增 ${r.added || 0} 条，跳过 ${r.skipped || 0} 条（重复或网址不对）`);
     } catch (e) { notice("导入失败：" + (e.message || e)); }
   };
 }
@@ -459,3 +515,56 @@ $("#btn-check").onclick = async () => {
   catch (e) { notice("检查失败：" + (e.message || e)); }
 };
 refresh();
+
+function openGlobalPick() {
+  const g = (DATA && DATA.global_pick) || {};
+  const sel = (id, label, value, options) => `<div class="zf-field"><label>${label}</label>
+    <select id="${id}">${options.map(([v, t]) =>
+      `<option value="${v}" ${String(value ?? "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  openModal("全局选择", `
+    <p class="zf-hint">这部番在所有资源站、所有备用源里的资源都会纳入候选，怎么挑按这里的规则。所有番都按这个挑，每部番也能在编辑里单独改。</p>
+    <div class="zf-row">
+      <button class="zf-btn" data-preset="daily">日常推荐</button>
+      <button class="zf-btn" data-preset="quality">画质优先</button>
+      <button class="zf-btn" data-preset="small">省空间</button>
+    </div>
+    ${sel("gp-quality", "分辨率", g.quality || "1080",
+      [["auto", "最高画质"], ["2160", "4K"], ["1080", "1080P"], ["720", "720P"], ["any", "不限"]])}
+    ${sel("gp-subtitle", "字幕", g.subtitle || "sc",
+      [["sc", "简体优先"], ["tc", "繁体优先"], ["both", "简繁都行"], ["any", "不限"]])}
+    ${sel("gp-codec", "编码", g.codec || "any",
+      [["any", "不限"], ["h265", "H265（文件小）"], ["h264", "H264（兼容好）"]])}
+    ${sel("gp-mode", "每集下载方式", g.pick_mode || "best",
+      [["best", "只选最好的一个"], ["all", "全部都要"]])}
+    <div class="zf-field"><label>优先字幕组（选填，逗号分隔）</label>
+      <input id="gp-groups" value="${esc(g.groups || "")}" placeholder="例如：LoliHouse, ANi"></div>
+    <div class="zf-field"><label>不要这些字幕组/关键词（选填，逗号分隔）</label>
+      <input id="gp-exclude" value="${esc(g.exclude_groups || "")}" placeholder="例如：生肉"></div>
+    <div class="zf-field"><label><input type="checkbox" id="gp-collection" style="width:auto"
+      ${g.allow_collection ? "checked" : ""}> 要合集（默认不要，只追单集）</label></div>
+    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="gp-save">保存，所有番都按这个挑</button></div>`);
+  const presets = {
+    daily: {quality: "1080", subtitle: "sc", codec: "h265", mode: "best"},
+    quality: {quality: "auto", subtitle: "sc", codec: "any", mode: "best"},
+    small: {quality: "720", subtitle: "sc", codec: "h265", mode: "best"},
+  };
+  root.querySelectorAll("button[data-preset]").forEach((b) => {
+    b.onclick = () => {
+      const p = presets[b.dataset.preset];
+      $("#gp-quality").value = p.quality; $("#gp-subtitle").value = p.subtitle;
+      $("#gp-codec").value = p.codec; $("#gp-mode").value = p.mode;
+      notice("已套用预设，点保存生效。");
+    };
+  });
+  $("#gp-save").onclick = async () => {
+    try {
+      render(await call("global_pick", {save: true,
+        quality: $("#gp-quality").value, subtitle: $("#gp-subtitle").value,
+        codec: $("#gp-codec").value, pick_mode: $("#gp-mode").value,
+        groups: $("#gp-groups").value.trim(), exclude_groups: $("#gp-exclude").value.trim(),
+        allow_collection: $("#gp-collection").checked}));
+      closeModal(); notice("已保存，之后所有番都按这个挑。");
+    } catch (e) { notice("保存失败：" + (e.message || e)); }
+  };
+}
+$("#btn-pick").onclick = openGlobalPick;
