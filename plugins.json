@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "description": "订阅番剧：先搜你的资源站找新集，查不到再用 RSS 备用。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.5/mikan-rss-v0.3.5.zip",
-      "sha256": "a81319262cc62dfaf275c2ac62fb75600a42fef643dc564d3f603df3df876de7",
-      "size": 42941,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.6/mikan-rss-v0.3.6.zip",
+      "sha256": "a569a0ff2306bdac49f2a93442a1e9ee49b5ed8122344b70658ae5c03c9fb1c0",
+      "size": 43887,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.3.5：参考 AutoBangumi 功能按本插件定位补齐——每番/全局必须包含与不要包含规则、集数/季数偏移、归档与状态筛选搜索、放送日历与下一集更新日、资源站/RSS 连接状态、合集区间补全；海报只用放行域名（蜜柑/Bangumi）自动换源补齐；页面全面优化适配手机与电脑、主操作突出。资源站为主 RSS 备用、不改名、存放目录手动选不变。"
+      "notice": "0.3.6：添加番剧第三步简化——只保留默认选中的「跟随全局默认」，不再重复填全局选择/存放已有的分辨率、字幕、字幕组、编码、合集、网盘和目录；搜索海报卡片点选后直接确认开始追番，这部番的特殊覆盖在编辑页高级设置里改。资源站为主 RSS 备用、不改名、存放目录手动选不变。"
     }
   ]
 }

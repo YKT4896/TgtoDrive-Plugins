@@ -274,18 +274,68 @@ function readSubForm() {
     storage: readStorage("f"),
   };
 }
+function globalPickSummary() {
+  const g = (DATA && DATA.global_pick) || {};
+  const quality = {auto: "最高画质", 2160: "4K", 1080: "1080P", 720: "720P", any: "分辨率不限"}[g.quality || "1080"] || "1080P";
+  const subtitle = {sc: "简体优先", tc: "繁体优先", both: "简繁都行", any: "字幕不限"}[g.subtitle || "sc"] || "简体优先";
+  const parts = [quality, subtitle];
+  if (g.codec === "h265") parts.push("H265");
+  if (g.codec === "h264") parts.push("H264");
+  if (g.groups) parts.push("优先字幕组 " + g.groups);
+  parts.push(g.pick_mode === "all" ? "每集全部都要" : "每集只选最好的一个");
+  parts.push(g.allow_collection ? "要合集" : "不要合集");
+  return parts.join(" · ");
+}
+function globalStorageSummary() {
+  const g = (DATA && DATA.global_storage) || {};
+  const label = {115: "115", guangya: "光鸭", 123: "123"}[g.provider || "115"] || g.provider || "115";
+  return label + " · " + (g.folder_path || "TTD 默认目录");
+}
+function followGlobalHtml() {
+  const notSet = DATA && DATA.global_pick_set === false && DATA.global_storage_set === false;
+  return `<label class="zf-follow">
+      <input type="radio" name="follow-global" checked>
+      <span><b>跟随全局默认</b>
+      <small>按全局选择挑资源（${esc(globalPickSummary())}），存到：${esc(globalStorageSummary())}</small></span>
+    </label>
+    ${notSet ? `<p class="zf-hint">全局还没设过也没关系，先用上面的默认；想改去主页「全局选择」和「存放设置」，不用在这里填。</p>` : ""}
+    <p class="zf-hint">这部番想特殊处理，添加后在它的「编辑/存放」高级设置里改。</p>`;
+}
 function openAdd() {
+  let selected = null;
   openModal("添加番剧", `
     <p class="zf-hint">输入番名就会搜你添加的全部资源站；查不到再用 RSS 备用。不用填任何网址。</p>
     <div class="zf-step">第 1 步：输入番名，点搜索</div>
     <div class="zf-row"><input id="s-keyword" class="zf-big-input" placeholder="例如：葬送的芙莉莲"><button class="zf-btn zf-primary zf-big" id="s-go">搜索</button></div>
     <div class="zf-step">第 2 步：点中你要追的那部</div>
     <div id="s-results"><p class="zf-hint">搜索结果会显示在这里，带海报，点卡片就能选。</p></div>
-    <div class="zf-step">第 3 步：选好存放目录，点保存</div>
-    ${subForm(null)}`);
-  bindStoragePicker("f");
+    <div class="zf-step">第 3 步：确认一下，开始追番</div>
+    <div id="s-confirm"><p class="zf-hint">点中第 2 步的卡片后，这里确认。</p>${followGlobalHtml()}</div>
+    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="f-save" disabled>开始追番</button></div>`);
+  const renderConfirm = () => {
+    const box = $("#s-confirm");
+    if (!selected) {
+      box.innerHTML = `<p class="zf-hint">点中第 2 步的卡片后，这里确认。</p>${followGlobalHtml()}`;
+      $("#f-save").disabled = true;
+      return;
+    }
+    box.innerHTML = `<div class="zf-confirm">
+        ${posterHtml(selected.poster, selected.title, "zf-confirm-poster")}
+        <div>
+          <h3>${esc(selected.title)}</h3>
+          <div class="zf-tags">
+            <span class="zf-tag">第 ${selected.season || 1} 季</span>
+            ${selected.latest_ep ? `<span class="zf-tag">已更新到第 ${selected.latest_ep} 集</span>` : ""}
+            <span class="zf-tag">来源：${esc(selected.source || "RSS备用")}</span>
+          </div>
+        </div>
+      </div>${followGlobalHtml()}`;
+    $("#f-save").disabled = false;
+  };
   const doSearch = async (kw) => {
     if (!kw) return;
+    selected = null;
+    renderConfirm();
     $("#s-keyword").value = kw;
     $("#s-results").innerHTML = "<p>正在搜索…搜不到会自动换关键词多试几次。</p>";
     try {
@@ -302,20 +352,15 @@ function openAdd() {
         ? `<p>没找到对的？名字可能和登记的不一样，点一个词再搜：${res.suggestions.map((s) =>
             `<button class="zf-btn" data-sugg="${esc(s)}">${esc(s)}</button>`).join(" ")}</p>` : "";
       $("#s-results").innerHTML = (res.note ? `<p class="zf-hint">${esc(res.note)}</p>` : "") + list + sugg
-        || `<p>没搜到「${esc(kw)}」。试试只输入名字里最核心的几个字，`
-          + `或者在下面「高级设置」里手动填网址添加。</p>` + sugg;
+        || `<p>没搜到「${esc(kw)}」。试试只输入名字里最核心的几个字再搜。</p>` + sugg;
       $("#s-results").querySelectorAll("button[data-i]").forEach((b) => {
         b.onclick = () => {
-          const r = res.results[Number(b.dataset.i)];
+          selected = res.results[Number(b.dataset.i)];
           $("#s-results").querySelectorAll(".zf-result").forEach((x) => x.classList.remove("zf-selected"));
           b.classList.add("zf-selected");
-          $("#f-title").value = r.title;
-          $("#f-season").value = r.season || 1;
-          $("#f-feed").value = r.feed_url;
-          $("#f-keyword").value = r.keyword;
-          if ($("#f-poster")) $("#f-poster").value = r.poster || "";
-          if ($("#f-feeds")) $("#f-feeds").value = (r.feeds || []).join("\n");
-          notice("已选好《" + r.title + "》，选好存放目录后点最下面「保存，开始追番」。");
+          renderConfirm();
+          notice("已选好《" + selected.title + "》，点最下面「开始追番」就行。");
+          $("#s-confirm").scrollIntoView({behavior: "smooth", block: "nearest"});
         };
       });
       $("#s-results").querySelectorAll("button[data-sugg]").forEach((b) => {
@@ -325,9 +370,21 @@ function openAdd() {
   };
   $("#s-go").onclick = () => doSearch($("#s-keyword").value.trim());
   $("#f-save").onclick = async () => {
-    if (!$("#f-title").value.trim()) { notice("先在第 1 步搜番并点中一部，或者在番剧名里填名字。"); return; }
-    try { render(await call("add_sub", readSubForm())); closeModal(); notice("已订阅，点「立即检查」就能开始追。"); }
-    catch (e) { notice("保存失败：" + (e.message || e)); }
+    if (!selected) { notice("先在第 1 步搜番，再点中第 2 步的一张卡片。"); return; }
+    try {
+      render(await call("add_sub", {
+        title: selected.title,
+        season: selected.season || 1,
+        feed_url: selected.feed_url || "",
+        feeds: selected.feeds || [],
+        keyword: selected.keyword || selected.title,
+        poster: selected.poster || "",
+        storage: {},
+        pick: {},
+      }));
+      closeModal();
+      notice("已订阅，点「立即检查」就能开始追。");
+    } catch (e) { notice("保存失败：" + (e.message || e)); }
   };
 }
 function openEdit(sub) {

@@ -89,3 +89,10 @@
   .zf-big{width:100%}
 }
 @media (min-width:1100px){.zf-cards{grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}}
+.zf-confirm{display:flex;gap:14px;align-items:center;border:1px solid rgba(128,128,128,.35);border-radius:16px;padding:14px;margin:10px 0}
+.zf-confirm h3{margin:0 0 8px;font-size:20px;line-height:1.3;overflow-wrap:anywhere}
+.zf-confirm-poster{width:76px;aspect-ratio:3/4;height:auto;object-fit:cover;border-radius:10px;background:rgba(128,128,128,.25);flex:none}
+.zf-follow{display:flex;gap:12px;align-items:flex-start;border:2px solid #2563eb;background:rgba(37,99,235,.12);border-radius:16px;padding:16px;margin:12px 0;cursor:pointer;font-size:18px}
+.zf-follow input{width:24px;height:24px;flex:none;margin-top:2px;accent-color:#2563eb}
+.zf-follow small{display:block;margin-top:5px;font-size:15px;line-height:1.5;opacity:.85;overflow-wrap:anywhere}
+@media (max-width:640px){.zf-confirm-poster{width:64px}.zf-confirm h3{font-size:18px}.zf-follow{padding:14px}}
