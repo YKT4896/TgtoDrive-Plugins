@@ -22,20 +22,20 @@
   {
    "id": "mikan-rss",
    "name": "自动追番",
-   "version": "0.4.6",
+   "version": "0.4.7",
    "description": "订阅番剧：内置蜜柑、动漫花园等常用资源站，与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
    "author": "一颗糖",
    "category": "番剧订阅",
    "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.6/mikan-rss-v0.4.6.zip",
-   "sha256": "2b3dd748d91b6f781526d4046d9d1f0d97e5d524b98f902838dde0e544f8d931",
-   "size": 72588,
+   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.7/mikan-rss-v0.4.7.zip",
+   "sha256": "5f318b51124e007cbe2ed98f6e5b99eed86c405a799f5a4dc176411eecd86b4c",
+   "size": 74043,
    "python_requires": ">=3.13",
    "requirements": [
     "p115client>=0.0.9.0.2"
    ],
    "status": "active",
-   "notice": "0.4.6 按老版底层逻辑对齐：库存先行（已收以Emby库存为准，区分库里已有/转存中待整理/缺集，译名不同也能匹配）、目标集逐站查找齐了就停、防重四层、preview核验后提交、502任务已存在记已提交、来源级429只停该来源。"
+   "notice": "0.4.7 全面审计修复：缺集三态不重叠（已转存待整理不再算缺集，徽标只算真缺集）、打开页面纯读缓存秒开（补海报/刷库存走后台心跳）、库存缓存瘦身+已知作品直查集号、本轮没转存原因写清下一步、改名改季重置库存匹配。"
   }
  ]
 }

@@ -67,7 +67,7 @@ function render(data) {
     `上次检查：${fmtTime(data.last_check)}${data.last_result ? "（" + data.last_result + "）" : ""}`;
   $("#hero-stats").innerHTML =
     `<span>共 ${st.total || 0} 部</span><span>追更中 ${st.active || 0}</span>` +
-    `<span>缺集 ${st.gaps || 0}</span><span>已完结 ${st.finished || 0}</span>`;
+    `<span>真缺集 ${st.gaps || 0}</span><span>转存中 ${st.transferring || 0}</span><span>已完结 ${st.finished || 0}</span>`;
   const cards = $("#cards");
   const filter = DATA._subFilter || "all";
   const kw = (DATA._subKw || "").trim();
@@ -139,9 +139,11 @@ function render(data) {
       const p = s.progress || {};
       const owned = (p.owned || []).length;
       const transferring = (p.transferring || []).length;
-      const pct = p.total ? Math.round((owned / p.total) * 100) : (p.latest ? 60 : 0);
+      const pct = p.total ? Math.min(100, Math.round(((owned + transferring) / p.total) * 100)) : (p.latest ? 60 : 0);
+      // 三态不重叠：gaps 只算还没提交的真缺集；已转存待整理的不再报缺
       const gapText = p.gaps && p.gaps.length
-        ? `缺第 ${p.gaps.slice(0, 6).join("、")}${p.gaps.length > 6 ? "…" : ""} 集（共缺 ${p.gaps.length} 集）` : "";
+        ? `还差第 ${p.gaps.slice(0, 6).join("、")}${p.gaps.length > 6 ? "…" : ""} 集没提交（共 ${p.gaps.length} 集，会自动补）`
+        : (transferring ? `要补的集都已转存，待整理入库 ${transferring} 集，不用重复点检查` : "");
       const stockText = p.inventory_known
         ? `库里已有 ${owned} 集${transferring ? ` · 转存中待整理 ${transferring} 集` : ""}`
         : `库存未知，按已提交估算 ${(p.submitted || []).length} 集${p.inventory_reason ? "（" + p.inventory_reason + "）" : ""}`;
@@ -155,7 +157,7 @@ function render(data) {
           <h3>${esc(s.title)}</h3>
           <div class="zf-line">S${String(s.season || 1).padStart(2, "0")} · ${esc(stockText)}${p.total ? " / 共 " + p.total + " 集" : ""}</div>
           <div class="zf-progress"><i style="width:${pct}%"></i></div>
-          ${gapText ? `<div class="zf-line" style="color:#b91c1c;font-weight:700">${gapText}</div>` : ""}
+          ${gapText ? `<div class="zf-line" style="color:${p.gaps && p.gaps.length ? "#b91c1c" : "#2563eb"};font-weight:700">${gapText}</div>` : ""}
           ${s.next_ep_text ? `<div class="zf-line">下一集 ${esc(s.next_ep_text)}</div>` : ""}
           <div class="zf-storage">${esc(storageText(s))}</div>
           ${s.check_progress ? `<div class="zf-line" style="color:#2563eb;font-weight:700">${esc(s.check_progress)}</div>` : ""}
@@ -280,7 +282,9 @@ function maybePoll(data) {
   }
 }
 async function refresh() {
-  try { const d = await call("dashboard"); render(d); maybePoll(d); }
+  // 轮询不走 call()（它会禁用全部按钮，页面看起来卡）；后台标签页不轮询
+  if (document.hidden) { pollTimer = setTimeout(refresh, POLL_MS); return; }
+  try { const d = await TTD.call("dashboard", {}); render(d); maybePoll(d); }
   catch (e) {
     const msg = String((e && e.message) || e || "");
     if (/正在运行|排队|超时|timeout/i.test(msg)) {

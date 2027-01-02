@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.6 —— TgtoDrive 插件。
+"""自动追番 0.4.7 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.6"
+VERSION = "0.4.7"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -206,6 +206,10 @@ def _migrate_legacy(raw):
             state["transfer_ledger"] = {}
         if not isinstance(state.get("inventory_cache"), dict):
             state["inventory_cache"] = {}
+        _ic = state["inventory_cache"]
+        if isinstance(_ic.get("works"), list):
+            _ic["works"] = [w for w in (_slim_work(r) for r in _ic["works"]) if w][:3000]
+        _ic.pop("items", None)
         if not isinstance(state.get("source_cooldowns"), dict):
             state["source_cooldowns"] = {}
         # 旧版本订阅字段补齐默认值（缺字段曾可能让检查/页面直接报错），
@@ -557,14 +561,19 @@ def progress_of(sub, state=None):
     # 缺集只算已播/已知的范围，未播出的未来集不算缺（库里缺1、3-5就是这个口径）
     horizon = max(latest_owned, latest_submitted,
                   max(sub.get("inventory_missing") or [0]))
-    gaps = [e for e in range(1, horizon + 1) if e not in owned]
+    # 三态不重叠（0.4.7 修双重计数）：库里已有 / 转存中待整理 / 真缺集。
+    # 以前 gaps=不在库里的全部集，已转存待整理的也被算缺集，
+    # 出现「转存中10集又缺10集」。现在 gaps 只算还没提交的。
+    library_missing = [e for e in range(1, horizon + 1) if e not in owned]
+    gaps = [e for e in library_missing if e not in transferring]
     return {"owned": sorted(owned), "submitted": sorted(submitted),
             "transferring": sorted(transferring), "inventory_known": known,
             "estimated": not known,
             "inventory_reason": sub.get("inventory_reason") or "",
             "latest": horizon, "latest_owned": latest_owned,
             "latest_submitted": latest_submitted, "total": total, "gaps": gaps,
-            "gaps_waiting": [e for e in gaps if e not in transferring],
+            "library_missing": library_missing,
+            "gaps_waiting": gaps,
             "complete": bool(known and total and all(e in inventory for e in range(1, total + 1))),
             "submitted_complete": bool(total and all(e in submitted for e in range(1, total + 1)))}
 
@@ -585,7 +594,7 @@ def sub_view(state, sub, params):
     elif prog["gaps"]:
         status = f"缺 {len(prog['gaps'])} 集"
     elif prog["transferring"]:
-        status = "转存中"
+        status = "转存中待整理"
     elif prog["latest"]:
         status = "追更中"
     else:
@@ -1029,7 +1038,7 @@ def http_get(url, proxy="", timeout=10):
     if proxy:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+        return resp.read(3_000_000).decode("utf-8", "replace")  # 上限防超大页面拖慢/爆内存
 
 
 _PROXY_CACHE = {"proxy": None, "ts": 0, "working": None}
@@ -1748,13 +1757,39 @@ def _gap_eps(data, season, offset=0):
     return nums("present"), nums("missing")
 
 
+def _slim_work(row):
+    """库存作品只留匹配需要的字段落盘；全字段缓存曾让状态文件膨胀、
+    每次打开页面解析都慢（加载慢元凶之一）。"""
+    if not isinstance(row, dict) or not row.get("key"):
+        return None
+    out = {"key": str(row["key"])[:200]}
+    for k in ("title", "name", "original_title"):
+        if row.get(k):
+            out[k] = _clean_text(row[k], 200)
+    aliases = row.get("aliases")
+    if isinstance(aliases, list) and aliases:
+        out["aliases"] = [_clean_text(a if isinstance(a, str)
+                                      else (a or {}).get("title") or (a or {}).get("name"), 200)
+                          for a in aliases[:10]]
+        out["aliases"] = [a for a in out["aliases"] if a]
+    return out
+
+
+def _inventory_timeout(params):
+    deadline = float(params.get("_fetch_deadline") or 0)
+    if deadline:
+        return max(1, min(5, deadline - time.time()))
+    return 5
+
+
 def fetch_inventory(state, params, caller=None):
     """读库存作品列表（缓存 6 小时含负缓存）；失败返回 [] 并记原因。"""
     cache = state.setdefault("inventory_cache", {}) if isinstance(state, dict) else {}
     if cache.get("ts") and _now() - int(cache["ts"]) < INVENTORY_TTL and "works" in cache:
         return cache.get("works") or []
     works, reason = [], ""
-    call = caller or (lambda prm, path: ttd_call(prm, path, timeout=5))
+    call = caller or (lambda prm, path: ttd_call(prm, path,
+                                                 timeout=_inventory_timeout(prm)))
     if str(params.get("token") or "").strip() or caller:
         try:
             data = call(params, "/api/media/inventory/servers")
@@ -1774,7 +1809,7 @@ def fetch_inventory(state, params, caller=None):
                 root_path = f"/api/media/inventory/servers/{sid}"
                 token = None
                 deadline = params.get("_fetch_deadline") or (time.time() + 25)
-                for page in range(1, 51):
+                for page in range(1, 31):  # 最多 3000 部，防超大库分页拖死心跳
                     if page > 1 and time.time() > deadline:
                         reason = "库存作品太多没查完，下轮继续核对"
                         break
@@ -1787,7 +1822,7 @@ def fetch_inventory(state, params, caller=None):
                         break
                     token = data.get("inventory_token", token)
                     rows = data.get("items") or data.get("works") or []
-                    works.extend(r for r in rows if isinstance(r, dict) and r.get("key"))
+                    works.extend(w for w in (_slim_work(r) for r in rows) if w)
                     pages = (data.get("pagination") or {}).get("pages") or data.get("pages")
                     if (pages and page >= int(pages)) or (not pages and len(rows) < 100):
                         break
@@ -1797,7 +1832,7 @@ def fetch_inventory(state, params, caller=None):
             works = []
     else:
         reason = "未填 TTD 令牌，库存未知"
-    cache.update(ts=_now(), works=works, items=works, reason=reason)
+    cache.update(ts=_now(), works=works, reason=reason); cache.pop("items", None)
     return works
 
 
@@ -1808,11 +1843,43 @@ def refresh_inventory(state, params, subs=None, caller=None, force=False):
              or _now() - int(s.get("inventory_at") or 0) >= INVENTORY_TTL]
     if not stale:
         return {"checked": 0, "known": sum(1 for s in subs if s.get("inventory_known"))}
+    cache = state.get("inventory_cache") or {}
+    call = caller or (lambda prm, path: ttd_call(prm, path,
+                                                 timeout=_inventory_timeout(prm)))
+    # 已知作品 key 时直接查集号，不再分页列全部作品（快很多、防超时）
+    if caller is None and params.get("_inventory") is None and cache.get("root"):
+        still = []
+        for sub in stale:
+            if not sub.get("inventory_key"):
+                still.append(sub); continue
+            try:
+                args = {"key": sub["inventory_key"],
+                        "season": int(sub.get("season") or 1)}
+                if cache.get("token") is not None:
+                    args["inventory_token"] = (json.dumps(cache["token"])
+                                               if isinstance(cache["token"], list)
+                                               else cache["token"])
+                data = call(params, cache["root"] + "/gaps?"
+                            + urllib.parse.urlencode(args))
+                if isinstance(data, dict) and isinstance(data.get("data"), (dict, list)):
+                    data = data["data"]
+                present, missing = _gap_eps(data, sub.get("season") or 1,
+                                            int(sub.get("ep_offset") or 0))
+                if present is None:
+                    raise ValueError("库存返回里没有集号")
+                sub.update(inventory_eps=present, inventory_missing=missing or [],
+                           inventory_known=True, inventory_at=_now(),
+                           inventory_reason="")
+            except Exception:
+                still.append(sub)  # 直查失败回退列作品匹配
+        stale = still
+        if not stale:
+            return {"checked": len(subs),
+                    "known": sum(1 for x in subs if x.get("inventory_known"))}
     works = params["_inventory"] if params.get("_inventory") is not None and caller is None \
         else fetch_inventory(state, params, caller=caller)
     cache = state.get("inventory_cache") or {}
     reason = cache.get("reason") or ""
-    call = caller or (lambda prm, path: ttd_call(prm, path, timeout=5))
     known = 0
     for sub in stale:
         row = _match_work(sub, works) if works else None
@@ -1858,9 +1925,13 @@ def refresh_inventory(state, params, subs=None, caller=None, force=False):
         sub["inventory_key"] = _clean_text(row.get("key"), 200)
         sub["inventory_reason"] = ""
         known += 1
+        _prog = progress_of(sub, state)
         add_event(state, "check",
                   f"《{sub['title']}》库存核对：库里已有 {len(present)} 集"
-                  + (f"，缺 {len(missing)} 集" if missing else ""), sub["id"])
+                  + (f"，转存中待整理 {len(_prog['transferring'])} 集"
+                     if _prog["transferring"] else "")
+                  + (f"，还差 {len(_prog['gaps'])} 集没提交" if _prog["gaps"] else ""),
+                  sub["id"])
     return {"checked": len(stale), "known": known}
 
 
@@ -2031,7 +2102,7 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", 
 
 def check_diagnostics(sub, items, params, candidates, sources):
     """把本轮为什么转/没转说清，供卡片和追更记录直接展示。"""
-    owned = set(sub.get("owned_eps") or [])
+    owned = set(sub.get("owned_eps") or []) | set(sub.get("inventory_eps") or [])
     counts = {"raw": len(items), "matched": 0, "no_link": 0, "title_mismatch": 0,
               "episode_unknown": 0, "owned": 0, "filtered": 0}
     for item in items:
@@ -2260,17 +2331,21 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     err_texts = list(errors) + [f"第{f['ep']}集转存失败：{f['error']}" for f in failed]
     sub["last_error"] = "；".join(err_texts)[:300]
     outcome = (f"本轮转存 {len(done)} 集" if done else "本轮没转存")
+    if not done and skipped and not remaining and not failed:
+        outcome += "（要补的集以前都已提交转存，正在待整理入库，不用重复点检查）"
     if washed:
         outcome += f"，洗版 {len(washed)} 集（旧文件没删）"
     if remaining:
-        outcome += f"，排队补齐中，还剩 {remaining} 集（限速分批，下轮继续）"
+        outcome += (f"，排队补齐中，还剩 {remaining} 集（限速防风控，"
+                    + ("下分钟自动继续提交下一集）" if budget.get("batch_left") is not None
+                       else "约 30 分钟后自动续补）"))
     if skipped:
         outcome += f"，{len(skipped)} 集以前提交过已跳过"
     if failed:
         outcome += f"，{len(failed)} 集转存失败已排队重试（{failed[0]['error']}）"
     if cooled:
         outcome += "，已遇限流停下冷却 15 分钟"
-    sub["last_check_summary"] = diagnostics["summary"] + "；" + outcome + "；" + rules_summary(state, params)
+    sub["last_check_summary"] = diagnostics["summary"] + "；" + outcome
     add_event(state, "check", f"《{sub['title']}》检查完成：{sub['last_check_summary']}", sub["id"])
     if check_finished(sub, params) and not remaining:
         sub["finished"] = True
@@ -3313,7 +3388,7 @@ def dashboard(state, params):
         "rules_summary": rules_summary(state, params),
         "global_storage_set": bool((state.get("global_storage") or {}).get("folder_id")
                                    or (state.get("global_storage") or {}).get("folder_path")),
-        "timeline": state.get("timeline", [])[:100],
+        "timeline": state.get("timeline", [])[:50],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
         "check_task": check_task_view(state),
         "last_check": state.get("last_check", 0),
@@ -3326,6 +3401,7 @@ def dashboard(state, params):
             "total": len(subs),
             "active": sum(1 for s in subs if s["enabled"] and not s["finished"] and not s.get("archived")),
             "gaps": sum(len(s["progress"]["gaps"]) for s in subs if not s.get("archived")),
+            "transferring": sum(len(s["progress"]["transferring"]) for s in subs if not s.get("archived")),
             "finished": sum(1 for s in subs if s["finished"]),
             "archived": sum(1 for s in subs if s.get("archived")),
         },
@@ -3344,19 +3420,8 @@ def handle_page_action(action, payload, context):
     payload = payload or {}
     state = load_state(context)
     if action == "dashboard":
-        before = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
-                  for x in state["subscriptions"]}
-        # 页面动作 15 秒上限：主页补海报每轮最多 1 部、总时长封顶，
-        # 剩下的下次打开/心跳再补，不能把主页拖超时
-        if _task_active(state.get("check_task")):
-            # 检查进行中：dashboard 只读快速返回，不联网补海报、不写状态，
-            # 不和心跳抢插件（同一插件任务串行，慢了页面就报排队）
-            return dashboard(state, params)
-        ensure_posters(state, {**params, "_fetch_deadline": time.time() + 6}, limit=1)
-        after = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
-                 for x in state["subscriptions"]}
-        if before != after:
-            save_state(state, context)
+        # 首屏纯读缓存立即返回（0.4.7 修加载慢）：以前打开页面同步补海报
+        # 最多等 6 秒，还和心跳抢插件排队。补海报/刷库存全走心跳后台。
         return dashboard(state, params)
     if action == "poster_fix":
         params = {**params, "_fetch_deadline": time.time() + 8}
@@ -3391,8 +3456,10 @@ def handle_page_action(action, payload, context):
         sub = new_subscription(payload)
         if not sub["title"]:
             raise ValueError("请填写番剧名")
-        if any(normalize_title(s["title"]) == normalize_title(sub["title"])
-               and s["season"] == sub["season"] for s in state["subscriptions"]):
+        if any((normalize_title(s["title"]) == normalize_title(sub["title"])
+                and s["season"] == sub["season"])
+               or (sub.get("mikan_id") and int(s.get("mikan_id") or 0) == int(sub["mikan_id"]))
+               for s in state["subscriptions"]):
             raise ValueError("这部番已经在订阅了")
         if not sub["poster"] or not sub.get("mikan_id"):
             if not sub.get("mikan_id"):
@@ -3422,6 +3489,15 @@ def handle_page_action(action, payload, context):
         sub = _find_sub(state, payload.get("id"))
         merged = {**sub, **{k: v for k, v in payload.items() if k != "id"}}
         updated = new_subscription(merged)
+        if (normalize_title(updated["title"]) != normalize_title(sub["title"])
+                or updated["season"] != sub["season"]):
+            # 改名/改季后旧库存匹配作废，下轮检查重新核对，不拿旧番数字冒充
+            updated.update(inventory_eps=[], inventory_missing=[],
+                           inventory_known=False, inventory_at=0,
+                           inventory_title="", inventory_key="",
+                           inventory_reason="")
+            if normalize_title(updated["title"]) != normalize_title(sub["title"]):
+                updated.update(mikan_id=0, poster="", poster_tried_at=0)
         updated["id"] = sub["id"]
         updated["created_at"] = sub["created_at"]
         state["subscriptions"][state["subscriptions"].index(sub)] = updated
@@ -3450,6 +3526,7 @@ def handle_page_action(action, payload, context):
         return dashboard(state, params)
     if action == "search_anime":
         keyword = payload.get("keyword", "")
+        params = {**params, "_fetch_deadline": time.time() + 8}
         site_results, site_errors, has_sites = search_sites(keyword, state, params)
         if site_results:
             detail = {"results": site_results, "suggestions": [], "tried": [],
@@ -3468,7 +3545,9 @@ def handle_page_action(action, payload, context):
                 break
             row["poster"] = normalize_poster_url(row.get("poster"))
             if not row.get("poster"):
-                meta = fetch_poster_meta(row["title"], params, cache=cache,
+                meta = fetch_poster_meta(row["title"],
+                                         {**params, "_fetch_deadline": poster_deadline},
+                                         cache=cache,
                                          mikan_id=int(row.get("mikan_id") or 0),
                                          episode_hash=str(row.get("episode_hash") or ""))
                 row["poster"] = meta.get("poster") or ""
@@ -3481,12 +3560,15 @@ def handle_page_action(action, payload, context):
         site = next((x for x in sites_view(state) if x["id"] == str(payload.get("id") or "")), None)
         if not site:
             raise ValueError("没找到这个资源站")
+        params = {**params, "_fetch_deadline": time.time() + 8}
         if site.get("builtin"):
-            rows, pattern, err = search_one_site(site, "芙莉莲", params)
+            rows, pattern, err = search_one_site(site, "芙莉莲", params,
+                                                 deadline=params["_fetch_deadline"])
             if rows:
                 return {"note": f"{site['name']}可用，试搜「芙莉莲」找到 {len(rows)} 部，第一部《{rows[0]['title']}》"}
             return {"note": f"{site['name']}这次没搜到" + (f"（{err}）" if err else "")}
-        rows, pattern, err = search_one_site(site, "芙莉莲", params)
+        rows, pattern, err = search_one_site(site, "芙莉莲", params,
+                                             deadline=params["_fetch_deadline"])
         if pattern:
             for saved in state.get("sites") or []:
                 if saved.get("id") == site["id"]:
@@ -3506,6 +3588,7 @@ def handle_page_action(action, payload, context):
             if state["global_pick"].get("fill_speed") not in ("slow", "normal"):
                 state["global_pick"]["fill_speed"] = "slow"
             state["global_pick"]["wash_enabled"] = bool(state["global_pick"].get("wash_enabled", True))
+            state["global_pick"]["allow_collection"] = bool(state["global_pick"].get("allow_collection", False))
             add_event(state, "settings", "全局选择已保存并生效：" + rules_summary(state, params))
             state = save_and_verify(state, context, "global_pick", dict(state["global_pick"]))
             return {**dashboard(state, params), "saved_note": "已保存并生效：" + rules_summary(state, params)}
@@ -3723,6 +3806,12 @@ def run(params, context):
         elif pending:
             enqueue_check(state, reason="fill")
         else:
+            # 空闲心跳顺手补 1 部海报（封顶 4 秒），页面打开不再等联网
+            try:
+                if ensure_posters(state, {**params, "_fetch_deadline": time.time() + 4}, limit=1):
+                    save_state(state, context)
+            except Exception:
+                pass
             return {"skipped": True, "last_result": state.get("last_result", "")}
     task = advance_check_task(state, params, context=context)
     save_state(state, context)
