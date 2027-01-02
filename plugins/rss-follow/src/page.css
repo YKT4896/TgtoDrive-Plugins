@@ -128,3 +128,7 @@
   .zf-confirm h3{font-size:18px}
   .zf-follow{padding:14px}
 }
+
+.zf-year{font-size:12px;font-weight:600;opacity:.65;background:rgba(128,128,128,.2);padding:1px 8px;border-radius:999px;vertical-align:2px}
+.zf-card-line{font-weight:700;font-size:14px;opacity:1}
+.zf-gap-line{color:#b91c1c;font-weight:800;font-size:14px}

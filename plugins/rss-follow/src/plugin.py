@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.7 —— TgtoDrive 插件。
+"""自动追番 0.4.8 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.7"
+VERSION = "0.4.8"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -498,6 +498,7 @@ def new_subscription(data):
         "inventory_reason": _clean_text(data.get("inventory_reason"), 200),
         "owned_specs": {str(k): v for k, v in (data.get("owned_specs") or {}).items() if isinstance(v, dict)} if isinstance(data.get("owned_specs"), dict) else {},
         "next_ep_date": _clean_text(data.get("next_ep_date"), 32),
+        "year": _clean_text(data.get("year"), 8),
         "archived": bool(data.get("archived", False)),
         "ep_offset": max(-2000, min(2000, int(data.get("ep_offset") or 0))),
         "season_offset": max(-20, min(20, int(data.get("season_offset") or 0))),
@@ -536,6 +537,21 @@ def resolve_storage(state, sub, params):
         "folder_path": glob.get("folder_path") or "",
         "scope": "global",
     }
+
+
+def ep_ranges(eps):
+    """集号区间压缩：[53..72] -> E53–E72；[1,3,4,5] -> E1、E3–E5。一眼看清缺几集。"""
+    eps = sorted({int(e) for e in eps or [] if int(e) > 0})
+    if not eps:
+        return ""
+    parts, start, prev = [], eps[0], eps[0]
+    for e in eps[1:]:
+        if e == prev + 1:
+            prev = e; continue
+        parts.append(f"E{start}" if start == prev else f"E{start}–E{prev}")
+        start = prev = e
+    parts.append(f"E{start}" if start == prev else f"E{start}–E{prev}")
+    return "、".join(parts)
 
 
 def progress_of(sub, state=None):
@@ -608,8 +624,30 @@ def sub_view(state, sub, params):
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
         src = state.get("cooldown_source") or ""
         cooldown_text = f"限流冷却中，还剩约 {mins} 分钟" + (f"（来源：{src}）" if src else "")
+    # 卡片一行看清（参考追更订阅排版）：网盘 · 已到 S01E10/12 · 缺 E11、E12
+    season = int(sub.get("season") or 1)
+    arrived = prog["latest_owned"] or prog["latest_submitted"]
+    card = f"{PROVIDER_LABELS.get(storage['provider'], storage['provider'])}网盘"
+    if arrived:
+        card += f" · 已到 S{season:02d}E{arrived:02d}" + (f"/{prog['total']}" if prog["total"] else "")
+    elif prog["total"]:
+        card += f" · 共 {prog['total']} 集"
+    if prog["gaps"]:
+        card += f" · 缺 {len(prog['gaps'])} 集（{ep_ranges(prog['gaps'])}）"
+    if prog["transferring"]:
+        card += f" · 转存中待整理 {len(prog['transferring'])} 集"
+        if not prog["gaps"]:
+            card += " · 真缺 0 集"
+    if prog["complete"]:
+        card += " · 全集"
+    if not prog["inventory_known"]:
+        card += " · 库存未知按提交估算"
+    interval = int(str(params.get("interval") or "6")) * 3600
+    next_check = (int(sub.get("last_check") or 0) + interval) if sub.get("last_check") else 0
     return {**sub, "progress": prog, "storage_resolved": storage, "status": status,
-            "next_ep_text": next_text, "cooldown_text": cooldown_text}
+            "next_ep_text": next_text, "cooldown_text": cooldown_text,
+            "card_line": card, "gap_text": ep_ranges(prog["gaps"]),
+            "next_check_at": next_check}
 
 # ---------------------------------------------------------------- 资源解析与选源
 
@@ -840,6 +878,42 @@ def effective_params(state, params, sub=None):
     return eff
 
 
+def quality_ladder(params):
+    """分辨率阶梯：优先设定档，没有就下一档。4K→1080→720；1080→720。"""
+    q = str(params.get("quality") or "1080")
+    if q == "2160":
+        return [2160, 1080, 720]
+    if q == "1080":
+        return [1080, 720]
+    if q == "720":
+        return [720]
+    if q == "auto":
+        return [2160, 1080, 720]
+    return [1080, 720]
+
+
+def core_satisfied(title, params, sub=None):
+    """早停核心条件（放宽版）：集号由调用方保证；这里只看规格核心。
+
+    分辨率达到优先档（如设4K命中4K）、字幕能看懂（简/繁任一，偏好档优先
+    但另一档也算能看）、非合集非排除（score_release 已过滤）。
+    软偏好（字幕组/编码/内封）不卡早停。明显不达标才继续找：
+    720充4K/1080、生肉（无中字）不早停，记备选查完降级用。
+    分辨率未知不早停（可能其实是低清），但可作备选。
+    """
+    if score_release(title, params, sub) is None:
+        return False
+    spec = spec_of(title)
+    if spec["collection"] and not params.get("allow_collection"):
+        return False
+    if spec["quality"] < quality_ladder(params)[0]:
+        return False
+    if str(params.get("subtitle") or "sc") in ("sc", "tc", "both"):
+        if not (spec["sc"] or spec["tc"]):
+            return False  # 生肉不早停
+    return True
+
+
 def pick_reason(item):
     """这集为什么选它：来源 + 字幕组 + 分辨率。"""
     text = item.get("title") or ""
@@ -1016,7 +1090,9 @@ def rules_summary(state, params):
     wash = "开（只洗明显更好的）" if eff.get("wash_enabled", True) else "关"
     glob = state.get("global_storage") or {}
     store = PROVIDER_LABELS.get(glob.get("provider") or "115", "115") + "·" + (glob.get("folder_path") or "TTD默认目录")
-    return f"生效规则：{q}、{sub_t}、存放 {store}、补齐速度 {speed}、洗版 {wash}"
+    ladder = "→".join(f"{x}P" if x < 2160 else "4K" for x in quality_ladder(eff))
+    return (f"生效规则：分辨率优先{ladder}（命中优先档就定下，没有就用下一档）、"
+            f"{sub_t}、存放 {store}、补齐速度 {speed}、洗版 {wash}")
 
 
 def save_and_verify(state, context, section, expected):
@@ -1537,38 +1613,69 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
 
 
 def search_sites(keyword, state, params, fetcher=None):
-    """搜全部启用资源站（内置常用站+自定义站），合并海报卡片并标来源。"""
+    """搜全部启用资源站（内置常用站+自定义站），合并海报卡片并标来源。
+
+    译名不同搜不到时自动换核心词变体在蜜柑/动漫花园重试（实测：
+    全称「借出去的魔力要用【分期还款】强制征收」各站0结果，核心词可达）。
+    结果够好够多就早停，不把5个站全查完拖慢搜索。
+    """
     deadline = time.time() + 8
+    params = {**params, "_fetch_deadline": deadline}
     merged, errors = {}, []
     custom = enabled_sites(state)
-    for index, site in enumerate(custom):
-        if index:
-            time.sleep(0.3)  # 串行限速，不连打资源站
-        rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
-        if pattern and site.get("search_pattern") != pattern:
+
+    def run_sites(sites, kw):
+        for index, site in enumerate(sites):
+            if time.time() > deadline:
+                break
+            if index:
+                time.sleep(0.2)  # 串行限速，不连打资源站
+            rows, pattern, err = search_one_site(site, kw, params, fetcher, deadline)
+            if pattern and site.get("search_pattern") != pattern:
+                for saved in state.get("sites") or []:
+                    if saved.get("id") == site.get("id"):
+                        saved["search_pattern"] = pattern  # 缓存模式，下次直达
             for saved in state.get("sites") or []:
                 if saved.get("id") == site.get("id"):
-                    saved["search_pattern"] = pattern  # 缓存模式，下次直达
-        for saved in state.get("sites") or []:
-            if saved.get("id") == site.get("id"):
-                saved["last_status"] = "ok" if rows else ("error" if err else "empty")
-                saved["last_error"] = friendly_error(err) if err else ""
-                saved["last_check"] = _now()
-        if err and not rows:
-            errors.append(f"资源站「{site['name']}」：{friendly_error(err)}")
-        for row in rows:
-            row["source"] = f"资源站「{site['name']}」"
-            k = normalize_title(row["title"]) + f"#{row['season']}"
-            if k in merged:
-                old = merged[k]
-                old["latest_ep"] = max(old["latest_ep"], row["latest_ep"])
-                old["poster"] = old["poster"] or row["poster"]
-                old["feeds"] = list(dict.fromkeys(old["feeds"] + row["feeds"]))
-                old["mikan_id"] = old.get("mikan_id") or row.get("mikan_id") or 0
-                if row["source"] not in old["source"]:
-                    old["source"] += "、" + row["source"]
-            else:
-                merged[k] = row
+                    saved["last_status"] = "ok" if rows else ("error" if err else "empty")
+                    saved["last_error"] = friendly_error(err) if err else ""
+                    saved["last_check"] = _now()
+            if err and not rows:
+                errors.append(f"资源站「{site['name']}」：{friendly_error(err)}")
+            for row in rows:
+                # 变体命中按原词重算相关度，宽词不虚高
+                row["score"] = max(row.get("score") or 0, _relevance(keyword, row["title"]))
+                row["source"] = f"资源站「{site['name']}」"
+                k = normalize_title(row["title"]) + f"#{row['season']}"
+                if k in merged:
+                    old = merged[k]
+                    old["latest_ep"] = max(old["latest_ep"], row["latest_ep"])
+                    old["poster"] = old["poster"] or row["poster"]
+                    old["feeds"] = list(dict.fromkeys(old["feeds"] + row["feeds"]))
+                    old["mikan_id"] = old.get("mikan_id") or row.get("mikan_id") or 0
+                    old["score"] = max(old["score"], row["score"])
+                    if row["source"] not in old["source"]:
+                        old["source"] += "、" + row["source"]
+                else:
+                    merged[k] = row
+            # 早停：已有高相关结果且卡片够选，不再查剩下的站拖慢搜索
+            if merged and max(r["score"] for r in merged.values()) >= 0.85 and len(merged) >= 10:
+                break
+
+    primary = [x for x in custom if x["id"] in (MIKAN_SITE_ID, "dmhy")] or custom[:2]
+    secondary = [x for x in custom if x not in primary]
+    run_sites(primary, keyword)
+    best = max((r["score"] for r in merged.values()), default=0)
+    if best < 0.5:
+        # 译名不同：先在命中率最高的站换核心词，别把时间耗在全站原词上
+        for variant in search_variants(keyword)[1:6]:
+            if time.time() > deadline - 1:
+                break
+            run_sites(primary, variant)
+            if max((r["score"] for r in merged.values()), default=0) >= 0.5:
+                break
+    if max((r["score"] for r in merged.values()), default=0) < 0.95:
+        run_sites(secondary, keyword)
     results = sorted(merged.values(), key=lambda r: (-r["score"], -r["latest_ep"]))[:20]
     for r in results:
         r.pop("_items", None)
@@ -1778,7 +1885,7 @@ def _slim_work(row):
 def _inventory_timeout(params):
     deadline = float(params.get("_fetch_deadline") or 0)
     if deadline:
-        return max(1, min(5, deadline - time.time()))
+        return max(0.5, min(2.5, deadline - time.time()))
     return 5
 
 
@@ -1810,7 +1917,7 @@ def fetch_inventory(state, params, caller=None):
                 token = None
                 deadline = params.get("_fetch_deadline") or (time.time() + 25)
                 for page in range(1, 31):  # 最多 3000 部，防超大库分页拖死心跳
-                    if page > 1 and time.time() > deadline:
+                    if time.time() > deadline:
                         reason = "库存作品太多没查完，下轮继续核对"
                         break
                     data = call(params, root_path + f"/works?page={page}&page_size=100")
@@ -2076,6 +2183,8 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", 
             stats.setdefault("sources", []).extend(label for label, _ in sources)
         seen_urls = set()
         for source_index, (label, url) in enumerate(sources):
+            if params.get("_fetch_deadline") and time.time() > params["_fetch_deadline"]:
+                break
             if source_index:
                 time.sleep(0.3)  # 串行限速
             if url in seen_urls:
@@ -2637,7 +2746,9 @@ def _task_source_plan(state, sub, params):
     cooled = state.get("source_cooldowns") or {}
     plan = []
     sites = enabled_sites(state)
-    primary_sites = [x for x in sites if x["id"] == MIKAN_SITE_ID] if sub.get("mikan_id") else sites
+    # 来源顺序按命中率：蜜柑/动漫花园先查（实测命中率最高），其余二级；
+    # 目标集核心命中就早停，不再查二级（用户要求按集早停）
+    primary_sites = [x for x in sites if x["id"] == MIKAN_SITE_ID] if sub.get("mikan_id") else sites[:2]
     other_sites = [x for x in sites if x not in primary_sites]
     for site in primary_sites:
         if int(cooled.get(site["name"]) or 0) <= _now():
@@ -2652,11 +2763,45 @@ def _task_source_plan(state, sub, params):
 
 
 def _targets_covered(state, sub, params, items):
+    """按集早停判定：每个目标集都命中核心条件才整轮停。
+
+    只命中备选（如要4K只找到1080）的集继续查其他来源，查完没有
+    更好的才用备选（pick_candidates 阶梯打分保证1080优先于720）。
+    """
     targets = target_episodes(sub, state)
     if not targets:
         return True
-    found = pick_candidates(sub, _dedupe_items(items), effective_params(state, params, sub))
-    return all(ep in found for ep in targets)
+    eff = effective_params(state, params, sub)
+    found = pick_candidates(sub, _dedupe_items(items), eff)
+    return all(ep in found and core_satisfied(found[ep]["title"], eff, sub)
+               for ep in targets)
+
+
+def early_stop_note(state, sub, params, items, sources_checked, sources_total):
+    """记录每集在哪命中、为何停/为何降级，大白话进追更记录。"""
+    targets = target_episodes(sub, state)
+    if not targets:
+        return ""
+    eff = effective_params(state, params, sub)
+    found = pick_candidates(sub, _dedupe_items(items), eff)
+    ladder = quality_ladder(eff)
+    parts = []
+    for ep in targets:
+        item = found.get(ep)
+        if not item:
+            parts.append(f"第{ep}集没找到")
+            continue
+        spec = spec_text(spec_of(item["title"]))
+        src = item.get("source") or "RSS备用"
+        if core_satisfied(item["title"], eff, sub):
+            parts.append(f"第{ep}集在{src}命中{spec}，够好了不再查其他站")
+        elif spec_of(item["title"])["quality"] and spec_of(item["title"])["quality"] < ladder[0]:
+            parts.append(f"第{ep}集查完没有{ladder[0]}P，用{src}的{spec}（降级）")
+        else:
+            parts.append(f"第{ep}集用{src}的{spec}（查完来源后的备选）")
+    if sources_checked < sources_total:
+        parts.append(f"已查{sources_checked}/{sources_total}个来源就停了，省时间防风控")
+    return "；".join(parts)
 
 
 def _dedupe_items(items):
@@ -2670,7 +2815,7 @@ def _dedupe_items(items):
     return deduped
 
 
-BATCH_SECONDS = 8  # 心跳单批封顶秒数：TTD 同一插件任务串行不重叠，
+BATCH_SECONDS = 3  # 心跳单批封顶秒数：TTD 同一插件任务串行不重叠，
 # 心跳占太久页面动作就排队报「插件正在运行或排队」（0.4.4 实机卡住根因：
 # 单批预算 100 秒 + 页面每 5 秒轮询排队堆积，心跳触发还会被跳过）。
 
@@ -2689,7 +2834,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
     deadline = time.time() + time_budget
     # 请求层总时长也压进本批预算，代理逐个试不能拖出批次
     params = {**params, "_fetch_deadline": deadline}
-    fetcher = fetcher or make_fetcher(params, timeout=4)
+    fetcher = fetcher or make_fetcher(params, timeout=2.5)
     if int(state.get("cooldown_until") or 0) > _now() and not params.get("_force"):
         mins = max(1, (int(state["cooldown_until"]) - _now()) // 60)
         task["progress_text"] = f"限流冷却中，还剩约 {mins} 分钟，冷却完自动继续"
@@ -2741,7 +2886,10 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
             if task["source_pos"] < len(task["sources"]):
                 source = task["sources"][task["source_pos"]]
                 if source.get("tier") == 2 and _targets_covered(state, sub, params, task["items"]):
-                    # 一级来源已找齐目标集，二级来源不查了（齐了就停，防 429）
+                    # 目标集每集都核心命中，二级来源不查了（按集早停，防风控省时间）
+                    task["early_stop"] = early_stop_note(
+                        state, sub, params, task["items"],
+                        task["source_pos"], len(task["sources"]))
                     task["source_pos"] = len(task["sources"])
                     sub["check_progress"] = "目标集已找齐，开始转存"
                     persist()
@@ -2797,6 +2945,9 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                           sub["id"])
                 result = {"title": sub["title"], "transferred": [], "washed": [],
                           "remaining": 0, "summary": friendly_error(exc)}
+            if task.get("early_stop"):
+                add_event(state, "check", f"《{sub['title']}》早停：{task['early_stop']}", sub["id"])
+                task["early_stop"] = ""
             moved_here = len(result.get("transferred") or []) + len(result.get("washed") or [])
             task["sub_submitted"] = int(task.get("sub_submitted") or 0) + moved_here
             task["sub_washed"] = int(task.get("sub_washed") or 0) + len(result.get("washed") or [])
@@ -3036,11 +3187,10 @@ def search_variants(keyword):
     cores = [c for c in cores if len(c) >= 2]
     if len(cores) >= 2:
         add(cores[0] + cores[-1])          # 首尾核心词组合，如 借出+魔力
+    for seg in sorted(cores, key=len):
+        add(seg)  # 短核心词先试：译名不同时「借出/魔力」比长组合更容易命中登记名
+    if len(cores) >= 2:
         add("".join(cores))                # 去虚词全拼
-    for seg in sorted(cores, key=len, reverse=True):
-        add(seg)                           # 最长词段优先，如 魔力/强制征收
-    for seg in cores:
-        add(seg)
     for base in list(variants[:3]):
         add(_convert_script(base, _T2S))
         add(_convert_script(base, _S2T))
@@ -3056,8 +3206,11 @@ def _relevance(keyword, title):
     kw, ti = normalize_title(keyword), normalize_title(title)
     if not kw or not ti:
         return 0.0
-    if kw in ti or ti in kw:
+    if kw == ti:
         return 1.0
+    if kw in ti or ti in kw:
+        # 子串命中但标题更长（如搜大主宰命中天命大主宰）不给满分，防排错第一
+        return 0.7 + 0.3 * min(len(kw), len(ti)) / max(len(kw), len(ti))
     grams = {kw[i:i + 2] for i in range(len(kw) - 1)} or {kw}
     hit = sum(1 for g in grams if g in ti)
     return hit / len(grams)
@@ -3071,8 +3224,12 @@ def extract_show_name(title, fallback=""):
     text = _clean_text(title)
     text = re.sub(r"★[^★]*★", " ", text)                            # ★01月新番★
     text = re.sub(r"^\s*[\[【][^\]】]*[\]】]\s*", "", text)      # 字幕组前缀
+    text = re.sub(r"(?i)^\s*(?:1080p|720p|2160p|4k)\]?\s*[-–—]?\s*", "", text)  # 残留分辨率前缀
+    text = re.sub(r"^[^\[【]{1,6}[\]】]\s*[\[【]", "", text)  # 国漫][番名 残留前缀
+    text = text.strip(" ]】[【")
     text = text.strip(" [【")
     text = re.split(r"\s+/\s+", text)[0]                          # 英文别名
+    text = re.sub(r"(?i)\s+(?:4k|2160p|1080p|720p)\s*$", "", text)  # 尾巴分辨率
     text = re.split(r"\s[-–—]\s*\d{1,4}\b", text)[0]             # - 07 集号
     text = re.sub(r"[\[【]\s*\d{1,4}\s*[\]】].*$", "", text)      # [07] 集号
     text = re.sub(r"[\[【(（][^\]】)）]*(?:1080|720|2160|4K|WebRip|HEVC|AAC|简|繁|字幕)[^\]】)）]*[\]】)）].*$",
@@ -3097,7 +3254,9 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
     keyword = _clean_text(keyword)
     if not keyword:
         return {"results": [], "suggestions": [], "tried": []}
-    fetcher = fetcher or make_fetcher(params, timeout=5)
+    if not params.get("_fetch_deadline"):
+        params = {**params, "_fetch_deadline": time.time() + 6}
+    fetcher = fetcher or make_fetcher(params, timeout=4)
     variants = search_variants(keyword)
     found, tried = {}, []
     for variant in variants[:max_requests]:
@@ -3149,6 +3308,46 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
 
 
 # ---------------------------------------------------------------- 海报
+
+def search_bangumi(keyword, params, fetcher=None):
+    """Bangumi 发现兜底（老版发现页路子）：资源站/RSS都搜不到时，
+    用 Bangumi 接口按名找番（中文名/海报/年份），点选后靠资源站+RSS追更。
+    海报只走 lain.bgm.tv，不碰其他资料站。"""
+    if not params.get("_fetch_deadline"):
+        params = {**params, "_fetch_deadline": time.time() + 4}
+    fetcher = fetcher or make_fetcher(params, timeout=3)
+    rows = {}
+    for kw in search_variants(keyword)[:2]:
+        url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
+               + "?type=2&responseGroup=small&max_results=10")
+        try:
+            data = json.loads(fetcher(url))
+        except Exception:
+            continue
+        for item in data.get("list") or []:
+            name = _clean_text(item.get("name_cn") or item.get("name"))
+            if not name:
+                continue
+            score = _relevance(keyword, name)
+            if score < 0.3:
+                continue
+            images = item.get("images") or {}
+            poster = normalize_poster_url(images.get("large") or images.get("common")
+                                          or images.get("medium") or "")
+            season_m = re.search(r"第([一二三四五六七八九十\d]+)[季期]", name)
+            season = _cn_number(season_m.group(1)) if season_m else 1
+            k = normalize_title(name) + f"#{season or 1}"
+            if k not in rows:
+                rows[k] = {"title": name, "season": season or 1, "latest_ep": 0,
+                           "feed_url": "", "feeds": [], "keyword": name,
+                           "samples": [], "score": score, "poster": poster,
+                           "year": str(item.get("air_date") or "")[:4],
+                           "mikan_id": 0, "episode_hash": "",
+                           "source": "Bangumi发现（资源靠资源站/RSS追）"}
+        if rows and max(r["score"] for r in rows.values()) >= 0.5:
+            break
+    return sorted(rows.values(), key=lambda r: -r["score"])[:10]
+
 
 def fetch_poster(title, params, fetcher=None, cache=None):
     return fetch_poster_meta(title, params, fetcher, cache)["poster"]
@@ -3526,7 +3725,7 @@ def handle_page_action(action, payload, context):
         return dashboard(state, params)
     if action == "search_anime":
         keyword = payload.get("keyword", "")
-        params = {**params, "_fetch_deadline": time.time() + 8}
+        params = {**params, "_fetch_deadline": time.time() + 7}
         site_results, site_errors, has_sites = search_sites(keyword, state, params)
         if site_results:
             detail = {"results": site_results, "suggestions": [], "tried": [],
@@ -3538,12 +3737,37 @@ def handle_page_action(action, payload, context):
                               else "资源站都停用了，先用 RSS 备用搜索")
             if site_errors:
                 detail["note"] += "（" + "；".join(site_errors[:2]) + "）"
+            if not detail["results"]:
+                # 老版发现页路子：Bangumi 接口按名兜底，至少能点选订阅
+                bgm = search_bangumi(keyword, {**params, "_fetch_deadline": time.time() + 4})
+                if bgm:
+                    detail["results"] = bgm
+                    detail["source"] = "bangumi"
+                    detail["note"] = "资源站和 RSS 暂时没查到，先用 Bangumi 找到这部番，点选订阅后检查时会去各站找资源"
+        if not detail["results"]:
+            detail["note"] = ("没搜到。下一步试试：①只输入名字里最核心的几个字；"
+                              "②换个译名（登记名可能不同）；③去「资源站设置」加你常用的站；"
+                              "④手动加 RSS 备用。")
+            if not detail.get("suggestions"):
+                detail["suggestions"] = search_variants(keyword)[1:5]
         cache = state.setdefault("poster_cache", {})
         poster_deadline = time.time() + 4  # 搜索总时长封顶，海报补不完先出卡片
         for row in detail["results"][:6]:
             if time.time() > poster_deadline:
                 break
             row["poster"] = normalize_poster_url(row.get("poster"))
+            if int(row.get("mikan_id") or 0):
+                # 蜜柑正规路子：编号查公开接口补封面/年份/总集数/星期，
+                # 专属 RSS 挂上，编号贯穿到订阅检查
+                meta = fetch_mikan_meta(int(row["mikan_id"]), params)
+                if meta:
+                    row["poster"] = row["poster"] or meta.get("poster") or ""
+                    row["year"] = row.get("year") or meta.get("year") or ""
+                    row["total_eps"] = meta.get("total_eps") or row.get("total_eps") or 0
+                    row["air_weekday"] = meta.get("weekday") or row.get("air_weekday") or 0
+                feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(row['mikan_id'])}"
+                row["feeds"] = list(dict.fromkeys((row.get("feeds") or []) + [feed]))
+                row["feed_url"] = row.get("feed_url") or feed
             if not row.get("poster"):
                 meta = fetch_poster_meta(row["title"],
                                          {**params, "_fetch_deadline": poster_deadline},
@@ -3788,30 +4012,38 @@ def handle_page_action(action, payload, context):
 
 
 def run(params, context):
-    """心跳（每分钟）/手动运行：推进异步检查任务；到间隔自动登记一轮。
+    """心跳（每分钟）/手动运行：空闲毫秒级跳过，有活小批推进。
 
-    以前心跳直接整轮 check_all，多部番×多来源可能超过心跳时限被杀、
-    状态没落盘。改成分批推进、步步落盘，被杀也能下分钟续上。
+    不影响其他功能（用户反馈插件运行影响搜索）：TTD 同一插件任务串行，
+    空闲心跳不联网不写盘直接返回；有活单批封顶3秒让出队列。
+    海报补齐最多6小时一次、封顶2秒，不再每分钟占队列。
     """
     state = load_state(context)
     interval = int(str(params.get("interval") or "6")) * 3600
     manual = bool(params.get("manual"))
     elapsed = _now() - int(state.get("last_check") or 0)
     pending = int(state.get("pending_fill") or 0) > 0 and elapsed >= 1800
+    retry_due = any(j.get("status") == "pending"
+                    and int(j.get("next_at") or 0) <= _now()
+                    for j in state.get("jobs") or [])
     if not _task_active(state.get("check_task")):
         if manual:
             enqueue_check(state, reason="manual-run")
-        elif elapsed >= interval:
+        elif elapsed >= interval and state.get("subscriptions"):
             enqueue_check(state, reason="schedule")
         elif pending:
             enqueue_check(state, reason="fill")
+        elif retry_due:
+            enqueue_check(state, reason="retry")
         else:
-            # 空闲心跳顺手补 1 部海报（封顶 4 秒），页面打开不再等联网
-            try:
-                if ensure_posters(state, {**params, "_fetch_deadline": time.time() + 4}, limit=1):
-                    save_state(state, context)
-            except Exception:
-                pass
+            if _now() - int(state.get("poster_backfill_at") or 0) >= 6 * 3600:
+                state["poster_backfill_at"] = _now()
+                try:
+                    ensure_posters(state, {**params, "_fetch_deadline": time.time() + 2},
+                                   limit=1)
+                except Exception:
+                    pass
+                save_state(state, context)
             return {"skipped": True, "last_result": state.get("last_result", "")}
     task = advance_check_task(state, params, context=context)
     save_state(state, context)
@@ -3825,10 +4057,16 @@ def search_resources(query, params, context):
     keyword = _clean_text((query or {}).get("keyword") or (query or {}).get("title") or "")
     state = load_state(context)
     items = []
+    # 影视探索搜索不能被本插件拖慢：只查匹配番的 RSS、总封顶3秒
+    params = {**params, "_fetch_deadline": time.time() + 3}
+    matched = 0
     for sub in state["subscriptions"]:
         if keyword and not title_matches(sub, keyword) and normalize_title(keyword) not in normalize_title(sub["title"]):
             continue
-        found, _errors = fetch_items(sub, params, sites=sites_view(state))
+        matched += 1
+        if matched > 3 or time.time() > params["_fetch_deadline"]:
+            break
+        found, _errors = fetch_items(sub, params, sites=sites_view(state), phase="rss")
         for item in found[:20]:
             for link in item["links"][:1]:
                 kind = link_kind(link)

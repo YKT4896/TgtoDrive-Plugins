@@ -140,13 +140,12 @@ function render(data) {
       const owned = (p.owned || []).length;
       const transferring = (p.transferring || []).length;
       const pct = p.total ? Math.min(100, Math.round(((owned + transferring) / p.total) * 100)) : (p.latest ? 60 : 0);
-      // 三态不重叠：gaps 只算还没提交的真缺集；已转存待整理的不再报缺
-      const gapText = p.gaps && p.gaps.length
-        ? `还差第 ${p.gaps.slice(0, 6).join("、")}${p.gaps.length > 6 ? "…" : ""} 集没提交（共 ${p.gaps.length} 集，会自动补）`
-        : (transferring ? `要补的集都已转存，待整理入库 ${transferring} 集，不用重复点检查` : "");
-      const stockText = p.inventory_known
-        ? `库里已有 ${owned} 集${transferring ? ` · 转存中待整理 ${transferring} 集` : ""}`
-        : `库存未知，按已提交估算 ${(p.submitted || []).length} 集${p.inventory_reason ? "（" + p.inventory_reason + "）" : ""}`;
+      // 卡片精简（参考追更订阅）：一行看清已到几集、缺几集；长诊断进记录
+      const gapLine = p.gaps && p.gaps.length
+        ? `<div class="zf-line zf-gap-line">缺 ${p.gaps.length} 集（${esc(s.gap_text || "")}），会自动补</div>` : "";
+      const nextBits = [];
+      if (s.next_ep_text) nextBits.push("预计播出 " + s.next_ep_text);
+      if (s.next_check_at) nextBits.push("预计检查 " + new Date(s.next_check_at * 1000).toLocaleString("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false}));
       return `<article class="zf-card" data-card="${s.id}">
         ${filter === "finished" ? `<input type="checkbox" class="zf-card-check" data-batch="${s.id}" ${batch[s.id] ? "checked" : ""} aria-label="勾选批量取消">` : ""}
         <button type="button" class="zf-card-poster" data-poster="${s.id}" title="点海报看这部的追更记录">
@@ -154,16 +153,14 @@ function render(data) {
           <span class="zf-badge ${badgeClass(s, p)}">${esc(s.status)}</span>
         </button>
         <div class="zf-card-body">
-          <h3>${esc(s.title)}</h3>
-          <div class="zf-line">S${String(s.season || 1).padStart(2, "0")} · ${esc(stockText)}${p.total ? " / 共 " + p.total + " 集" : ""}</div>
+          <h3>${esc(s.title)}${s.year ? ` <span class="zf-year">${esc(s.year)}</span>` : ""}</h3>
+          <div class="zf-line zf-card-line">${esc(s.card_line || stockText)}</div>
           <div class="zf-progress"><i style="width:${pct}%"></i></div>
-          ${gapText ? `<div class="zf-line" style="color:${p.gaps && p.gaps.length ? "#b91c1c" : "#2563eb"};font-weight:700">${gapText}</div>` : ""}
-          ${s.next_ep_text ? `<div class="zf-line">下一集 ${esc(s.next_ep_text)}</div>` : ""}
-          <div class="zf-storage">${esc(storageText(s))}</div>
+          ${gapLine}
+          ${nextBits.length ? `<div class="zf-line">${esc(nextBits.join(" · "))}</div>` : ""}
           ${s.check_progress ? `<div class="zf-line" style="color:#2563eb;font-weight:700">${esc(s.check_progress)}</div>` : ""}
           ${s.cooldown_text ? `<div class="zf-line" style="color:#b45309;font-weight:700">${esc(s.cooldown_text)}</div>` : ""}
-          ${s.last_check_summary ? `<div class="zf-storage">上次检查：${esc(s.last_check_summary)}</div>` : ""}
-          ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
+          ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}（详情点海报看记录）</div>` : ""}
           <div class="zf-card-btns">
             <button class="zf-btn" data-act="check" data-id="${s.id}">立即检查</button>
             <button class="zf-btn" data-act="edit" data-id="${s.id}">编辑</button>
@@ -272,7 +269,7 @@ function renderRecords(data) {
 let pollTimer = null;
 // 轮询别太勤：TTD 同一插件任务串行，心跳检查占着时页面动作会排队，
 // 每 5 秒刷一次只会把队列堆满、连心跳都被跳过（0.4.4 卡住根因之一）
-const POLL_MS = 20000;
+const POLL_MS = 30000; // 只在检查中轮询且降频，不占插件队列影响搜索等其他功能
 function maybePoll(data) {
   const task = data && data.check_task;
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
@@ -467,7 +464,7 @@ function readSubForm() {
 }
 function globalPickSummary() {
   const g = (DATA && DATA.global_pick) || {};
-  const quality = {auto: "最高画质", 2160: "4K", 1080: "1080P", 720: "720P", any: "分辨率不限"}[g.quality || "1080"] || "1080P";
+  const quality = {auto: "优先4K→1080P→720P", 2160: "优先4K，没有就1080P", 1080: "优先1080P，没有就720P", 720: "720P", any: "分辨率不限"}[g.quality || "1080"] || "优先1080P，没有就720P";
   const subtitle = {sc: "简体优先", tc: "繁体优先", both: "简繁都行", any: "字幕不限"}[g.subtitle || "sc"] || "简体优先";
   const parts = [quality, subtitle];
   if (g.codec === "h265") parts.push("H265");
@@ -572,6 +569,7 @@ function openAdd() {
         feeds: selected.feeds || [],
         keyword: selected.keyword || selected.title,
         poster: selected.poster || "", mikan_id: selected.mikan_id || 0, episode_hash: selected.episode_hash || "",
+        year: selected.year || "", total_eps: selected.total_eps || 0, air_weekday: selected.air_weekday || 0,
         storage: {},
         pick: {},
       }));
@@ -865,8 +863,8 @@ function openGlobalPick() {
       <button class="zf-btn" data-preset="quality">画质优先</button>
       <button class="zf-btn" data-preset="small">省空间</button>
     </div>
-    ${sel("gp-quality", "分辨率", g.quality || "1080",
-      [["auto", "最高画质"], ["2160", "4K"], ["1080", "1080P"], ["720", "720P"], ["any", "不限"]])}
+    ${sel("gp-quality", "分辨率（优先档命中就定下，没有就用下一档）", g.quality || "1080",
+      [["auto", "最高画质（4K→1080P→720P）"], ["2160", "优先4K，没有就1080P"], ["1080", "优先1080P，没有就720P"], ["720", "720P"], ["any", "不限"]])}
     ${sel("gp-subtitle", "字幕", g.subtitle || "sc",
       [["sc", "简体优先"], ["tc", "繁体优先"], ["both", "简繁都行"], ["any", "不限"]])}
     ${sel("gp-codec", "编码", g.codec || "any",
