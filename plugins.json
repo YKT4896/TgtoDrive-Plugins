@@ -22,12 +22,12 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.3.6",
+      "version": "0.4.0",
       "description": "订阅番剧：先搜你的资源站找新集，查不到再用 RSS 备用。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.6/mikan-rss-v0.3.6.zip",
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.0/mikan-rss-v0.4.0.zip",
       "sha256": "a569a0ff2306bdac49f2a93442a1e9ee49b5ed8122344b70658ae5c03c9fb1c0",
       "size": 43887,
       "python_requires": ">=3.13",
@@ -35,7 +35,7 @@
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.3.6：添加番剧第三步简化——只保留默认选中的「跟随全局默认」，不再重复填全局选择/存放已有的分辨率、字幕、字幕组、编码、合集、网盘和目录；搜索海报卡片点选后直接确认开始追番，这部番的特殊覆盖在编辑页高级设置里改。资源站为主 RSS 备用、不改名、存放目录手动选不变。"
+      "notice": "0.4.0 界面布局对齐追更订阅体验：深色横幅、海报墙卡片、筛选行搜索图标、点海报看单部记录、记录分组、设置分组卡与悬浮保存条、已完结批量取消。海报只走蜜柑/Bangumi，不碰 TMDB。"
     }
   ]
 }

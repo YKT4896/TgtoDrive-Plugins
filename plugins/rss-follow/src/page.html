@@ -1,29 +1,31 @@
 <div id="app" class="zf">
-  <header class="zf-head">
-    <div>
-      <h1>自动追番</h1>
-      <p id="summary" class="zf-sub">正在加载…</p>
+  <header class="zf-hero">
+    <div class="zf-hero-main">
+      <h1>我的追番</h1>
+      <p id="summary" class="zf-hero-sub">正在加载…</p>
+      <div id="hero-stats" class="zf-hero-stats"></div>
     </div>
-    <div class="zf-head-btns">
-      <button id="btn-add" class="zf-btn zf-primary zf-big">＋ 添加番剧</button>
-      <button id="btn-check" class="zf-btn">立即检查新集</button>
-      <button id="btn-sites" class="zf-btn">资源站（主来源）</button>
-      <button id="btn-pick" class="zf-btn">全局选择</button>
-      <button id="btn-calendar" class="zf-btn">放送日历</button>
-      <button id="btn-rss" class="zf-btn">盯网址转存（备用）</button>
-      <button id="btn-storage" class="zf-btn">存放设置</button>
+    <div class="zf-hero-btns">
+      <button id="btn-add" class="zf-hero-btn">＋ 添加订阅</button>
+      <button id="btn-check" class="zf-hero-btn">立即追更</button>
+      <button id="btn-settings" class="zf-hero-btn">设置</button>
+      <button id="btn-records" class="zf-hero-btn">追更记录</button>
     </div>
   </header>
   <div id="notice" class="zf-notice" hidden></div>
   <div id="filter-bar"></div>
+  <div id="batch-bar"></div>
   <section id="cards" class="zf-cards"></section>
-  <section class="zf-panel">
-    <h2>追更记录</h2>
-    <ul id="timeline" class="zf-timeline"></ul>
+  <section class="zf-panel" id="records-panel">
+    <div class="zf-panel-head">
+      <h2>追更记录</h2>
+      <span id="records-scope" class="zf-hint"></span>
+    </div>
+    <div id="timeline"></div>
   </section>
   <div id="modal" class="zf-modal" hidden>
     <div class="zf-modal-box">
-      <div class="zf-modal-head"><h2 id="modal-title"></h2><button id="modal-close" class="zf-btn">关闭</button></div>
+      <div class="zf-modal-head"><h2 id="modal-title"></h2><button id="modal-close" class="zf-btn" aria-label="关闭">✕</button></div>
       <div id="modal-body"></div>
     </div>
   </div>

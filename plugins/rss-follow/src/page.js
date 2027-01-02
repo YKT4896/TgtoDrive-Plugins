@@ -38,15 +38,25 @@ function storageText(s) {
   const where = st.folder_path || "TTD 默认目录";
   return `存放：${label} · ${where}${st.scope === "sub" ? "（单独设置）" : "（全局默认）"}`;
 }
+function badgeClass(s, p) {
+  if (s.archived) return "zf-badge-archived";
+  if (s.finished) return "zf-badge-ok";
+  if (!s.enabled) return "zf-badge-paused";
+  if (p.gaps && p.gaps.length) return "zf-badge-gap";
+  return "";
+}
 function render(data) {
   DATA = data;
   const st = data.stats || {};
   $("#summary").textContent =
-    `共 ${st.total || 0} 部 · 追更中 ${st.active || 0} 部 · 缺集 ${st.gaps || 0} · 已完结 ${st.finished || 0}` +
-    `｜上次检查：${fmtTime(data.last_check)}${data.last_result ? "（" + data.last_result + "）" : ""}`;
+    `上次检查：${fmtTime(data.last_check)}${data.last_result ? "（" + data.last_result + "）" : ""}`;
+  $("#hero-stats").innerHTML =
+    `<span>共 ${st.total || 0} 部</span><span>追更中 ${st.active || 0}</span>` +
+    `<span>缺集 ${st.gaps || 0}</span><span>已完结 ${st.finished || 0}</span>`;
   const cards = $("#cards");
   const filter = DATA._subFilter || "all";
   const kw = (DATA._subKw || "").trim();
+  const now = Date.now() / 1000;
   const visible = (data.subscriptions || []).filter((s) => {
     if (kw && !s.title.includes(kw)) return false;
     if (filter === "archived") return !!s.archived;
@@ -55,71 +65,184 @@ function render(data) {
     if (filter === "gaps") return (s.progress || {}).gaps && s.progress.gaps.length;
     if (filter === "finished") return !!s.finished;
     if (filter === "paused") return !s.enabled && !s.finished;
+    if (filter === "stale") return s.enabled && !s.finished && s.last_check && now - s.last_check > 7 * 86400;
     return true;
   });
   const bar = $("#filter-bar");
   if (bar) {
-    bar.innerHTML = [["all", "全部"], ["active", "更新中"], ["gaps", "缺集"],
-      ["finished", "已完结"], ["paused", "已暂停"], ["archived", "已归档"]]
+    const searching = !!DATA._searchOpen || !!kw;
+    bar.innerHTML = [["all", "全部"], ["active", "追更中"], ["gaps", "缺集"],
+      ["finished", "已完结"], ["paused", "已暂停"], ["stale", "7天没进展"], ["archived", "已归档"]]
       .map(([k, label]) => `<button class="zf-btn ${filter === k ? "zf-primary" : ""}" data-filter="${k}">${label}</button>`).join("")
-      + `<input id="sub-search" class="zf-big-input" placeholder="搜我追的番" value="${esc(kw)}">`;
+      + (searching
+        ? `<input id="sub-search" placeholder="搜我追的番" value="${esc(kw)}"><button class="zf-btn zf-search-toggle" id="sub-search-close" aria-label="关闭搜索">✕</button>`
+        : `<button class="zf-btn zf-search-toggle" id="sub-search-open" aria-label="搜索我追的番">🔍</button>`);
     bar.querySelectorAll("button[data-filter]").forEach((b) => {
-      b.onclick = () => { DATA._subFilter = b.dataset.filter; render(DATA); };
+      b.onclick = () => { DATA._subFilter = b.dataset.filter; DATA._batch = {}; render(DATA); };
     });
+    const open = bar.querySelector("#sub-search-open");
+    if (open) open.onclick = () => { DATA._searchOpen = true; render(DATA); const n = $("#sub-search"); if (n) n.focus(); };
+    const close = bar.querySelector("#sub-search-close");
+    if (close) close.onclick = () => { DATA._searchOpen = false; DATA._subKw = ""; render(DATA); };
     const si = bar.querySelector("#sub-search");
-    si.oninput = () => { DATA._subKw = si.value; const pos = si.selectionStart; render(DATA);
+    if (si) si.oninput = () => { DATA._subKw = si.value; const pos = si.selectionStart; render(DATA);
       const n = $("#sub-search"); n.focus(); n.setSelectionRange(pos, pos); };
   }
+  const batch = DATA._batch || {};
+  const batchBar = $("#batch-bar");
+  if (batchBar) {
+    if (filter === "finished" && visible.length) {
+      const n = Object.keys(batch).filter((k) => batch[k]).length;
+      batchBar.innerHTML = `<span class="zf-hint">勾选已完结的番可以批量取消订阅（网盘文件保留）</span>
+        <button class="zf-btn" id="batch-all">全选</button>
+        <button class="zf-btn" id="batch-go" ${n ? "" : "disabled"}>批量取消（${n}）</button>`;
+      batchBar.querySelector("#batch-all").onclick = () => {
+        DATA._batch = {}; visible.forEach((s) => (DATA._batch[s.id] = true)); render(DATA); };
+      batchBar.querySelector("#batch-go").onclick = async () => {
+        const ids = Object.keys(batch).filter((k) => batch[k]);
+        if (DATA._batchConfirm !== ids.join(",")) {
+          DATA._batchConfirm = ids.join(",");
+          notice(`再点一次「批量取消」确认取消这 ${ids.length} 部，网盘里的文件不会删。`);
+          return;
+        }
+        DATA._batchConfirm = ""; DATA._batch = {};
+        try {
+          let d = DATA;
+          for (const id of ids) d = await call("delete_sub", {id});
+          render(d); notice(`已批量取消 ${ids.length} 部，网盘文件没动`);
+        } catch (e) { notice("批量取消失败：" + (e.message || e)); }
+      };
+    } else batchBar.innerHTML = "";
+  }
   if (!data.subscriptions || !data.subscriptions.length) {
-    cards.innerHTML = `<div class="zf-empty">还没有追的番。<br>点下面大按钮，输入番名搜一下，点中就能追。<br><button class="zf-btn zf-primary zf-big" id="empty-add">＋ 添加番剧</button></div>`;
+    cards.innerHTML = `<div class="zf-empty">还没有追的番。<br>点下面大按钮，输入番名搜一下，点中就能追。<br><button class="zf-btn zf-primary zf-big" id="empty-add">＋ 添加订阅</button></div>`;
     const ea = cards.querySelector("#empty-add"); if (ea) ea.onclick = openAdd;
   } else if (!visible.length) {
     cards.innerHTML = `<div class="zf-empty">这个分类里还没有番。</div>`;
   } else {
     cards.innerHTML = visible.map((s) => {
       const p = s.progress || {};
-      const pct = p.total ? Math.round(((p.owned || []).length / p.total) * 100) : (p.latest ? 60 : 0);
-      const gapTag = p.gaps && p.gaps.length
-        ? `<span class="zf-tag zf-tag-gap">缺第 ${p.gaps.slice(0, 8).join("、")}${p.gaps.length > 8 ? "…" : ""} 集</span>` : "";
-      const nextTag = s.next_ep_text ? `<span class="zf-tag">下一集 ${esc(s.next_ep_text)}</span>` : "";
-      return `<article class="zf-card">
-        <div class="zf-card-top">
+      const owned = (p.owned || []).length;
+      const pct = p.total ? Math.round((owned / p.total) * 100) : (p.latest ? 60 : 0);
+      const gapText = p.gaps && p.gaps.length
+        ? `缺第 ${p.gaps.slice(0, 6).join("、")}${p.gaps.length > 6 ? "…" : ""} 集` : "";
+      return `<article class="zf-card" data-card="${s.id}">
+        ${filter === "finished" ? `<input type="checkbox" class="zf-card-check" data-batch="${s.id}" ${batch[s.id] ? "checked" : ""} aria-label="勾选批量取消">` : ""}
+        <button type="button" class="zf-card-poster" data-poster="${s.id}" title="点海报看这部的追更记录">
           ${posterHtml(s.poster, s.title, "zf-poster")}
-          <div>
-            <h3>${esc(s.title)}</h3>
-            <div class="zf-tags">
-              <span class="zf-tag ${s.archived ? "zf-st-archived" : s.finished ? "zf-tag-ok" : !s.enabled ? "zf-st-paused" : (p.gaps && p.gaps.length) ? "zf-tag-gap" : "zf-st-active"}">${esc(s.status)}</span>
-              <span class="zf-tag">第 ${s.season} 季</span>
-              <span class="zf-tag">已收 ${(p.owned || []).length}${p.total ? " / " + p.total : ""} 集</span>
-              ${gapTag}${nextTag}
-            </div>
+          <span class="zf-badge ${badgeClass(s, p)}">${esc(s.status)}</span>
+        </button>
+        <div class="zf-card-body">
+          <h3>${esc(s.title)}</h3>
+          <div class="zf-line">S${String(s.season || 1).padStart(2, "0")} · 已收 <b>${owned}${p.total ? " / " + p.total : ""}</b> 集${p.latest ? " · 最新第 " + p.latest + " 集" : ""}</div>
+          <div class="zf-progress"><i style="width:${pct}%"></i></div>
+          ${gapText ? `<div class="zf-line" style="color:#b91c1c;font-weight:700">${gapText}</div>` : ""}
+          ${s.next_ep_text ? `<div class="zf-line">下一集 ${esc(s.next_ep_text)}</div>` : ""}
+          <div class="zf-storage">${esc(storageText(s))}</div>
+          ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
+          <div class="zf-card-btns">
+            <button class="zf-btn" data-act="check" data-id="${s.id}">立即检查</button>
+            <button class="zf-btn" data-act="edit" data-id="${s.id}">编辑</button>
+            <button class="zf-btn" data-menu="${s.id}" aria-label="更多操作">···</button>
           </div>
-        </div>
-        <div class="zf-progress"><i style="width:${pct}%"></i></div>
-        <div class="zf-storage">${esc(storageText(s))}</div>
-        ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
-        <div class="zf-card-btns">
-          <button class="zf-btn" data-act="check" data-id="${s.id}">检查这部</button>
-          <button class="zf-btn" data-act="edit" data-id="${s.id}">编辑/存放</button>
-          <button class="zf-btn" data-act="toggle" data-id="${s.id}">${s.enabled ? "暂停" : "继续追"}</button>
-          <button class="zf-btn" data-act="archive" data-id="${s.id}">${s.archived ? "取消归档" : "归档"}</button>
-          <button class="zf-btn" data-act="delete" data-id="${s.id}">删除</button>
         </div>
       </article>`;
     }).join("");
   }
+  cards.querySelectorAll("button[data-act]").forEach((b) => {
+    b.onclick = () => cardAction(b.dataset.act, b.dataset.id);
+  });
+  cards.querySelectorAll("button[data-poster]").forEach((b) => {
+    b.onclick = () => {
+      DATA._recScope = b.dataset.poster;
+      render(DATA);
+      const panel = $("#records-panel");
+      if (panel) panel.scrollIntoView({behavior: "smooth", block: "start"});
+    };
+  });
+  cards.querySelectorAll("input[data-batch]").forEach((c) => {
+    c.onclick = (ev) => ev.stopPropagation();
+    c.onchange = () => { DATA._batch = DATA._batch || {}; DATA._batch[c.dataset.batch] = c.checked; render(DATA); };
+  });
+  cards.querySelectorAll("button[data-menu]").forEach((b) => {
+    b.onclick = () => {
+      const card = b.closest(".zf-card");
+      const old = card.querySelector(".zf-menu");
+      root.querySelectorAll(".zf-menu").forEach((m) => m.remove());
+      if (old) return;
+      const sub = (DATA.subscriptions || []).find((s) => s.id === b.dataset.menu);
+      const menu = document.createElement("div");
+      menu.className = "zf-menu";
+      menu.innerHTML = `
+        <button data-m="records">看追更记录</button>
+        <button data-m="toggle">${sub.enabled ? "暂停追更" : "继续追更"}</button>
+        <button data-m="archive">${sub.archived ? "取消归档" : "归档"}</button>
+        <button data-m="delete">${pendingDelete === sub.id ? "再点一次确认取消" : "取消订阅"}</button>`;
+      card.appendChild(menu);
+      menu.querySelectorAll("button[data-m]").forEach((mb) => {
+        mb.onclick = () => {
+          menu.remove();
+          if (mb.dataset.m === "records") {
+            DATA._recScope = sub.id; render(DATA);
+            const panel = $("#records-panel");
+            if (panel) panel.scrollIntoView({behavior: "smooth", block: "start"});
+          } else cardAction(mb.dataset.m, sub.id);
+        };
+      });
+    };
+  });
+  renderRecords(data);
+}
+function renderRecords(data) {
   const tlFilter = DATA._tlFilter || "all";
-  const rows = (data.timeline || []).filter((e) =>
-    tlFilter === "all" || (tlFilter === "transfer" ? e.kind === "transfer" : e.kind === "error"));
+  const scope = DATA._recScope || "";
+  const scopeSub = scope ? (data.subscriptions || []).find((s) => s.id === scope) : null;
+  const scopeEl = $("#records-scope");
+  if (scopeEl) scopeEl.innerHTML = scopeSub
+    ? `只看《${esc(scopeSub.title)}》 <button class="zf-btn" id="rec-clear" style="min-height:36px;padding:5px 12px">看全部</button>` : "";
+  const clear = $("#rec-clear");
+  if (clear) clear.onclick = () => { DATA._recScope = ""; render(DATA); };
+  let rows = (data.timeline || []).filter((e) => !scope || e.sub_id === scope);
+  rows = rows.filter((e) =>
+    tlFilter === "all" || (tlFilter === "transfer" ? e.kind === "transfer" : e.kind !== "transfer"));
+  const groups = [];
+  const byKey = {};
+  rows.forEach((e) => {
+    const day = new Date(e.ts * 1000).toLocaleDateString("zh-CN");
+    const sub = (data.subscriptions || []).find((s) => s.id === e.sub_id);
+    const title = sub ? sub.title : "全部订阅";
+    const key = title + "|" + day;
+    if (!byKey[key]) { byKey[key] = {title, day, items: []}; groups.push(byKey[key]); }
+    byKey[key].items.push(e);
+  });
+  const expanded = DATA._recOpen || {};
   $("#timeline").innerHTML =
-    `<li class="zf-row">${[["all", "全部"], ["transfer", "只看转存"], ["error", "只看出错"]]
-      .map(([k, label]) => `<button class="zf-btn ${tlFilter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}</li>`
-    + (rows.map((e) => `<li><time>${fmtTime(e.ts)}</time>${esc(e.text)}</li>`).join("") || "<li>暂无记录</li>");
+    `<div class="zf-tl-filters">${[["all", "全部"], ["transfer", "已转存"], ["attention", "需关注"]]
+      .map(([k, label]) => `<button class="zf-btn ${tlFilter === k ? "zf-primary" : ""}" data-tl="${k}">${label}</button>`).join("")}</div>`
+    + (groups.map((g, gi) => {
+        const transfers = g.items.filter((e) => e.kind === "transfer").length;
+        const errors = g.items.filter((e) => e.kind === "error").length;
+        const sum = [transfers ? `转存 ${transfers} 条` : "", errors ? `出错 ${errors} 条` : "",
+          !transfers && !errors ? "无新集" : ""].filter(Boolean).join(" · ");
+        const open = expanded[gi] !== false && gi === 0 ? true : !!expanded[gi];
+        return `<div class="zf-rec">
+          <div class="zf-rec-head" data-rec="${gi}"><b>${esc(g.title)}</b><time>${esc(g.day)}</time>
+            <span class="zf-rec-sum">${esc(sum)}</span><span>${open ? "▾" : "▸"}</span></div>
+          ${open ? `<div class="zf-rec-body">${g.items.map((e) =>
+            `<div><time>${fmtTime(e.ts)}</time>${esc(e.text)}</div>`).join("")}</div>` : ""}
+        </div>`;
+      }).join("") || `<div class="zf-rec">暂无记录</div>`);
   root.querySelectorAll("button[data-tl]").forEach((b) => {
     b.onclick = () => { DATA._tlFilter = b.dataset.tl; render(DATA); };
   });
-  cards.querySelectorAll("button[data-act]").forEach((b) => {
-    b.onclick = () => cardAction(b.dataset.act, b.dataset.id);
+  root.querySelectorAll("[data-rec]").forEach((h) => {
+    h.onclick = () => {
+      DATA._recOpen = DATA._recOpen || {};
+      const gi = h.dataset.rec;
+      const cur = DATA._recOpen[gi] !== false && gi === "0" ? true : !!DATA._recOpen[gi];
+      DATA._recOpen[gi] = !cur;
+      render(DATA);
+    };
   });
 }
 async function refresh() {
@@ -143,14 +266,22 @@ function openModal(title, html) {
   $("#modal-title").textContent = title;
   $("#modal-body").innerHTML = html;
   $("#modal").hidden = false;
+  document.body.style.overflow = "hidden";
 }
-function closeModal() { $("#modal").hidden = true; }
+function closeModal() { $("#modal").hidden = true; document.body.style.overflow = ""; }
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#modal").hidden) closeModal();
+  if (e.key === "Escape" && DATA && DATA._searchOpen) { DATA._searchOpen = false; DATA._subKw = ""; render(DATA); }
+});
+$("#modal").addEventListener("click", (e) => { if (e.target === $("#modal")) closeModal(); });
 $("#modal-close").onclick = closeModal;
 
 function storageFields(prefix, storage) {
   const st = storage || {};
   return `<div class="zf-field"><label>存放网盘</label>
-    <select id="${prefix}-provider">
+    <div class="zf-chips" id="${prefix}-provider-chips">${[["", "跟随全局默认"], ["115", "115"], ["guangya", "光鸭"], ["123", "123"]]
+      .map(([v, t]) => `<button type="button" class="zf-chip ${(st.provider || "") === v ? "zf-on" : ""}" data-v="${v}">${t}</button>`).join("")}</div>
+    <select id="${prefix}-provider" hidden>
       <option value="">跟随全局默认</option>
       <option value="115" ${st.provider === "115" ? "selected" : ""}>115</option>
       <option value="guangya" ${st.provider === "guangya" ? "selected" : ""}>光鸭</option>
@@ -167,6 +298,13 @@ function storageFields(prefix, storage) {
   </div>`;
 }
 function bindStoragePicker(prefix) {
+  const chips = byId(prefix + "-provider-chips");
+  if (chips) chips.querySelectorAll("button[data-v]").forEach((b) => {
+    b.onclick = () => {
+      byId(prefix + "-provider").value = b.dataset.v;
+      chips.querySelectorAll(".zf-chip").forEach((c) => c.classList.toggle("zf-on", c === b));
+    };
+  });
   const pick = byId(prefix + "-pick");
   const clear = byId(prefix + "-clear");
   if (clear) clear.onclick = () => {
@@ -236,7 +374,9 @@ function subForm(sub) {
       <input id="f-owned" value="${esc((s.owned_eps || []).join(","))}" placeholder="例如：1,2,3">
       <p class="zf-hint">填了就不会重复下载这些集，只补缺的。</p></div>
     <div class="zf-field"><label>这部番怎么挑资源</label>
-      <select id="f-pick-mode">
+      <div class="zf-seg" id="f-pick-seg">${[["", "跟随全局选择"], ["best", "只选最好的一个"], ["all", "全部都要"]]
+        .map(([v, t]) => `<button type="button" data-v="${v}" class="${(((s.pick || {}).pick_mode) || "") === v ? "zf-on" : ""}">${t}</button>`).join("")}</div>
+      <select id="f-pick-mode" hidden>
         <option value="">跟随全局选择</option>
         <option value="best" ${(s.pick || {}).pick_mode === "best" ? "selected" : ""}>只选最好的一个</option>
         <option value="all" ${(s.pick || {}).pick_mode === "all" ? "selected" : ""}>全部都要</option>
@@ -390,6 +530,13 @@ function openAdd() {
 function openEdit(sub) {
   openModal("编辑《" + sub.title + "》", subForm(sub));
   bindStoragePicker("f");
+  const seg = $("#f-pick-seg");
+  if (seg) seg.querySelectorAll("button[data-v]").forEach((b) => {
+    b.onclick = () => {
+      $("#f-pick-mode").value = b.dataset.v;
+      seg.querySelectorAll("button").forEach((c) => c.classList.toggle("zf-on", c === b));
+    };
+  });
   $("#f-save").onclick = async () => {
     try { render(await call("edit_sub", {id: sub.id, ...readSubForm()})); closeModal(); notice("已保存"); }
     catch (e) { notice("保存失败：" + (e.message || e)); }
@@ -616,13 +763,39 @@ function openRss() {
     } catch (e) { notice("导入失败：" + (e.message || e)); }
   };
 }
-$("#btn-rss").onclick = openRss;
-$("#btn-sites").onclick = openSites;
+function openSettings() {
+  const sites = ((DATA && DATA.sites) || []).filter((x) => x.enabled).length;
+  openModal("设置", `
+    <div class="zf-group"><h3>资源站（主来源）</h3>
+      <p class="zf-hint">找新集先搜这些站，已启用 ${sites} 个。只填网址，一行一个批量添加。</p>
+      <button class="zf-btn zf-primary" id="set-sites">管理资源站</button></div>
+    <div class="zf-group"><h3>全局选择</h3>
+      <p class="zf-hint">所有番都按这个挑：${esc(globalPickSummary())}</p>
+      <button class="zf-btn zf-primary" id="set-pick">改全局选择</button></div>
+    <div class="zf-group"><h3>存放设置</h3>
+      <p class="zf-hint">新集默认存到：${esc(globalStorageSummary())}</p>
+      <button class="zf-btn zf-primary" id="set-storage">改存放目录</button></div>
+    <div class="zf-group"><h3>盯网址转存（备用）</h3>
+      <p class="zf-hint">单独盯一个网址，有新内容自动转存。资源站查不到时才用 RSS 备用。</p>
+      <button class="zf-btn" id="set-rss">管理备用网址</button></div>
+    <div class="zf-group"><h3>放送日历</h3>
+      <p class="zf-hint">你追的番按更新日排好。</p>
+      <button class="zf-btn" id="set-calendar">看放送日历</button></div>`);
+  $("#set-sites").onclick = openSites;
+  $("#set-pick").onclick = openGlobalPick;
+  $("#set-storage").onclick = openStorage;
+  $("#set-rss").onclick = openRss;
+  $("#set-calendar").onclick = openCalendar;
+}
+$("#btn-settings").onclick = openSettings;
 $("#btn-add").onclick = openAdd;
-$("#btn-storage").onclick = openStorage;
+$("#btn-records").onclick = () => {
+  const panel = $("#records-panel");
+  if (panel) panel.scrollIntoView({behavior: "smooth", block: "start"});
+};
 $("#btn-check").onclick = async () => {
-  notice("正在检查全部订阅…");
-  try { render(await call("check_now")); notice("检查完成"); }
+  notice("正在检查全部订阅…结果看下面追更记录。");
+  try { render(await call("check_now")); notice("检查完成，结果在追更记录里。"); }
   catch (e) { notice("检查失败：" + (e.message || e)); }
 };
 refresh();
@@ -657,7 +830,9 @@ function openGlobalPick() {
       <input id="gp-ban" value="${esc(g.exclude_words || "")}" placeholder="例如：生肉, 预告"></div>
     <div class="zf-field"><label><input type="checkbox" id="gp-collection" style="width:auto"
       ${g.allow_collection ? "checked" : ""}> 要合集（默认不要，只追单集）</label></div>
-    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="gp-save">保存，所有番都按这个挑</button></div>`);
+    <div class="zf-savebar" id="gp-savebar" hidden><span>有改动，还没保存</span>
+      <button class="zf-btn" id="gp-undo">撤销</button>
+      <button class="zf-btn zf-primary" id="gp-save">保存</button></div>`);
   const presets = {
     daily: {quality: "1080", subtitle: "sc", codec: "h265", mode: "best"},
     quality: {quality: "auto", subtitle: "sc", codec: "any", mode: "best"},
@@ -671,6 +846,18 @@ function openGlobalPick() {
       notice("已套用预设，点保存生效。");
     };
   });
+  const gpSnapshot = () => ["gp-quality", "gp-subtitle", "gp-codec", "gp-mode", "gp-groups",
+    "gp-exclude", "gp-must", "gp-ban"].map((id) => $("#" + id).value).join("|")
+    + "|" + $("#gp-collection").checked;
+  const gpInitial = gpSnapshot();
+  const gpWatch = () => { $("#gp-savebar").hidden = gpSnapshot() === gpInitial; };
+  ["gp-quality", "gp-subtitle", "gp-codec", "gp-mode", "gp-groups", "gp-exclude", "gp-must", "gp-ban", "gp-collection"]
+    .forEach((id) => { $("#" + id).addEventListener("input", gpWatch); $("#" + id).addEventListener("change", gpWatch); });
+  root.querySelectorAll("button[data-preset]").forEach((b) => {
+    const prev = b.onclick;
+    b.onclick = () => { prev(); gpWatch(); };
+  });
+  $("#gp-undo").onclick = () => openGlobalPick();
   $("#gp-save").onclick = async () => {
     try {
       render(await call("global_pick", {save: true,
@@ -683,7 +870,6 @@ function openGlobalPick() {
     } catch (e) { notice("保存失败：" + (e.message || e)); }
   };
 }
-$("#btn-pick").onclick = openGlobalPick;
 
 function openCalendar() {
   const cal = (DATA && DATA.calendar) || {};
@@ -694,4 +880,3 @@ function openCalendar() {
       return list.length ? `<h3>${names[d]}</h3><ul class="zf-timeline">${list.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : "";
     }).join("") || "<p>还没有追更中的番。</p>");
 }
-$("#btn-calendar").onclick = openCalendar;

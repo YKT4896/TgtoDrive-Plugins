@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.3.6 —— TgtoDrive 插件。
+"""自动追番 0.4.0 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.3.6"
+VERSION = "0.4.0"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -1661,7 +1661,7 @@ def dashboard(state, params):
         "global_pick_set": bool(state.get("global_pick")),
         "global_storage_set": bool((state.get("global_storage") or {}).get("folder_id")
                                    or (state.get("global_storage") or {}).get("folder_path")),
-        "timeline": state.get("timeline", [])[:50],
+        "timeline": state.get("timeline", [])[:100],
         "pending_jobs": [j for j in state.get("jobs", []) if j["status"] == "pending"],
         "last_check": state.get("last_check", 0),
         "last_result": state.get("last_result", ""),
