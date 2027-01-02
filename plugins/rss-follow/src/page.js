@@ -1,13 +1,16 @@
 "use strict";
-const $ = (s) => document.querySelector(s);
+const root = TTD.root;
+const $ = (s) => root.querySelector(s);
+const byId = (id) => root.querySelector("#" + id);
 let DATA = null;
+let pendingDelete = "";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 async function call(action, payload) {
-  const btns = document.querySelectorAll("button");
+  const btns = root.querySelectorAll("button");
   btns.forEach((b) => (b.disabled = true));
   try {
-    return await TTD.action(action, payload || {});
+    return await TTD.call(action, payload || {});
   } finally {
     btns.forEach((b) => (b.disabled = false));
   }
@@ -84,7 +87,8 @@ async function cardAction(act, id) {
     if (act === "check") { notice("正在检查《" + sub.title + "》…"); render(await call("check_one", {id})); notice("检查完成"); }
     if (act === "toggle") render(await call("toggle_sub", {id}));
     if (act === "delete") {
-      if (confirm(`取消订阅《${sub.title}》？网盘里的文件不会删。`)) render(await call("delete_sub", {id}));
+      if (pendingDelete === id) { pendingDelete = ""; render(await call("delete_sub", {id})); notice("已取消订阅，网盘文件没动"); }
+      else { pendingDelete = id; notice(`再点一次「删除」确认取消订阅《${sub.title}》，网盘里的文件不会删。`); }
     }
     if (act === "edit") openEdit(sub);
   } catch (e) { notice("操作失败：" + (e.message || e)); }
@@ -117,16 +121,16 @@ function storageFields(prefix, storage) {
   </div>`;
 }
 function bindStoragePicker(prefix) {
-  const pick = document.getElementById(prefix + "-pick");
-  const clear = document.getElementById(prefix + "-clear");
+  const pick = byId(prefix + "-pick");
+  const clear = byId(prefix + "-clear");
   if (clear) clear.onclick = () => {
-    document.getElementById(prefix + "-folder-id").value = "";
-    document.getElementById(prefix + "-folder-path").value = "";
+    byId(prefix + "-folder-id").value = "";
+    byId(prefix + "-folder-path").value = "";
   };
   if (!pick) return;
   pick.onclick = async () => {
-    const provider = document.getElementById(prefix + "-provider").value || "115";
-    const box = document.getElementById(prefix + "-browser");
+    const provider = byId(prefix + "-provider").value || "115";
+    const box = byId(prefix + "-browser");
     box.innerHTML = "正在读取目录…";
     let stack = [{id: "0", name: "根目录"}];
     async function show() {
@@ -141,11 +145,11 @@ function bindStoragePicker(prefix) {
           </div>
           <ul class="zf-folder-list">${(res.folders || []).map((f) =>
             `<li data-id="${esc(f.id)}" data-name="${esc(f.name)}">📁 ${esc(f.name)}</li>`).join("") || "<li>没有子文件夹</li>"}</ul>`;
-        const up = document.getElementById(prefix + "-up");
+        const up = byId(prefix + "-up");
         if (up) up.onclick = () => { stack.pop(); show(); };
-        document.getElementById(prefix + "-use").onclick = () => {
-          document.getElementById(prefix + "-folder-id").value = cur.id === "0" ? "" : cur.id;
-          document.getElementById(prefix + "-folder-path").value =
+        byId(prefix + "-use").onclick = () => {
+          byId(prefix + "-folder-id").value = cur.id === "0" ? "" : cur.id;
+          byId(prefix + "-folder-path").value =
             stack.slice(1).map((x) => x.name).join("/") || "/";
           box.innerHTML = "";
           notice("存放目录已选好，保存后生效；只影响之后的新集，不搬旧文件。");
@@ -160,9 +164,9 @@ function bindStoragePicker(prefix) {
 }
 function readStorage(prefix) {
   return {
-    provider: document.getElementById(prefix + "-provider").value,
-    folder_id: document.getElementById(prefix + "-folder-id").value,
-    folder_path: document.getElementById(prefix + "-folder-path").value,
+    provider: byId(prefix + "-provider").value,
+    folder_id: byId(prefix + "-folder-id").value,
+    folder_path: byId(prefix + "-folder-path").value,
   };
 }
 function subForm(sub) {

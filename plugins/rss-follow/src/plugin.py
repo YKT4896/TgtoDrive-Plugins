@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""追番订阅 0.3.1 —— TgtoDrive 插件。
+"""自动追番 0.3.2 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -425,7 +425,7 @@ def retry_delay(attempt):
 
 # ---------------------------------------------------------------- 网络与 TTD 接口
 
-def http_get(url, proxy="", timeout=20):
+def http_get(url, proxy="", timeout=10):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (zhuifan-subscribe)"})
     opener = urllib.request.build_opener()
     if proxy:
@@ -444,7 +444,7 @@ def ttd_base_token(params):
     return base, token
 
 
-def ttd_call(params, path, body=None, timeout=30):
+def ttd_call(params, path, body=None, timeout=10):
     base, token = ttd_base_token(params)
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + path, data=data,
@@ -542,7 +542,7 @@ def submit_transfer(params, title, link, storage):
         raise RuntimeError("TTD 未识别这个资源链接")
     row = rows[0]
     share_url = row.get("share_url") or link
-    payload = {"source": f"plugin:{PLUGIN_ID}:zhuifan"}
+    payload = {"source": f"plugin:{PLUGIN_ID}:rss"}
     if storage.get("folder_id"):
         payload["folder_id"] = str(storage["folder_id"])
         payload["target_folder_id"] = str(storage["folder_id"])
@@ -857,9 +857,12 @@ def search_resources(query, params, context):
             for link in item["links"][:1]:
                 kind = link_kind(link)
                 if kind in ("magnet", "ed2k"):
+                    target = resolve_storage(state, sub, params)["provider"]
+                    if kind == "ed2k" and target == "123":
+                        continue
                     items.append({"title": item["title"][:500], "link_type": "offline",
                                   "link": link, "provider": "offline",
-                                  "target_provider": resolve_storage(state, sub, params)["provider"],
+                                  "target_provider": target,
                                   "resource_type": kind})
                 elif kind.startswith("share"):
                     items.append({"title": item["title"][:500], "url": link, "share_url": link})

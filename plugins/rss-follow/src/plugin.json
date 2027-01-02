@@ -1,1 +1,313 @@
-{"author":"一颗糖","description":"订阅番剧：RSS（蜜柑）与番剧资源站双来源，卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。","entry":"plugin.py","heartbeat":{"cron":"*/5 * * * *"},"id":"mikan-rss","inputs":[{"default":"","help":"从 TTD「实用工具 → OpenAPI」复制。自动转存和选存放目录要用。管理员可读取，请勿分享。","label":"OpenAPI 令牌","name":"token","type":"password"},{"default":true,"help":"关掉后定时只检查不转存，仍可手动点「立即检查」。","label":"自动检查并转存","name":"active","type":"switch"},{"default":"6","label":"自动检查间隔","name":"interval","options":[{"label":"每 1 小时","value":"1"},{"label":"每 3 小时","value":"3"},{"label":"每 6 小时","value":"6"},{"label":"每 12 小时","value":"12"},{"label":"每 24 小时","value":"24"}],"type":"select"},{"default":["115"],"help":"默认只转 115。每部番还能单独选网盘和存放目录。","label":"转存到这些网盘","name":"providers","options":[{"label":"115","value":"115"},{"label":"光鸭","value":"guangya"},{"label":"123","value":"123"}],"type":"multiselect"},{"default":true,"help":"发现中间缺集时自动补。关掉则只追新集。","label":"自动补齐缺集","name":"fill_gaps","type":"switch"},{"default":true,"help":"总集数明确且全部收齐、并过完结缓冲后自动停追。","label":"收齐后自动停追","name":"auto_stop","type":"switch"},{"default":"1080","label":"分辨率偏好","name":"quality","options":[{"label":"最高画质","value":"auto"},{"label":"4K","value":"2160"},{"label":"1080P","value":"1080"},{"label":"720P","value":"720"},{"label":"不限","value":"any"}],"type":"select"},{"default":"sc","label":"字幕偏好","name":"subtitle","options":[{"label":"简体优先","value":"sc"},{"label":"繁体优先","value":"tc"},{"label":"简繁都行","value":"both"},{"label":"不限","value":"any"}],"type":"select"},{"default":"","help":"多个用逗号分隔，按顺序优先。留空不限。","label":"优先字幕组","name":"groups","type":"text"},{"default":"合集","help":"标题含这些词的资源跳过，逗号分隔。","label":"排除关键词","name":"exclude","type":"text"},{"default":"","help":"选填。每行一个 RSS/Atom 地址，作为番剧资源站的补充来源。","label":"附加 RSS 地址","name":"feeds","type":"textarea"},{"default":"","help":"留空走 TTD 全局代理。手动填 http://主机:端口。","label":"订阅代理（通常留空）","name":"proxy","type":"text"},{"default":"","help":"改过 TTD 内部端口时才填。","label":"TTD 内部端口（通常留空）","name":"api_port","placeholder":"12366","type":"text"}],"media_sources":[{"id":"rss","label":"追番订阅 RSS","search":true}],"name":"追番订阅","schema_version":1,"sidebar":{"actions":["dashboard","add_sub","edit_sub","delete_sub","toggle_sub","search_anime","check_now","check_one","timeline","storage_providers","storage_browse","storage_set_global","storage_verify","retry_failed","settings_view"],"icon":"📺","image_origins":["https://mikanani.me","https://lain.bgm.tv"],"label":"追番订阅","page_css":"page.css","page_html":"page.html","page_js":"page.js"},"timeout":280,"ui":{"components":[{"children":[{"children":[{"text":"先填 OpenAPI 令牌，再到侧栏「追番订阅」里添加番剧、选存放目录。全局默认目录在侧栏的「存放设置」里点选，不用手填。","type":"text"},{"name":"token","type":"field"},{"children":[{"name":"active","type":"field"},{"name":"fill_gaps","type":"field"},{"name":"auto_stop","type":"field"},{"name":"interval","type":"field"}],"columns":2,"type":"grid"},{"name":"providers","type":"field"}],"label":"基础设置","type":"group"},{"children":[{"children":[{"name":"quality","type":"field"},{"name":"subtitle","type":"field"},{"name":"groups","type":"field"},{"name":"exclude","type":"field"}],"columns":2,"type":"grid"}],"label":"追番偏好","type":"group"},{"children":[{"name":"feeds","type":"field"},{"name":"proxy","type":"field"},{"name":"api_port","type":"field"}],"label":"高级设置","type":"group"}],"type":"tabs"}],"width":"wide"},"version":"0.3.1"}
+{
+  "author": "一颗糖",
+  "description": "订阅番剧：RSS（蜜柑）与番剧资源站双来源，卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
+  "entry": "plugin.py",
+  "heartbeat": {
+    "cron": "*/5 * * * *"
+  },
+  "id": "mikan-rss",
+  "inputs": [
+    {
+      "default": "",
+      "help": "从 TTD「实用工具 → OpenAPI」复制。自动转存和选存放目录要用。管理员可读取，请勿分享。",
+      "label": "OpenAPI 令牌",
+      "name": "token",
+      "type": "password"
+    },
+    {
+      "default": true,
+      "help": "关掉后定时只检查不转存，仍可手动点「立即检查」。",
+      "label": "自动检查并转存",
+      "name": "active",
+      "type": "switch"
+    },
+    {
+      "default": "6",
+      "label": "自动检查间隔",
+      "name": "interval",
+      "options": [
+        {
+          "label": "每 1 小时",
+          "value": "1"
+        },
+        {
+          "label": "每 3 小时",
+          "value": "3"
+        },
+        {
+          "label": "每 6 小时",
+          "value": "6"
+        },
+        {
+          "label": "每 12 小时",
+          "value": "12"
+        },
+        {
+          "label": "每 24 小时",
+          "value": "24"
+        }
+      ],
+      "type": "select"
+    },
+    {
+      "default": [
+        "115"
+      ],
+      "help": "默认只转 115。每部番还能单独选网盘和存放目录。",
+      "label": "转存到这些网盘",
+      "name": "providers",
+      "options": [
+        {
+          "label": "115",
+          "value": "115"
+        },
+        {
+          "label": "光鸭",
+          "value": "guangya"
+        },
+        {
+          "label": "123",
+          "value": "123"
+        }
+      ],
+      "type": "multiselect"
+    },
+    {
+      "default": true,
+      "help": "发现中间缺集时自动补。关掉则只追新集。",
+      "label": "自动补齐缺集",
+      "name": "fill_gaps",
+      "type": "switch"
+    },
+    {
+      "default": true,
+      "help": "总集数明确且全部收齐、并过完结缓冲后自动停追。",
+      "label": "收齐后自动停追",
+      "name": "auto_stop",
+      "type": "switch"
+    },
+    {
+      "default": "1080",
+      "label": "分辨率偏好",
+      "name": "quality",
+      "options": [
+        {
+          "label": "最高画质",
+          "value": "auto"
+        },
+        {
+          "label": "4K",
+          "value": "2160"
+        },
+        {
+          "label": "1080P",
+          "value": "1080"
+        },
+        {
+          "label": "720P",
+          "value": "720"
+        },
+        {
+          "label": "不限",
+          "value": "any"
+        }
+      ],
+      "type": "select"
+    },
+    {
+      "default": "sc",
+      "label": "字幕偏好",
+      "name": "subtitle",
+      "options": [
+        {
+          "label": "简体优先",
+          "value": "sc"
+        },
+        {
+          "label": "繁体优先",
+          "value": "tc"
+        },
+        {
+          "label": "简繁都行",
+          "value": "both"
+        },
+        {
+          "label": "不限",
+          "value": "any"
+        }
+      ],
+      "type": "select"
+    },
+    {
+      "default": "",
+      "help": "多个用逗号分隔，按顺序优先。留空不限。",
+      "label": "优先字幕组",
+      "name": "groups",
+      "type": "text"
+    },
+    {
+      "default": "合集",
+      "help": "标题含这些词的资源跳过，逗号分隔。",
+      "label": "排除关键词",
+      "name": "exclude",
+      "type": "text"
+    },
+    {
+      "default": "",
+      "help": "选填。每行一个 RSS/Atom 地址，作为番剧资源站的补充来源。",
+      "label": "附加 RSS 地址",
+      "name": "feeds",
+      "type": "textarea"
+    },
+    {
+      "default": "",
+      "help": "留空走 TTD 全局代理。手动填 http://主机:端口。",
+      "label": "订阅代理（通常留空）",
+      "name": "proxy",
+      "type": "text"
+    },
+    {
+      "default": "",
+      "help": "改过 TTD 内部端口时才填。",
+      "label": "TTD 内部端口（通常留空）",
+      "name": "api_port",
+      "placeholder": "12366",
+      "type": "text"
+    }
+  ],
+  "media_sources": [
+    {
+      "id": "rss",
+      "label": "自动追番 RSS",
+      "search": true
+    }
+  ],
+  "name": "自动追番",
+  "schema_version": 1,
+  "sidebar": {
+    "actions": [
+      "dashboard",
+      "add_sub",
+      "edit_sub",
+      "delete_sub",
+      "toggle_sub",
+      "search_anime",
+      "check_now",
+      "check_one",
+      "timeline",
+      "storage_providers",
+      "storage_browse",
+      "storage_set_global",
+      "storage_verify",
+      "retry_failed",
+      "settings_view"
+    ],
+    "icon": "📺",
+    "image_origins": [
+      "https://mikanani.me",
+      "https://lain.bgm.tv"
+    ],
+    "label": "自动追番",
+    "page_css": "page.css",
+    "page_html": "page.html",
+    "page_js": "page.js"
+  },
+  "timeout": 280,
+  "ui": {
+    "components": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "text": "先填 OpenAPI 令牌，再到侧栏「自动追番」里添加番剧、选存放目录。全局默认目录在侧栏的「存放设置」里点选，不用手填。",
+                "type": "text"
+              },
+              {
+                "name": "token",
+                "type": "field"
+              },
+              {
+                "children": [
+                  {
+                    "name": "active",
+                    "type": "field"
+                  },
+                  {
+                    "name": "fill_gaps",
+                    "type": "field"
+                  },
+                  {
+                    "name": "auto_stop",
+                    "type": "field"
+                  },
+                  {
+                    "name": "interval",
+                    "type": "field"
+                  }
+                ],
+                "columns": 2,
+                "type": "grid"
+              },
+              {
+                "name": "providers",
+                "type": "field"
+              }
+            ],
+            "label": "基础设置",
+            "type": "group"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "name": "quality",
+                    "type": "field"
+                  },
+                  {
+                    "name": "subtitle",
+                    "type": "field"
+                  },
+                  {
+                    "name": "groups",
+                    "type": "field"
+                  },
+                  {
+                    "name": "exclude",
+                    "type": "field"
+                  }
+                ],
+                "columns": 2,
+                "type": "grid"
+              }
+            ],
+            "label": "追番偏好",
+            "type": "group"
+          },
+          {
+            "children": [
+              {
+                "name": "feeds",
+                "type": "field"
+              },
+              {
+                "name": "proxy",
+                "type": "field"
+              },
+              {
+                "name": "api_port",
+                "type": "field"
+              }
+            ],
+            "label": "高级设置",
+            "type": "group"
+          }
+        ],
+        "type": "tabs"
+      }
+    ],
+    "width": "wide"
+  },
+  "version": "0.3.2"
+}
