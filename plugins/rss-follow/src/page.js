@@ -494,11 +494,11 @@ function followGlobalHtml() {
 function openAdd() {
   let selected = null;
   openModal("添加番剧", `
-    <p class="zf-hint">输入番名按顺序搜资源站（蜜柑先查，够好就停）；只搜几个字也行。点「快捷追更」直接按全局默认订阅。</p>
+    <p class="zf-hint">输入番名按顺序搜资源站（蜜柑先查，够好就停）；只搜几个字也行。点「快捷追更」直接按全局默认订阅，可连续加多部，加完自己关窗口。</p>
     <div class="zf-step">第 1 步：输入番名，点搜索</div>
     <div class="zf-row"><input id="s-keyword" class="zf-big-input" placeholder="例如：葬送的芙莉莲"><button class="zf-btn zf-primary zf-big" id="s-go">搜索</button></div>
     <div class="zf-step">第 2 步：点中你要追的那部</div>
-    <div id="s-results"><p class="zf-hint">搜索结果会显示在这里，带海报，点卡片就能选。</p></div>
+    <div id="s-added"></div><div id="s-results"><p class="zf-hint">搜索结果会显示在这里，带海报，点卡片就能选。</p></div>
     <div class="zf-step">第 3 步：确认一下，开始追番</div>
     <div id="s-confirm"><p class="zf-hint">点中第 2 步的卡片后，这里确认。</p>${followGlobalHtml()}</div>
     <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="f-save" disabled>开始追番</button></div>`);
@@ -539,7 +539,7 @@ function openAdd() {
               <span class="zf-result-meta">${r.year ? esc(r.year) + " 年 · " : ""}第 ${r.season || 1} 季 · 已更新到第 ${r.latest_ep} 集</span>
               <span class="zf-result-meta">来源：${esc(r.source || "RSS备用")}${(r.feeds || []).length > 1 ? " · " + r.feeds.length + " 个备用源" : ""}</span>
             </button>
-            <button type="button" class="zf-btn zf-primary zf-quick" data-quick="${i}">快捷追更</button>
+            <button type="button" class="zf-btn ${r.subscribed ? "" : "zf-primary"} zf-quick" data-quick="${i}" ${r.subscribed ? 'disabled data-subscribed="1"' : ""}>${r.subscribed ? "已追更" : "快捷追更"}</button>
           </div>`).join("")}</div>` : "";
       const sugg = (res.suggestions || []).length
         ? `<p>没找到对的？名字可能和登记的不一样，点一个词再搜：${res.suggestions.map((s) =>
@@ -558,6 +558,7 @@ function openAdd() {
       });
       $("#s-results").querySelectorAll("button[data-quick]").forEach((b) => {
         b.onclick = async () => {
+          if (b.dataset.subscribed) return;
           const r = res.results[Number(b.dataset.quick)];
           b.disabled = true; b.textContent = "订阅中…";
           try {
@@ -569,9 +570,18 @@ function openAdd() {
               year: r.year || "", total_eps: r.total_eps || 0, air_weekday: r.air_weekday || 0,
               storage: {}, pick: {},
             }));
-            closeModal();
-            notice("已快捷追更《" + r.title + "》，按全局默认，点「立即检查」开始追。");
-          } catch (e) { b.disabled = false; b.textContent = "快捷追更"; notice("订阅失败：" + (e.message || e)); }
+            // 不关页面：可继续点下一张加入，加完用户自己关
+            r.subscribed = true;
+            b.disabled = true; b.dataset.subscribed = "1"; b.textContent = "已追更";
+            b.classList.remove("zf-primary");
+            const added = $("#s-added");
+            if (added) added.innerHTML = `<p class="zf-hint">已加入《${esc(r.title)}》第 ${r.season || 1} 季，可继续点其他卡片加入，加完点右上角 ✕ 关闭。</p>`;
+            notice("已快捷追更《" + r.title + "》第 " + (r.season || 1) + " 季，可继续添加。");
+          } catch (e) {
+            if (String(e.message || e).includes("已经在订阅")) {
+              r.subscribed = true; b.disabled = true; b.dataset.subscribed = "1"; b.textContent = "已追更";
+            } else { b.disabled = false; b.textContent = "快捷追更"; notice("订阅失败：" + (e.message || e)); }
+          }
         };
       });
       $("#s-results").querySelectorAll("button[data-sugg]").forEach((b) => {

@@ -3565,7 +3565,7 @@ def _poster_cache_put(cache, key, meta):
                       "source": meta.get("source") or "", "ts": _now()}
 
 
-def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episode_hash=""):
+def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episode_hash="", season=1):
     """找海报：蜜柑编号直达优先，单集页识别其次，Bangumi 按名兜底。
 
     海报只走蜜柑/Bangumi，不走其他资料站；图链统一转 https 校验域名；
@@ -3575,7 +3575,9 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
     mikan_id = int(mikan_id or 0)
     if not title and not mikan_id and not episode_hash:
         return {"poster": "", "year": "", "weekday": 0, "mikan_id": 0, "source": ""}
-    key = f"mikan:{mikan_id}" if mikan_id else normalize_title(title)
+    season = int(season or 1)
+    # 缓存按季分开：S1/S2 同名共用缓存会都拿到第一季海报（0.4.10 修）
+    key = f"mikan:{mikan_id}" if mikan_id else f"{normalize_title(title)}#s{season}"
     cached = _poster_cache_get(cache, key)
     if cached is not None:
         return cached
@@ -3592,7 +3594,9 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
             meta = ep
     if not meta.get("poster") and title:
         poster, year, weekday = "", "", 0
-        for kw in search_variants(title)[:2]:
+        _cn = "一二三四五六七八九十"
+        season_title = f"{title} 第{_cn[season-1] if 1 <= season <= 10 else season}季" if season > 1 else title
+        for kw in ([season_title] if season > 1 else []) + search_variants(title)[:2]:
             url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
                    + "?type=2&responseGroup=small&max_results=5")
             try:
@@ -3602,7 +3606,12 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
             best, best_score, best_year, best_wd = "", 0.0, "", 0
             for item in (data.get("list") or []):
                 names = [item.get("name_cn") or "", item.get("name") or ""]
-                score = max(_relevance(title, n) for n in names if n) if any(names) else 0
+                score = max(_relevance(season_title, n) for n in names if n) if any(names) else 0
+                cand_season = _season_from_title(names[0] or names[1], 1) if any(names) else 1
+                if cand_season == season:
+                    score += 0.3  # 同季优先，S2 不拿 S1 图
+                elif season > 1:
+                    score -= 0.5
                 images = item.get("images") or {}
                 img = normalize_poster_url(images.get("large") or images.get("common")
                                            or images.get("medium") or "")
@@ -3688,7 +3697,8 @@ def ensure_posters(state, params, fetcher=None, limit=3):
                 changed += 1
                 continue
         meta = fetch_poster_meta(sub.get("title") or sub.get("keyword"), params,
-                                 fetcher, cache, mikan_id=int(sub.get("mikan_id") or 0))
+                                 fetcher, cache, mikan_id=int(sub.get("mikan_id") or 0),
+                                 season=int(sub.get("season") or 1))
         sub["poster_tried_at"] = _now()
         if meta.get("mikan_id") and not sub.get("mikan_id"):
             sub["mikan_id"] = int(meta["mikan_id"])
@@ -3772,7 +3782,8 @@ def handle_page_action(action, payload, context):
             backfill_mikan_id(sub, params)
         if not normalize_poster_url(sub.get("poster")):
             meta = fetch_poster_meta(sub["title"], params, cache=cache,
-                                     mikan_id=int(sub.get("mikan_id") or 0))
+                                     mikan_id=int(sub.get("mikan_id") or 0),
+                                     season=int(sub.get("season") or 1))
             sub["poster"] = meta.get("poster") or ""
             sub["poster_source"] = meta.get("source") or ""
             if meta.get("mikan_id"):
@@ -3791,6 +3802,10 @@ def handle_page_action(action, payload, context):
                or (sub.get("mikan_id") and int(s.get("mikan_id") or 0) == int(sub["mikan_id"]))
                for s in state["subscriptions"]):
             raise ValueError("这部番已经在订阅了")
+        if int(sub.get("mikan_id") or 0):
+            _mm = fetch_mikan_meta(int(sub["mikan_id"]), params)
+            if _mm.get("poster"):
+                sub["poster"] = _mm["poster"]; sub["poster_source"] = "mikan"
         if not sub["poster"] or not sub.get("mikan_id"):
             if not sub.get("mikan_id"):
                 backfill_mikan_id(sub, params)
@@ -3798,7 +3813,8 @@ def handle_page_action(action, payload, context):
                 meta = fetch_poster_meta(sub["title"], params,
                                          cache=state.setdefault("poster_cache", {}),
                                          mikan_id=int(sub.get("mikan_id") or 0),
-                                         episode_hash=str(payload.get("episode_hash") or ""))
+                                         episode_hash=str(payload.get("episode_hash") or ""),
+                                         season=int(sub.get("season") or 1))
                 sub["poster"] = meta.get("poster") or ""
                 sub["poster_source"] = meta.get("source") or sub.get("poster_source") or ""
                 if meta.get("mikan_id"):
@@ -3887,12 +3903,19 @@ def handle_page_action(action, payload, context):
             if time.time() > poster_deadline:
                 break
             row["poster"] = normalize_poster_url(row.get("poster"))
+            if not int(row.get("mikan_id") or 0) and row.get("episode_hash"):
+                # 每季单集哈希不同：先认出各自蜜柑编号，S2 才能拿 S2 封面
+                ep = fetch_episode_meta(str(row["episode_hash"]), params)
+                if ep.get("mikan_id"):
+                    row["mikan_id"] = int(ep["mikan_id"])
+                if ep.get("poster"):
+                    row["poster"] = ep["poster"]
             if int(row.get("mikan_id") or 0):
                 # 蜜柑正规路子：编号查公开接口补封面/年份/总集数/星期，
-                # 专属 RSS 挂上，编号贯穿到订阅检查
+                # 专属 RSS 挂上，编号贯穿到订阅检查；封面以编号为准覆盖通用图
                 meta = fetch_mikan_meta(int(row["mikan_id"]), params)
                 if meta:
-                    row["poster"] = row["poster"] or meta.get("poster") or ""
+                    row["poster"] = meta.get("poster") or row["poster"] or ""
                     row["year"] = row.get("year") or meta.get("year") or ""
                     row["total_eps"] = meta.get("total_eps") or row.get("total_eps") or 0
                     row["air_weekday"] = meta.get("weekday") or row.get("air_weekday") or 0
@@ -3904,11 +3927,18 @@ def handle_page_action(action, payload, context):
                                          {**params, "_fetch_deadline": poster_deadline},
                                          cache=cache,
                                          mikan_id=int(row.get("mikan_id") or 0),
-                                         episode_hash=str(row.get("episode_hash") or ""))
+                                         episode_hash=str(row.get("episode_hash") or ""),
+                                         season=int(row.get("season") or 1))
                 row["poster"] = meta.get("poster") or ""
                 row["year"] = row.get("year") or meta.get("year") or ""
                 if meta.get("mikan_id"):
                     row["mikan_id"] = int(meta["mikan_id"])
+        for row in detail["results"]:
+            row["subscribed"] = any(
+                (int(row.get("mikan_id") or 0) and int(x.get("mikan_id") or 0) == int(row["mikan_id"]))
+                or (_canonical_title(x.get("title")) == _canonical_title(row.get("title"))
+                    and int(x.get("season") or 1) == int(row.get("season") or 1))
+                for x in state["subscriptions"])
         save_state(state, context)
         return detail
     if action == "site_test":
