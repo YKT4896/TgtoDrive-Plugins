@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.16 —— TgtoDrive 插件。
+"""自动追番 0.4.17 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.16"
+VERSION = "0.4.17"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -1790,8 +1790,8 @@ def search_sites(keyword, state, params, fetcher=None):
     # 重新搜+补图，不把占位字毒化 10 分钟
     if (hit.get("results") and _now() - int(hit.get("ts") or 0) < SEARCH_CACHE_TTL
             and normalize_poster_url((hit["results"][0] or {}).get("poster"))):
-        return (copy.deepcopy(hit["results"]), [], bool(sites),
-                "刚搜过，直接用10分钟内的结果")
+        cached = [r for r in copy.deepcopy(hit["results"]) if not _is_non_anime_row(r)]
+        return (cached, [], bool(sites), "刚搜过，直接用10分钟内的结果")
     deadline = time.time() + 5
     params = {**params, "_fetch_deadline": deadline}
     errors, trail, all_rows = [], [], []
@@ -3712,6 +3712,21 @@ def _row_quality(row):
             clean, row.get("score") or 0, -len(title))
 
 
+_NON_ANIME_RE = re.compile(
+    r"(?i)(?:^|[\[【(（「『\s·・\-])OST(?:$|[\]】)）」』\s·・\-:：])"
+    r"|原声(?:带|集|音乐)?|soundtrack|サウンドトラック"
+    r"|主题歌|片头曲|片尾曲|角色歌|插入歌|音乐专辑|单曲|drama\s*cd|广播剧"
+    r"|(?:^|[\[【\s])OP(?:\s|单曲|主题)|(?:^|[\[【\s])ED(?:\s|单曲|主题)")
+
+
+def _is_non_anime_row(row):
+    """OST/音乐等非番剧卡过滤（0.4.17）：截图第三张「[OST] 葬送の…」
+    无集数无海报占位，这类不是要追的番，不出卡。只看标题与样本
+    的强标记，不误伤正片（正片标题不会带 OST/原声等词）。"""
+    texts = [str(row.get("title") or "")] + [str(x) for x in (row.get("samples") or [])]
+    return any(_NON_ANIME_RE.search(t) for t in texts)
+
+
 def dedupe_search_results(rows):
     """搜索结果去重合并：一部番一张卡（不同季分开）。
 
@@ -3721,6 +3736,8 @@ def dedupe_search_results(rows):
     """
     merged = []
     for row in rows or []:
+        if _is_non_anime_row(row):
+            continue
         row = dict(row)
         row["season"] = _season_from_title(row.get("title"), int(row.get("season") or 1))
         row["title"] = _convert_script(extract_show_name(row.get("title"), row.get("title")), _T2S)
@@ -4096,7 +4113,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
     时间由调用方扣掉）；补到的海报写正缓存，下次秒出。
     """
     cache = state.setdefault("poster_cache", {})
-    head = list(results or [])[:20]  # 所有卡片都要有图（0.4.16），不再只补前6张
+    head = list(results or [])[:20]  # 所有卡片都要有图（0.4.17），不再只补前6张
     if not head:
         return results
     deadline = time.time() + max(0.5, budget)
@@ -4106,7 +4123,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
         row["poster"] = normalize_poster_url(row.get("poster"))
         if row["poster"]:
             return True
-        # 已订阅同番同季海报直接复用（0.4.16）：S1 已在主页有图，
+        # 已订阅同番同季海报直接复用（0.4.17）：S1 已在主页有图，
         # 搜索卡却要重新走 Bangumi 兜底，NAS 代理下失败就占位字
         for sub in state.get("subscriptions") or []:
             sp = normalize_poster_url(sub.get("poster"))
@@ -4188,7 +4205,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
         except Exception:
             pass
         pool.shutdown(wait=False)
-    # 还没图的再重试一轮（0.4.16）：清掉本轮可能写入的负缓存键，
+    # 还没图的再重试一轮（0.4.17）：清掉本轮可能写入的负缓存键，
     # 用剩余预算多路兜底，不占位了事
     missing = [r for r in head if not normalize_poster_url(r.get("poster"))]
     if missing and time.time() < deadline - 0.3:
@@ -4203,7 +4220,7 @@ def enrich_search_posters(results, state, params, budget=6.0):
         except Exception:
             pass
         pool.shutdown(wait=False)
-    # 同番同季其他卡已有图就借用（0.4.16）：台配/中台粤配这类
+    # 同番同季其他卡已有图就借用（0.4.17）：台配/中台粤配这类
     # 变体卡单独补不到图时不占位，借同季正卡海报
     def _borrow_key(row):
         t = re.sub(r"^(台配|中台粤配|国配|粤配)[\s\-·:：]*", "", str(row.get("title") or ""))

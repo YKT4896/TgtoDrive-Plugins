@@ -132,7 +132,7 @@
 .zf-year{font-size:12px;font-weight:600;opacity:.65;background:rgba(128,128,128,.2);padding:1px 8px;border-radius:999px;vertical-align:2px}
 .zf-card-line{font-weight:700;font-size:14px;opacity:1}
 .zf-gap-line{color:#b91c1c;font-weight:800;font-size:14px}
-.zf-result-main{display:flex;flex-direction:column;gap:6px;align-items:stretch;text-align:left;padding:0;border:0;background:transparent;color:inherit;cursor:pointer;font-size:15px;min-width:0}
+.zf-result-main{display:flex;flex-direction:column;gap:6px;align-items:stretch;text-align:left;padding:0;border:0;background:transparent;color:inherit;font-size:15px;min-width:0}
 .zf-quick{width:100%;padding:9px 6px;font-size:15px}
 
 .zf-check-step{font-size:14px;font-weight:700;color:#2563eb;display:flex;flex-direction:column;gap:5px}

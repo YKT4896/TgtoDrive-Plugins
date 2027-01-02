@@ -552,54 +552,19 @@ function globalStorageSummary() {
   const label = {115: "115", guangya: "光鸭", 123: "123"}[g.provider || "115"] || g.provider || "115";
   return label + " · " + (g.folder_path || "TTD 默认目录");
 }
-function followGlobalHtml() {
-  const notSet = DATA && DATA.global_pick_set === false && DATA.global_storage_set === false;
-  return `<label class="zf-follow">
-      <input type="radio" name="follow-global" checked>
-      <span><b>跟随全局默认</b>
-      <small>按挑资源设置挑资源（${esc(globalPickSummary())}），存到：${esc(globalStorageSummary())}</small></span>
-    </label>
-    ${notSet ? `<p class="zf-hint">全局还没设过也没关系，先用上面的默认；想改去主页「挑资源设置」和「存放设置」，不用在这里填。</p>` : ""}
-    <p class="zf-hint">这部番想特殊处理，添加后在它的「编辑/存放」高级设置里改。</p>`;
-}
 function openAdd() {
-  let selected = null;
   openModal("添加番剧", `
-    <p class="zf-hint">输入番名按顺序搜资源站（蜜柑先查，够好就停）；只搜几个字也行。点「快捷追更」直接按全局默认订阅，可连续加多部，加完自己关窗口。</p>
+    <p class="zf-hint">输入番名搜资源站（只搜几个字也行，回车就能搜）。点卡片上的「快捷追更」直接加入，可连续加多部，加完自己关窗口。</p>
     <div class="zf-step">第 1 步：输入番名，点搜索</div>
     <div class="zf-row"><input id="s-keyword" class="zf-big-input" placeholder="例如：葬送的芙莉莲"><button class="zf-btn zf-primary zf-big" id="s-go">搜索</button></div>
-    <div class="zf-step">第 2 步：点中你要追的那部</div>
-    <div id="s-added"></div><div id="s-results"><p class="zf-hint">搜索结果会显示在这里，带海报，点卡片就能选。</p></div>
-    <div class="zf-step">第 3 步：确认一下，开始追番</div>
-    <div id="s-confirm"><p class="zf-hint">点中第 2 步的卡片后，这里确认。</p>${followGlobalHtml()}</div>
-    <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="f-save" disabled>开始追番</button></div>`);
-  const renderConfirm = () => {
-    const box = $("#s-confirm");
-    if (!selected) {
-      box.innerHTML = `<p class="zf-hint">点中第 2 步的卡片后，这里确认。</p>${followGlobalHtml()}`;
-      $("#f-save").disabled = true;
-      return;
-    }
-    box.innerHTML = `<div class="zf-confirm">
-        ${posterHtml(selected.poster, selected.title, "zf-confirm-poster")}
-        <div>
-          <h3>${esc(selected.title)}</h3>
-          <div class="zf-tags">
-            <span class="zf-tag">第 ${selected.season || 1} 季</span>
-            ${selected.latest_ep ? `<span class="zf-tag">已更新到第 ${selected.latest_ep} 集</span>` : ""}
-            <span class="zf-tag">来源：${esc(selected.source || "RSS备用")}</span>
-          </div>
-        </div>
-      </div>${followGlobalHtml()}`;
-    $("#f-save").disabled = false;
-  };
+    <p class="zf-hint">提示：快捷追更按全局默认加入，跟随全局默认（${esc(globalPickSummary())}，存到：${esc(globalStorageSummary())}）；想特殊处理，添加后在「编辑」里改。</p>
+    <div class="zf-step">第 2 步：点「快捷追更」加入</div>
+    <div id="s-added"></div><div id="s-results"><p class="zf-hint">搜索结果会显示在这里，带海报。</p></div>`);
   let searching = false;
   const doSearch = async (kw) => {
     if (!kw || searching) return;
     searching = true;
     const goBtn = $("#s-go"); if (goBtn) { goBtn.disabled = true; goBtn.textContent = "搜索中…"; }
-    selected = null;
-    renderConfirm();
     $("#s-keyword").value = kw;
     $("#s-results").innerHTML = "<p>正在搜索…搜不到会自动换关键词多试几次。</p>";
     try {
@@ -607,12 +572,12 @@ function openAdd() {
       const list = (res.results || []).length
         ? `<div class="zf-results">${res.results.map((r, i) => `
           <div class="zf-result" data-i="${i}">
-            <button type="button" class="zf-result-main" data-i="${i}">
+            <div class="zf-result-main">
               ${posterHtml(r.poster, r.title, "zf-result-poster")}
               <span class="zf-result-title">${esc(r.title)}</span>
               <span class="zf-result-meta">${r.year ? esc(r.year) + " 年 · " : ""}第 ${r.season || 1} 季 · 已更新到第 ${r.latest_ep} 集</span>
               <span class="zf-result-meta">来源：${esc(r.source || "RSS备用")}${(r.feeds || []).length > 1 ? " · " + r.feeds.length + " 个备用源" : ""}</span>
-            </button>
+            </div>
             <button type="button" class="zf-btn ${r.subscribed ? "" : "zf-primary"} zf-quick" data-quick="${i}" ${r.subscribed ? 'disabled data-subscribed="1"' : ""}>${r.subscribed ? "已追更" : "快捷追更"}</button>
           </div>`).join("")}</div>` : "";
       const sugg = (res.suggestions || []).length
@@ -620,16 +585,6 @@ function openAdd() {
             `<button class="zf-btn" data-sugg="${esc(s)}">${esc(s)}</button>`).join(" ")}</p>` : "";
       $("#s-results").innerHTML = (res.note ? `<p class="zf-hint">${esc(res.note)}</p>` : "") + list + sugg
         || `<p>没搜到「${esc(kw)}」。试试只输入名字里最核心的几个字再搜。</p>` + sugg;
-      $("#s-results").querySelectorAll("button[data-i]").forEach((b) => {
-        b.onclick = () => {
-          selected = res.results[Number(b.dataset.i)];
-          $("#s-results").querySelectorAll(".zf-result").forEach((x) => x.classList.remove("zf-selected"));
-          b.closest(".zf-result").classList.add("zf-selected");
-          renderConfirm();
-          notice("已选好《" + selected.title + "》，点最下面「开始追番」就行。");
-          $("#s-confirm").scrollIntoView({behavior: "smooth", block: "nearest"});
-        };
-      });
       $("#s-results").querySelectorAll("button[data-quick]").forEach((b) => {
         b.onclick = async () => {
           if (b.dataset.subscribed) return;
@@ -668,24 +623,6 @@ function openAdd() {
   $("#s-keyword").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); doSearch($("#s-keyword").value.trim()); }
   });
-  $("#f-save").onclick = async () => {
-    if (!selected) { notice("先在第 1 步搜番，再点中第 2 步的一张卡片。"); return; }
-    try {
-      render(await call("add_sub", {
-        title: selected.title,
-        season: selected.season || 1,
-        feed_url: selected.feed_url || "",
-        feeds: selected.feeds || [],
-        keyword: selected.keyword || selected.title,
-        poster: selected.poster || "", mikan_id: selected.mikan_id || 0, episode_hash: selected.episode_hash || "",
-        year: selected.year || "", total_eps: selected.total_eps || 0, air_weekday: selected.air_weekday || 0,
-        storage: {},
-        pick: {},
-      }));
-      closeModal();
-      notice("已订阅，点「立即检查」就能开始追。");
-    } catch (e) { notice("保存失败：" + (e.message || e)); }
-  };
 }
 function openEdit(sub) {
   openModal("编辑《" + sub.title + "》", subForm(sub));
