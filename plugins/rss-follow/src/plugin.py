@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.18 —— TgtoDrive 插件。
+"""自动追番 0.4.19 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.18"
+VERSION = "0.4.19"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -189,6 +189,7 @@ def default_state():
         "search_cache": {},
         "poster_neg_purge_0415": True,
         "pace_reset_0418": True,
+        "gap_ledger_0419": True,
         "transfer_pace": {},
         "last_transfer_sub": "",
     }
@@ -275,6 +276,18 @@ def _migrate_legacy(raw):
                 gp["fill_speed"] = "normal"
                 state["global_pick"] = gp
             state["pace_reset_0418"] = True
+        # 0.4.19：旧账没有每集时间戳，升级时统一补上，2 小时宽限从升级起算，
+        # 不一升级就把转存中的集全撤成缺集。
+        if not raw.get("gap_ledger_0419"):
+            for sub in state["subscriptions"]:
+                ledger = dict(sub.get("ep_ledger") or {})
+                for ep in sub.get("owned_eps") or []:
+                    ledger.setdefault(str(ep), _now())
+                sub["ep_ledger"] = ledger
+                if sub.get("owned_eps"):
+                    sub["progress_top"] = max(int(sub.get("progress_top") or 0),
+                                              max(sub["owned_eps"]))
+            state["gap_ledger_0419"] = True
         # 0.4.15：0.4.14 补图 2 秒封顶超时会把「没海报」写进 6 小时
         # 负缓存、搜索缓存也存了无海报结果，海报被毒化一直不回来。
         # 升级后一次性清掉负缓存与搜索缓存（正缓存保留），重新补图。
@@ -537,6 +550,12 @@ def new_subscription(data):
         # owned_eps 语义修正（0.4.6）：这是「已提交转存」记录，不是库里实有；
         # 库里实有以 inventory_eps 为准（老版库存先行），两者差 = 转存中待整理。
         "owned_eps": sorted({int(e) for e in (data.get("owned_eps") or []) if str(e).isdigit() and int(e) > 0}),
+        # 0.4.19 缺集账本：每集提交时间（等待落地宽限）、进度终点、起点下限。
+        "ep_ledger": {str(k): int(v) for k, v in (data.get("ep_ledger") or {}).items()
+                      if str(k).isdigit() and int(k) > 0 and str(v).isdigit()}
+                     if isinstance(data.get("ep_ledger"), dict) else {},
+        "progress_top": max(0, int(data.get("progress_top") or 0)),
+        "gap_floor": max(0, int(data.get("gap_floor") or 0)),
         "inventory_eps": sorted({int(e) for e in (data.get("inventory_eps") or []) if str(e).isdigit() and int(e) > 0}),
         "inventory_missing": sorted({int(e) for e in (data.get("inventory_missing") or []) if str(e).isdigit() and int(e) > 0}),
         "inventory_known": bool(data.get("inventory_known", False)),
@@ -605,22 +624,105 @@ def ep_ranges(eps):
     return "、".join(parts)
 
 
-def progress_of(sub, state=None):
-    """三态口径（对齐老版）：库里已有 / 转存中待整理 / 缺集。
+LANDING_GRACE_SECONDS = 2 * 3600  # 转存后等待落地宽限（0.4.19）
 
-    已收以 TTD Emby 库存实有为准；已提交转存但还没整理入库的单独算
-    「转存中」，不能冒充已收。库存拿不到时明确标 estimated（按提交估算）。
+
+def _ep_ts(sub, ep):
+    try:
+        return int((sub.get("ep_ledger") or {}).get(str(ep)) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _revoked_eps(sub, now=None):
+    """账本里提交了却没落地的假记账（0.4.19，按中间空洞思路自写）。
+
+    库存确认成功且非空才判；扫描不完整/库存未知绝不撤账。
+    只撤低于库存最新集的：高于最新集的可能还在整理，保留。
+    超过 2 小时宽限仍没落地才撤；同批（记账时间差≤120秒）其他集
+    全部落地、唯独这集缺的，不等宽限立即认定。无时间戳的旧账
+    按超宽限处理（升级时已一次性给旧账补时间戳，见状态迁移）。
     """
+    if not sub.get("inventory_known"):
+        return set()
+    inventory = set(sub.get("inventory_eps") or [])
     submitted = set(sub.get("owned_eps") or [])
+    if not inventory or not submitted:
+        return set()
+    now = now or _now()
+    top_inv = max(inventory)
+    out = set()
+    for ep in submitted - inventory:
+        if ep >= top_inv:
+            continue
+        ts = _ep_ts(sub, ep)
+        if not ts or now - ts > LANDING_GRACE_SECONDS:
+            out.add(ep)
+            continue
+        batch = {e for e in submitted if _ep_ts(sub, e)
+                 and abs(_ep_ts(sub, e) - ts) <= 120}
+        landed = batch & inventory
+        if len(landed) >= 2 and batch - inventory == {ep}:
+            out.add(ep)  # 同批实证：同批全落地唯独它缺
+    return out
+
+
+def mark_submitted(sub, eps, now=None):
+    """记账：提交成功的集进账本带时间戳，推进进度终点。
+
+    首次记账不是从第 1 集起、且库存没明确说下面缺集时，
+    起点以下默认存量已有（gap_floor），不误判缺口重复转。
+    """
+    eps = sorted({int(e) for e in eps or [] if int(e) > 0})
+    if not eps:
+        return
+    now = now or _now()
+    owned = set(sub.get("owned_eps") or [])
+    if not owned and not (sub.get("inventory_eps") or []) and eps[0] > 1:
+        explicit_below = [e for e in (sub.get("inventory_missing") or [])
+                          if int(e) < eps[0]]
+        if not explicit_below and not int(sub.get("gap_floor") or 0):
+            sub["gap_floor"] = eps[0] - 1
+    ledger = dict(sub.get("ep_ledger") or {})
+    for ep in eps:
+        if ep not in owned:
+            ledger[str(ep)] = now
+    sub["ep_ledger"] = ledger
+    sub["owned_eps"] = sorted(owned | set(eps))
+    sub["progress_top"] = max(int(sub.get("progress_top") or 0), eps[-1])
+
+
+def reconcile_ledger(sub, now=None):
+    """库存核对成功后销账：假记账撤掉挂回缺口，返回撤销的集。"""
+    revoked = _revoked_eps(sub, now)
+    if revoked:
+        sub["owned_eps"] = sorted(set(sub.get("owned_eps") or []) - revoked)
+        ledger = dict(sub.get("ep_ledger") or {})
+        for ep in revoked:
+            ledger.pop(str(ep), None)
+        sub["ep_ledger"] = ledger
+    return sorted(revoked)
+
+
+def progress_of(sub, state=None, now=None):
+    """缺集判定（0.4.19，用户定版按追更订阅思路，代码自写）：
+
+    上限 top = max(进度终点, 账本最大集, 库存最大集)；
+    缺集只算 (起点下限, top] 区间内的中间空洞，超过 top 的尾段
+    算追新、不显示缺集。首次记账起点以下默认已有。账本等待落地
+    宽限内不算缺；超宽限没落地且低于库存最新集的撤销挂回缺口。
+    库存明确报的 missing 只在 top 以内采信，尾段不推高上限。
+    """
+    submitted_all = set(sub.get("owned_eps") or [])
     inventory = set(sub.get("inventory_eps") or [])
     known = bool(sub.get("inventory_known"))
-    # 在途任务（失败队列待重试）也算转存中
+    revoked = _revoked_eps(sub, now)
+    submitted = submitted_all - revoked
     inflight = set()
     if state:
         inflight = {int(j.get("ep") or 0) for j in state.get("jobs") or []
                     if j.get("sub_id") == sub.get("id") and j.get("status") == "pending"
                     and int(j.get("ep") or 0) > 0}
-        # 0.4.13 转存队列里排队的集也算转存中，不重复找、不算缺集
         inflight |= {int(j.get("ep") or 0) for j in state.get("transfer_queue") or []
                      if j.get("sub_id") == sub.get("id") and int(j.get("ep") or 0) > 0}
     transferring = (submitted | inflight) - inventory if known else set()
@@ -628,25 +730,29 @@ def progress_of(sub, state=None):
     total = int(sub.get("total_eps") or 0)
     latest_owned = max(owned) if owned else 0
     latest_submitted = max(submitted | inflight) if (submitted | inflight) else 0
-    # 缺集只算已播/已知的范围，未播出的未来集不算缺（库里缺1、3-5就是这个口径）
-    horizon = max(latest_owned, latest_submitted,
-                  max(sub.get("inventory_missing") or [0]))
-    # 三态不重叠（0.4.7 修双重计数）：库里已有 / 转存中待整理 / 真缺集。
-    # 以前 gaps=不在库里的全部集，已转存待整理的也被算缺集，
-    # 出现「转存中10集又缺10集」。现在 gaps 只算还没提交的。
-    library_missing = [e for e in range(1, horizon + 1) if e not in owned]
-    gaps = [e for e in library_missing if e not in transferring]
+    top = max(int(sub.get("progress_top") or 0),
+              max(submitted_all | inflight | inventory, default=0))
+    floor = 0 if 1 in (inventory | submitted_all) else int(sub.get("gap_floor") or 0)
+    have = inventory | submitted | inflight
+    explicit = {int(e) for e in (sub.get("inventory_missing") or [])
+                if str(e).isdigit() and 0 < int(e) <= top}
+    gaps = sorted({e for e in range(floor + 1, top + 1) if e not in have}
+                  | {e for e in explicit if e not in have})
+    library_missing = sorted(
+        {e for e in range(floor + 1, top + 1) if e not in owned}
+        | {e for e in explicit if e not in owned})
     return {"owned": sorted(owned), "submitted": sorted(submitted),
             "transferring": sorted(transferring), "inventory_known": known,
             "estimated": not known,
             "inventory_reason": sub.get("inventory_reason") or "",
-            "latest": horizon, "latest_owned": latest_owned,
+            "latest": top, "progress_top": top, "gap_floor": floor,
+            "revoked": sorted(revoked),
+            "latest_owned": latest_owned,
             "latest_submitted": latest_submitted, "total": total, "gaps": gaps,
             "library_missing": library_missing,
             "gaps_waiting": gaps,
             "complete": bool(known and total and all(e in inventory for e in range(1, total + 1))),
             "submitted_complete": bool(total and all(e in submitted for e in range(1, total + 1)))}
-
 
 def _inventory_note(sub, prog):
     """库存对不上时给用户一句话原因+下一步；没检查过不提库存。"""
@@ -714,9 +820,9 @@ def sub_view(state, sub, params):
         if arrived:
             bits.append(f"已到第 {arrived} 集" + (f" / 共 {prog['total']} 集" if prog["total"] else ""))
         if prog["gaps"]:
-            bits.append(f"缺第 {ep_ranges(prog['gaps'])} 集，会自动补")
+            bits.append(f"中间缺第 {ep_ranges(prog['gaps'])} 集，会自动补")
         if prog["transferring"]:
-            bits.append(f"转存中 {len(prog['transferring'])} 集，整理好就进库")
+            bits.append(f"转存中 {len(prog['transferring'])} 集，等整理进库")
         if arrived and not prog["gaps"] and not prog["transferring"]:
             bits.append("没有缺集")
         if not bits:
@@ -966,7 +1072,7 @@ def logical_episode(sub, title, params=None):
 
 def pick_candidates(sub, items, params):
     """从资源列表挑每集最佳一条。返回 {ep: item}。"""
-    owned = set(sub.get("owned_eps") or []) | set(sub.get("inventory_eps") or [])
+    owned = (set(sub.get("owned_eps") or []) - _revoked_eps(sub)) | set(sub.get("inventory_eps") or [])
     best = {}
     for item in items:
         if not item.get("links") or not title_matches(sub, item["title"]):
@@ -985,7 +1091,7 @@ def pick_candidates(sub, items, params):
 
 def pick_all_candidates(sub, items, params):
     """每集全部候选按全局规则打分排序（全部都要模式用）。"""
-    owned = set(sub.get("owned_eps") or []) | set(sub.get("inventory_eps") or [])
+    owned = (set(sub.get("owned_eps") or []) - _revoked_eps(sub)) | set(sub.get("inventory_eps") or [])
     by_ep = {}
     for item in items:
         if not item.get("links") or not title_matches(sub, item["title"]):
@@ -1065,7 +1171,7 @@ def target_episodes(sub, state=None):
     prog = progress_of(sub, state)
     targets = set(prog["gaps_waiting"])
     total = prog["total"]
-    nxt = max(prog["latest_submitted"], prog["latest_owned"]) + 1
+    nxt = prog["latest"] + 1  # 尾段算追新：只盯下一集，不整段算缺
     if not total or nxt <= total:
         targets.add(nxt)
     return sorted(targets)
@@ -1077,7 +1183,7 @@ def wanted_episodes(sub, candidates, params):
     gaps = set(prog["gaps_waiting"])
     wanted = []
     for ep in sorted(candidates):
-        if ep > prog["latest_submitted"] and ep > prog["latest_owned"]:
+        if ep > prog["latest"]:  # 超过进度终点 = 追新
             wanted.append(ep)
         elif ep in gaps and params.get("fill_gaps", True):
             wanted.append(ep)
@@ -2241,6 +2347,26 @@ def fetch_inventory(state, params, caller=None):
     return works
 
 
+def _apply_inventory_result(state, sub, present, missing):
+    """库存核对成功才写回并销账；失败路径不走这里，绝不撤账。"""
+    present = sorted({int(e) for e in present or [] if int(e) > 0})
+    missing = sorted({int(e) for e in missing or [] if int(e) > 0})
+    if present and not (sub.get("owned_eps") or []) and present[0] > 1 \
+            and not int(sub.get("gap_floor") or 0) \
+            and not [e for e in missing if e < present[0]]:
+        sub["gap_floor"] = present[0] - 1  # 首次只看到后面集，前面默认已有
+    sub.update(inventory_eps=present, inventory_missing=missing,
+               inventory_known=True, inventory_at=_now(), inventory_reason="")
+    if present:
+        sub["progress_top"] = max(int(sub.get("progress_top") or 0), present[-1])
+    revoked = reconcile_ledger(sub)
+    if revoked and state is not None:
+        add_event(state, "check",
+                  f"《{sub['title']}》第 {ep_ranges(revoked)} 集转存后一直没进库，"
+                  "已挂回缺集会自动再补", sub["id"])
+    return revoked
+
+
 def refresh_inventory(state, params, subs=None, caller=None, force=False):
     """库存先行：检查前先核每部番库里实有集数，写回订阅三态字段。"""
     subs = subs if subs is not None else state.get("subscriptions") or []
@@ -2272,9 +2398,7 @@ def refresh_inventory(state, params, subs=None, caller=None, force=False):
                                             int(sub.get("ep_offset") or 0))
                 if present is None:
                     raise ValueError("库存返回里没有集号")
-                sub.update(inventory_eps=present, inventory_missing=missing or [],
-                           inventory_known=True, inventory_at=_now(),
-                           inventory_reason="")
+                _apply_inventory_result(state, sub, present, missing)
             except Exception:
                 still.append(sub)  # 直查失败回退列作品匹配
         stale = still
@@ -2322,10 +2446,7 @@ def refresh_inventory(state, params, subs=None, caller=None, force=False):
             sub["inventory_at"] = _now()
             sub["inventory_reason"] = "库存返回里没有集号"
             continue
-        sub["inventory_eps"] = present
-        sub["inventory_missing"] = missing or []
-        sub["inventory_known"] = True
-        sub["inventory_at"] = _now()
+        _apply_inventory_result(state, sub, present, missing)
         sub["inventory_title"] = _clean_text(row.get("title") or row.get("name"), 200)
         sub["inventory_key"] = _clean_text(row.get("key"), 200)
         sub["inventory_reason"] = ""
@@ -2354,10 +2475,11 @@ def apply_inventory(state, sub, params, inventory=None):
     """核对一部番库存（只写库存字段，不再冒充已提交）；返回库里集数。"""
     if inventory is not None:
         eps = inventory_eps_for(sub, inventory)
-        sub["inventory_eps"] = eps
-        sub["inventory_known"] = bool(inventory)
-        sub["inventory_at"] = _now()
-        sub["inventory_reason"] = "" if inventory else sub.get("inventory_reason") or ""
+        if inventory:
+            _apply_inventory_result(state, sub, eps, sub.get("inventory_missing"))
+        else:
+            sub["inventory_known"] = False
+            sub["inventory_at"] = _now()
         return len(eps)
     refresh_inventory(state, params, subs=[sub])
     return len(sub.get("inventory_eps") or [])
@@ -2509,7 +2631,7 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", 
 
 def check_diagnostics(sub, items, params, candidates, sources):
     """把本轮为什么转/没转说清，供卡片和追更记录直接展示。"""
-    owned = set(sub.get("owned_eps") or []) | set(sub.get("inventory_eps") or [])
+    owned = (set(sub.get("owned_eps") or []) - _revoked_eps(sub)) | set(sub.get("inventory_eps") or [])
     counts = {"raw": len(items), "matched": 0, "no_link": 0, "title_mismatch": 0,
               "episode_unknown": 0, "owned": 0, "filtered": 0}
     for item in items:
@@ -2631,7 +2753,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         if digest in seen or ledger_blocks(state, digest):
             skipped.append(ep)
             continue
-        if not is_wash and (ep in inflight_eps or ep in set(sub.get("owned_eps") or [])
+        if not is_wash and (ep in inflight_eps or ep in (set(sub.get("owned_eps") or []) - _revoked_eps(sub))
                             or ep in set(sub.get("inventory_eps") or [])):
             skipped.append(ep)
             continue
@@ -2680,7 +2802,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
                 ledger_record(state, digest, "confirmed", sub["id"], ep,
                               item["title"], storage, receipt=_receipt_summary(result))
                 seen.add(digest)
-                sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {ep})
+                mark_submitted(sub, [ep])
                 record_spec(sub, ep, item["title"], wash=is_wash)
                 (washed if is_wash else done).append(ep)
                 add_event(state, "transfer",
@@ -2707,7 +2829,7 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         seen.add(digest)
         rng = item.get("_range")
         add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
-        sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {e for e in add_eps if e > 0})
+        mark_submitted(sub, add_eps)
         record_spec(sub, ep, item["title"], wash=is_wash)
         sub["last_episode_at"] = _now()
         if is_wash:
@@ -2918,7 +3040,7 @@ def submit_one_transfer(state, params, submitter=None):
     if sub:
         rng = job.get("range")
         add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
-        sub["owned_eps"] = sorted(set(sub["owned_eps"]) | {e for e in add_eps if e > 0})
+        mark_submitted(sub, add_eps)
         record_spec(sub, ep, title, wash=bool(job.get("wash")))
         sub["last_episode_at"] = _now()
         sub["transfer_done"] = int(sub.get("transfer_done") or 0) + 1
@@ -3004,8 +3126,8 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
                               job.get("ep") or 0, job["title"], job["storage"],
                               receipt=entry.get("receipt"))
                 job["status"] = "done"
-                if sub and job["ep"] not in sub["owned_eps"]:
-                    sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+                if sub:
+                    mark_submitted(sub, [job["ep"]])
                 done += 1
                 continue
             if verdict != "failed":
@@ -3026,8 +3148,8 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
                               job.get("ep") or 0, job["title"], job["storage"],
                               receipt=_receipt_summary(result))
                 job["status"] = "done"
-                if sub and job["ep"] not in sub["owned_eps"]:
-                    sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+                if sub:
+                    mark_submitted(sub, [job["ep"]])
                 done += 1
                 continue
             ledger_record(state, digest,
@@ -3053,8 +3175,7 @@ def run_retries(state, params, submitter=None, force=False, budget=None):
                       receipt=_receipt_summary(result))
         job["status"] = "done"
         if sub:
-            if job["ep"] not in sub["owned_eps"]:
-                sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+            mark_submitted(sub, [job["ep"]])
             record_spec(sub, job["ep"], job["title"], wash=bool(job.get("wash")))
             add_event(state, "transfer", f"《{sub['title']}》第 {job['ep']} 集重试转存成功", sub["id"])
         else:
