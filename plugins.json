@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "description": "订阅番剧：蜜柑与番剧资源站双来源（顶部「资源站设置」可加站、批量导入），卡片看进度缺口，有新集自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.3/mikan-rss-v0.3.3.zip",
-      "sha256": "898b0725cc86a95fc10cda1bbcc2f3afddf009d2244296c3db4098b20306c5db",
-      "size": 26352,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.3.4/mikan-rss-v0.3.4.zip",
+      "sha256": "c13e22eedc99c1190049236e7b70f0fe028d5b7f9a1bf6fbbee3140adce09917",
+      "size": 29644,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.3.3：新增顶部「资源站设置」（内置蜜柑计划可开关、自定义资源站增删改、一行一个批量导入，检查合并去重选源）与「RSS监控」（单独盯任意 RSS，关键词过滤、存放点选、批量导入，首次只记录不转存、之后新条目自动转存）。"
+      "notice": "0.3.4：搜番模糊匹配——译名与蜜柑登记名不一样时自动换核心词多路重试（去括号标点、拆词、繁简互转），结果按相关度排序；搜不到给出可点击备选词，也可手动填 RSS。"
     }
   ]
 }

@@ -203,15 +203,20 @@ function openAdd() {
       <div id="s-results"></div></div>
     <hr>${subForm(null)}`);
   bindStoragePicker("f");
-  $("#s-go").onclick = async () => {
-    const kw = $("#s-keyword").value.trim();
+  const doSearch = async (kw) => {
     if (!kw) return;
-    $("#s-results").innerHTML = "搜索中…";
+    $("#s-keyword").value = kw;
+    $("#s-results").innerHTML = "搜索中…（搜不到会自动换关键词多试几路）";
     try {
       const res = await call("search_anime", {keyword: kw});
-      $("#s-results").innerHTML = (res.results || []).map((r, i) =>
-        `<p><button class="zf-btn" data-i="${i}">订阅</button> ${esc(r.title)}（已更新到第 ${r.latest_ep} 集）</p>`).join("")
-        || "<p>没搜到，可以直接在下面手动填 RSS 地址订阅。</p>";
+      const list = (res.results || []).map((r, i) =>
+        `<p><button class="zf-btn" data-i="${i}">订阅</button> ${esc(r.title)}（已更新到第 ${r.latest_ep} 集）</p>`).join("");
+      const sugg = (res.suggestions || []).length
+        ? `<p>没找到对的？译名可能不一样，点一个备选词再搜：${res.suggestions.map((s) =>
+            `<button class="zf-btn" data-sugg="${esc(s)}">${esc(s)}</button>`).join(" ")}</p>` : "";
+      $("#s-results").innerHTML = list + sugg
+        || `<p>没搜到「${esc(kw)}」。可以换个更短的关键词（只留核心词）再试，`
+          + `或者直接在下面手动填 RSS 地址订阅。</p>` + sugg;
       $("#s-results").querySelectorAll("button[data-i]").forEach((b) => {
         b.onclick = () => {
           const r = res.results[Number(b.dataset.i)];
@@ -222,8 +227,12 @@ function openAdd() {
           notice("已填好，选好存放目录后点保存。");
         };
       });
+      $("#s-results").querySelectorAll("button[data-sugg]").forEach((b) => {
+        b.onclick = () => doSearch(b.dataset.sugg);
+      });
     } catch (e) { $("#s-results").innerHTML = "搜索失败：" + esc(e.message || e); }
   };
+  $("#s-go").onclick = () => doSearch($("#s-keyword").value.trim());
   $("#f-save").onclick = async () => {
     try { render(await call("add_sub", readSubForm())); closeModal(); notice("已订阅，点「立即检查」就能开始追。"); }
     catch (e) { notice("保存失败：" + (e.message || e)); }

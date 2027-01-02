@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.3.3 —— TgtoDrive 插件。
+"""自动追番 0.3.4 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -951,25 +951,170 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
     return {"results": results, "rss_results": rss_results, "retries": retries, "summary": state["last_result"]}
 
 
-def search_anime(keyword, params, fetcher=None):
-    """搜番剧（蜜柑公开搜索 RSS），返回可直接订阅的候选。"""
+# 繁简常用字互转（轻量表，只覆盖番剧名高频字；转换只用于多生成一路搜索词）
+_T2S = dict(zip(
+    "強制循環貸還徵收魔導師戰鬥異世界轉生戀愛學園櫻龍劍聖騎士團國王後宮雙絕對無敵"
+    "進擊巨靈夢幻島嶼邊境村莊夥伴覺醒復仇進化龐大長年親愛麗絲結緣約會大作戰"
+    "實況顯示畫質繁體簡體字幕組譯製發佈網絡雲盤鏈接檔案名稱標題簡介詳情頁籤",
+    "强制循环贷还征收魔导师战斗异世界转生恋爱学园樱龙剑圣骑士团国王后宫双绝对无敌"
+    "进击巨灵梦幻岛屿边境村庄伙伴觉醒复仇进化庞大长年亲爱丽丝结缘约会大作战"
+    "实况显示画质繁体简体字幕组译制发布网络云盘链接档案名称标题简介详情页签"))
+_S2T = {}
+for _k, _v in _T2S.items():  # 同形字优先映射回自身，避免 制→製 这类误转
+    _S2T.setdefault(_v, _k)
+
+
+def _convert_script(text, table):
+    return "".join(table.get(ch, ch) for ch in text)
+
+
+def _strip_brackets(text):
+    """去掉【…】[…]（…）里的内容与标点，留标题主体。"""
+    text = re.sub(r"【[^】]*】|\[[^\]]*\]|（[^）]*）|\([^)]*\)|「[^」]*」|『[^』]*』", " ", text)
+    text = re.sub(r"[^\w\u4e00-\u9fff]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+_PARTICLES = "的了之是在和与及把被用要会将从到对为以也都就还又再"
+_TRIM_SUFFIX = ("要用", "需要", "将会", "将会", "出去", "出来", "起来", "下去", "回来", "过去")
+_TRIM_PREFIX = ("关于", "那个", "这个", "我的", "你的")
+
+
+def _core_segment(seg):
+    seg = seg.strip()
+    for p in _TRIM_PREFIX:
+        if seg.startswith(p) and len(seg) > len(p) + 1:
+            seg = seg[len(p):]
+    changed = True
+    while changed and len(seg) > 2:
+        changed = False
+        for suf in _TRIM_SUFFIX:
+            if seg.endswith(suf) and len(seg) > len(suf):
+                # 「借出去」保留方向词根「借出」，其余后缀整段去掉
+                seg = seg[:-1] if suf in ("出去", "出来", "起来", "下去", "回来", "过去") else seg[:-len(suf)]
+                changed = True
+                break
+    return seg.strip("的了之 ")
+
+
+def search_variants(keyword):
+    """生成模糊搜索备选词：原词 → 去括号标点 → 核心词组合 → 词段 → 繁简 → 缩短。
+
+    译名差异案例：「借出去的魔力」→ 借出魔力 / 魔力 / 借出，
+    能命中蜜柑登记名「用【循环利息】强制收回借出的魔力」。
+    """
     keyword = _clean_text(keyword)
     if not keyword:
         return []
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or "")))
-    url = "https://mikanani.me/RSS/Search?searchstr=" + urllib.parse.quote(keyword)
-    items = parse_feed(fetcher(url))
-    found = {}
-    for item in items:
-        season, ep = parse_episode(item["title"])
-        name = re.sub(r"[\[【].*$", "", item["title"]).strip(" -–—") or keyword
-        key = normalize_title(name)
-        row = found.setdefault(key, {"title": name, "season": season or 1, "latest_ep": 0,
-                                     "feed_url": url, "keyword": keyword, "samples": []})
-        row["latest_ep"] = max(row["latest_ep"], ep or 0)
-        if len(row["samples"]) < 3:
-            row["samples"].append(item["title"][:120])
-    return list(found.values())[:20]
+    variants = []
+
+    def add(v):
+        v = _clean_text(v)
+        if v and len(v) >= 2 and v not in variants:
+            variants.append(v)
+
+    add(keyword)
+    cleaned = _strip_brackets(keyword)
+    add(cleaned.replace(" ", ""))
+    segments = [s for s in re.split(rf"[{_PARTICLES}\s]+", cleaned) if len(s) >= 2]
+    cores = [_core_segment(s) for s in segments]
+    cores = [c for c in cores if len(c) >= 2]
+    if len(cores) >= 2:
+        add(cores[0] + cores[-1])          # 首尾核心词组合，如 借出+魔力
+        add("".join(cores))                # 去虚词全拼
+    for seg in sorted(cores, key=len, reverse=True):
+        add(seg)                           # 最长词段优先，如 魔力/强制征收
+    for seg in cores:
+        add(seg)
+    for base in list(variants[:3]):
+        add(_convert_script(base, _T2S))
+        add(_convert_script(base, _S2T))
+    plain = cleaned.replace(" ", "")
+    if len(plain) > 6:
+        add(plain[:4])
+        add(plain[-4:])
+    return variants
+
+
+def _relevance(keyword, title):
+    """关键词与候选标题的相关度：归一化后二元组重合率 + 子串加成。"""
+    kw, ti = normalize_title(keyword), normalize_title(title)
+    if not kw or not ti:
+        return 0.0
+    if kw in ti or ti in kw:
+        return 1.0
+    grams = {kw[i:i + 2] for i in range(len(kw) - 1)} or {kw}
+    hit = sum(1 for g in grams if g in ti)
+    return hit / len(grams)
+
+
+def extract_show_name(title, fallback=""):
+    """从发布标题提取番名：先剥字幕组前缀，再切集数/别名后缀。
+
+    旧实现直接在第一个【/[处截断，「[组] 用【循环利息】…」会截成空名。
+    """
+    text = _clean_text(title)
+    text = re.sub(r"^\s*[\[【][^\]】]*[\]】]\s*", "", text)      # 字幕组前缀
+    text = re.split(r"\s+/\s+", text)[0]                          # 英文别名
+    text = re.split(r"\s[-–—]\s*\d{1,4}\b", text)[0]             # - 07 集号
+    text = re.sub(r"[\[【]\s*\d{1,4}\s*[\]】].*$", "", text)      # [07] 集号
+    text = re.sub(r"[\[【(（][^\]】)）]*(?:1080|720|2160|4K|WebRip|HEVC|AAC|简|繁|字幕)[^\]】)）]*[\]】)）].*$",
+                  "", text, flags=re.I)
+    text = text.strip(" -–—·")
+    return text or fallback
+
+
+def search_anime(keyword, params, fetcher=None, max_requests=4):
+    """搜番剧（蜜柑公开搜索 RSS），原词无果自动多路模糊重试。
+
+    返回候选列表（按相关度排序）；串行请求、单请求超时 5 秒、最多 4 路，
+    总时长压在页面动作 15 秒上限内。某一命中相关度够高就提前停。
+    """
+    return search_anime_detail(keyword, params, fetcher, max_requests)["results"]
+
+
+def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
+    keyword = _clean_text(keyword)
+    if not keyword:
+        return {"results": [], "suggestions": [], "tried": []}
+    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=5))
+    variants = search_variants(keyword)
+    found, tried = {}, []
+    for variant in variants[:max_requests]:
+        tried.append(variant)
+        url = MIKAN_TEMPLATE.format(keyword=urllib.parse.quote(variant))
+        try:
+            items = parse_feed(fetcher(url))
+        except Exception:
+            continue
+        for item in items:
+            season, ep = parse_episode(item["title"])
+            name = extract_show_name(item["title"], variant)
+            key = normalize_title(name)
+            if not key:
+                continue
+            # 只按原词算相关度（宽词如「魔力」命中不虚高），变体命中给小加成
+            score = _relevance(keyword, name) + (0.05 if normalize_title(variant) in normalize_title(name) else 0)
+            row = found.get(key)
+            if row is None:
+                row = found[key] = {
+                    "title": name, "season": season or 1, "latest_ep": 0,
+                    # 订阅源用登记名搜，保证后续检查只收这部番；
+                    # 关键词同理，避免「魔力」这类宽词误收别的番。
+                    "feed_url": MIKAN_TEMPLATE.format(keyword=urllib.parse.quote(name)),
+                    "keyword": name, "samples": [], "score": score,
+                }
+            row["score"] = max(row["score"], score)
+            row["latest_ep"] = max(row["latest_ep"], ep or 0)
+            if len(row["samples"]) < 3 and item["title"][:120] not in row["samples"]:
+                row["samples"].append(item["title"][:120])
+        if found and max(r["score"] for r in found.values()) >= 0.5:
+            break
+    results = sorted(found.values(),
+                     key=lambda r: (-r["score"], -r["latest_ep"], r["title"]))[:20]
+    best = results[0]["score"] if results else 0
+    suggestions = [v for v in variants if v not in tried][:6] if best < 0.5 else []
+    return {"results": results, "suggestions": suggestions, "tried": tried}
 
 
 # ---------------------------------------------------------------- 入口与页面动作
@@ -1046,7 +1191,7 @@ def handle_page_action(action, payload, context):
         save_state(state, context)
         return dashboard(state, params)
     if action == "search_anime":
-        return {"results": search_anime(payload.get("keyword", ""), params)}
+        return search_anime_detail(payload.get("keyword", ""), params)
     if action == "check_now":
         result = check_all(state, params)
         save_state(state, context)
