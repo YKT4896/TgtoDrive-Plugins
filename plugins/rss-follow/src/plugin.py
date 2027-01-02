@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.13 —— TgtoDrive 插件。
+"""自动追番 0.4.14 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.13"
+VERSION = "0.4.14"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -186,6 +186,7 @@ def default_state():
         "check_queue": [],
         "transfer_queue": [],
         "transfer_window": {},
+        "search_cache": {},
         "last_transfer_sub": "",
     }
 
@@ -259,6 +260,12 @@ def _migrate_legacy(raw):
                                    if isinstance(x, dict) and x.get("link")][:1000]
         if not isinstance(state.get("transfer_window"), dict):
             state["transfer_window"] = {}
+        if not isinstance(state.get("search_cache"), dict):
+            state["search_cache"] = {}
+        if len(state["search_cache"]) > 50:
+            for k in sorted(state["search_cache"],
+                            key=lambda k: (state["search_cache"][k] or {}).get("ts") or 0)[:-50]:
+                del state["search_cache"][k]
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -1178,23 +1185,25 @@ def record_spec(sub, ep, title, wash=False):
 # 我们此前慢的真因是心跳每分钟只交1集+每轮3集+续补等30分钟，间隔本身不长。）
 FILL_SPEEDS = {
     # 每部每轮 / 全轮 / 提交间隔秒 / 每批(每分钟心跳)提交集数 / 续补等待秒
-    "slow":   {"per_sub": 6,  "total": 12, "interval": 5, "batch": 2, "refill": 600},
-    "normal": {"per_sub": 12, "total": 24, "interval": 3, "batch": 3, "refill": 180},
-    "fast":   {"per_sub": 30, "total": 60, "interval": 2, "batch": 5, "refill": 60},
+    # 0.4.14 用户定版：搜索不考虑防风控；转存大幅放开默认快档，
+    # 只保留遇429/770004立即停冷却这一道保险，不硬刷。
+    "slow":   {"per_sub": 12, "total": 24,  "interval": 3,   "batch": 3,  "refill": 300},
+    "normal": {"per_sub": 24, "total": 48,  "interval": 1,   "batch": 6,  "refill": 60},
+    "fast":   {"per_sub": 60, "total": 120, "interval": 0.5, "batch": 15, "refill": 30},
 }
-FILL_SPEED_LABELS = {"slow": "慢（最稳）", "normal": "正常（推荐）",
-                     "fast": "快（提交更密，限流风险更高）"}
+FILL_SPEED_LABELS = {"slow": "慢（最稳）", "normal": "正常",
+                     "fast": "快（默认，遇限流自动停下冷却）"}
 
 
 def fill_speed_of(params):
-    v = str((params or {}).get("fill_speed") or "normal")
-    return v if v in FILL_SPEEDS else "normal"
+    v = str((params or {}).get("fill_speed") or "fast")
+    return v if v in FILL_SPEEDS else "fast"
 
 
 def rate_limits(params):
     """补齐/洗版限速三档，默认正常。429/770004 仍立即停轮冷却。"""
     if params.get("_page"):
-        return {"per_sub": 3, "total": 6, "interval": 2, "batch": 3, "refill": 180}
+        return {"per_sub": 15, "total": 30, "interval": 0.5, "batch": 15, "refill": 30}
     return dict(FILL_SPEEDS[fill_speed_of(params)])
 
 
@@ -1748,80 +1757,104 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
     return [], "", last_err
 
 
-def search_sites(keyword, state, params, fetcher=None):
-    """站点瀑布搜索：按优先级逐站查，前站够好就停，无效才下一站。
+SEARCH_CACHE_TTL = 600  # 同一词10分钟内复用结果，秒出卡
 
-    顺序：蜜柑计划（搜索RSS+编号）→动漫花园→ACG.RIP镜像站→Nyaa→
-    ACG.RIP→自加站。只搜几个字（如「葬送的」）蜜柑搜索RSS本身就能
-    命中；原词无果/太弱时先在本站换核心词变体扩展（译名不同时
-    「借出去的魔力要用【分期还款】强制征收」靠核心词命中登记名），
-    本站实在无效才去下一站。结果统一去重合并，一部番一张卡。
-    返回 (结果, 错误列表, 有无启用站, 瀑布记录大白话)。
+
+def search_sites(keyword, state, params, fetcher=None):
+    """多站并发竞速搜索（0.4.14 用户定版：搜索不考虑防风控）。
+
+    全部启用站同时查，谁先回来谁先算；蜜柑等优先站结果够好
+    （相关度>=0.7）就立刻出卡不等慢站。原词太弱时核心词变体
+    并发打蜜柑+动漫花园（短词/译名差异）。同一词10分钟走缓存。
+    单站超时2.5秒、总封顶5秒。返回 (结果, 错误, 有无站, 记录)。
     """
-    deadline = time.time() + 8
+    import copy
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    sites = enabled_sites(state)
+    cache_key = normalize_title(keyword)
+    cache = state.setdefault("search_cache", {})
+    hit = cache.get(cache_key) or {}
+    if hit.get("results") and _now() - int(hit.get("ts") or 0) < SEARCH_CACHE_TTL:
+        return (copy.deepcopy(hit["results"]), [], bool(sites),
+                "刚搜过，直接用10分钟内的结果")
+    deadline = time.time() + 5
     params = {**params, "_fetch_deadline": deadline}
     errors, trail, all_rows = [], [], []
-    sites = enabled_sites(state)
 
     def best_score(rows):
         return max((r.get("score") or 0 for r in rows), default=0)
 
-    for index, site in enumerate(sites):
-        if time.time() > deadline:
-            trail.append(f"{site['name']}没来得及查（搜索超时保护）")
-            break
-        if index:
-            time.sleep(0.2)  # 串行限速，不连打资源站
-        site_rows, site_err, tried = [], "", [keyword]
-        rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
-        site_rows, site_err = rows, err
-        for row in site_rows:
+    def one(site, kw):
+        f = fetcher or make_fetcher(params, timeout=2.5)
+        try:
+            rows, pattern, err = search_one_site(site, kw, params, f, deadline)
+        except Exception as exc:
+            rows, pattern, err = [], "", _clean_text(exc, 100)
+        for row in rows:
             row["score"] = max(row.get("score") or 0, _relevance(keyword, row["title"]))
-        # 本站原词无果/太弱：先在本站扩展变体词（短词/译名差异靠这个），
-        # 只给前两个优先站和「还没任何结果」时扩展，省时间防风控
-        if best_score(site_rows) < 0.5 and (index < 2 or not all_rows):
-            for variant in search_variants(keyword)[1:5]:
-                if time.time() > deadline - 1:
-                    break
-                tried.append(variant)
-                time.sleep(0.2)
-                vrows, vpattern, verr = search_one_site(site, variant, params, fetcher, deadline)
-                pattern = pattern or vpattern
-                for row in vrows:
-                    row["score"] = max(row.get("score") or 0, _relevance(keyword, row["title"]))
-                site_rows.extend(vrows)
-                if best_score(site_rows) >= 0.5:
-                    break
-        if pattern and site.get("search_pattern") != pattern:
-            for saved in state.get("sites") or []:
-                if saved.get("id") == site.get("id"):
-                    saved["search_pattern"] = pattern  # 缓存模式，下次直达
-        for saved in state.get("sites") or []:
-            if saved.get("id") == site.get("id"):
-                saved["last_status"] = "ok" if site_rows else ("error" if site_err else "empty")
-                saved["last_error"] = friendly_error(site_err) if site_err else ""
-                saved["last_check"] = _now()
-        for row in site_rows:
             row["source"] = f"资源站「{site['name']}」"
             row["sources"] = [row["source"]]
             row.pop("_items", None)
-        all_rows.extend(site_rows)
-        deduped = dedupe_search_results(all_rows)
-        if site_rows:
-            trail.append(f"{site['name']}找到 {len(dedupe_search_results(site_rows))} 部"
-                         + (f"（换词试了{'、'.join(tried[1:])}）" if len(tried) > 1 else ""))
-        elif site_err:
-            errors.append(f"资源站「{site['name']}」：{friendly_error(site_err)}")
-            trail.append(f"{site['name']}查不了（{friendly_error(site_err)}），去下一站")
-        else:
-            trail.append(f"{site['name']}没找到，去下一站")
-        # 瀑布早停：前站结果够好够全就停，不再查后面的站
-        if deduped and best_score(deduped) >= 0.7:
-            if index < len(sites) - 1:
-                trail.append("结果够好了，不再查后面的站")
-            break
+        return site, rows, pattern, err
+
+    def race(jobs, stop_score=0.7):
+        """并发竞速：够好就停，不等最慢的站。"""
+        outcomes = []
+        if not jobs:
+            return outcomes
+        pool = ThreadPoolExecutor(max_workers=min(10, len(jobs)))
+        futures = [pool.submit(one, site, kw) for site, kw in jobs]
+        try:
+            for fut in as_completed(futures, timeout=max(0.1, deadline - time.time())):
+                outcomes.append(fut.result())
+                rows = [r for _s, rs, _p, _e in outcomes for r in rs]
+                # 蜜柑回来且够好就出卡（编号/海报最准）；别的站先回来
+                # 再等蜜柑一小会儿，不为慢站干等、也不丢分季海报
+                mikan_done = any(s.get("id") == MIKAN_SITE_ID
+                                 for s, _rs, _p, _e in outcomes)
+                if best_score(rows) >= stop_score and (mikan_done or stop_score < 0.7):
+                    break
+        except Exception:
+            pass
+        pool.shutdown(wait=False)
+        return outcomes
+
+    # 分层竞速：先蜜柑/动漫花园/镜像站并发，够好出卡；
+    # 不够好才并发查 Nyaa/ACG.RIP/自加站（杂质卡少、速度快）
+    tier1, tier2 = sites[:3], sites[3:]
+    outcomes = race([(site, keyword) for site in tier1])
+    if best_score([r for _s, rs, _p, _e in outcomes for r in rs]) < 0.7 and tier2:
+        outcomes += race([(site, keyword) for site in tier2])
+    for site, rows, pattern, err in outcomes:
+        all_rows.extend(rows)
+        if rows:
+            trail.append(f"{site['name']}找到 {len(dedupe_search_results(rows))} 部")
+        elif err:
+            errors.append(f"资源站「{site['name']}」：{friendly_error(err)}")
+            trail.append(f"{site['name']}查不了")
+        for saved in state.get("sites") or []:
+            if saved.get("id") == site.get("id"):
+                if pattern:
+                    saved["search_pattern"] = pattern
+                saved["last_status"] = "ok" if rows else ("error" if err else "empty")
+                saved["last_error"] = friendly_error(err) if err else ""
+                saved["last_check"] = _now()
+    # 太弱才换词：变体并发打蜜柑+动漫花园
+    if best_score(all_rows) < 0.5 and time.time() < deadline - 0.3:
+        variants = search_variants(keyword)[1:4]
+        jobs = [(site, v) for v in variants for site in sites[:2]]
+        tried = []
+        for site, rows, pattern, err in race(jobs, stop_score=0.5):
+            if rows:
+                all_rows.extend(rows)
+                tried.append(site["name"])
+        if tried:
+            trail.append(f"换核心词在{'、'.join(dict.fromkeys(tried))}找到")
     results = dedupe_search_results(all_rows)[:20]
-    return results, errors, bool(sites), "；".join(trail)
+    if results:
+        cache[cache_key] = {"ts": _now(), "results": copy.deepcopy(results)}
+    return results, errors, bool(sites), "；".join(trail) or "各站都没找到"
+
 
 def _fetch_site_source(sub, state, params, site, fetcher, deadline):
     """查一个资源站找这部番的条目。返回 (items, errors)。"""
@@ -1850,17 +1883,16 @@ def _fetch_site_source(sub, state, params, site, fetcher, deadline):
                 chosen.append(item)
                 if len(chosen) >= 24:
                     break
-            for item in chosen:
-                if time.time() > deadline:
-                    break
+            def _detail(item):
                 try:
                     links = extract_links(fetcher(item["detail_url"]))
+                    if links:
+                        item["links"] = list(dict.fromkeys(links))
                 except Exception as exc:
                     errors.append(f"资源站「{site['name']}」详情页读取失败：{friendly_error(exc)}")
-                    continue
-                if links:
-                    item["links"] = list(dict.fromkeys(links))
-                time.sleep(0.1)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_detail, chosen))
         for item in raw_items:
             items.append({**item, "source": f"资源站「{site['name']}」"})
     return items, errors
@@ -1877,8 +1909,6 @@ def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
     for index, site in enumerate(sites):
         if items and _targets_covered(state, sub, params, items):
             break  # 瀑布早停：前站找齐目标集，后面的站不查
-        if index:
-            time.sleep(0.1)  # 串行限速
         if time.time() > deadline:
             errors.append(f"资源站「{site['name']}」本轮没来得及查，下轮继续")
             continue
@@ -2330,8 +2360,6 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", 
         for source_index, (label, url) in enumerate(sources):
             if params.get("_fetch_deadline") and time.time() > params["_fetch_deadline"]:
                 break
-            if source_index:
-                time.sleep(0.1)  # 串行限速
             if url in seen_urls:
                 continue
             seen_urls.add(url)
@@ -3197,7 +3225,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
     task = state.get("check_task")
     deadline = time.time() + time_budget
     params = {**params, "_fetch_deadline": deadline}
-    fetcher = fetcher or make_fetcher(params, timeout=2)
+    fetcher = fetcher or make_fetcher(params, timeout=2.5)
     limits0 = rate_limits(effective_params(state, params))
     sleep_fn = params.get("_sleep") or (time.sleep if submitter is None
                                         or submitter is submit_transfer
@@ -3328,8 +3356,7 @@ def advance_check_task(state, params, context=None, fetcher=None, submitter=None
                     break
                 if time.time() >= deadline:
                     break  # 本批时间到，返回让页面动作插队，下分钟继续
-                time.sleep(0.1)  # 来源之间串行限速
-                continue
+                continue  # 0.4.14 查找不设防风控间隔，来源连着查
             # 来源查完：选源+限速转存（dry_run 语义与旧 check_all 一致）
             try:
                 dry = not params.get("active", True) and not task.get("only_id")
@@ -4275,7 +4302,7 @@ def handle_page_action(action, payload, context):
         return dashboard(state, params)
     if action == "search_anime":
         keyword = payload.get("keyword", "")
-        params = {**params, "_fetch_deadline": time.time() + 7}
+        params = {**params, "_fetch_deadline": time.time() + 6}
         site_results, site_errors, has_sites, trail = search_sites(keyword, state, params)
         if site_results:
             detail = {"results": site_results, "suggestions": [], "tried": [],
@@ -4301,34 +4328,32 @@ def handle_page_action(action, payload, context):
             if not detail.get("suggestions"):
                 detail["suggestions"] = search_variants(keyword)[1:5]
         cache = state.setdefault("poster_cache", {})
-        poster_deadline = time.time() + 4  # 搜索总时长封顶，海报补不完先出卡片
-        for row in detail["results"][:6]:
-            if time.time() > poster_deadline:
-                break
+        # 海报并发补（0.4.14）：前6张同时认编号/拿封面，总封顶1.5秒，
+        # 补不完先出卡不阻塞；每季哈希不同，S2拿S2封面不变。
+        poster_deadline = time.time() + 2
+        pparams = {**params, "_fetch_deadline": poster_deadline}
+
+        def enrich(row):
             row["poster"] = normalize_poster_url(row.get("poster"))
             if not int(row.get("mikan_id") or 0) and row.get("episode_hash"):
-                # 每季单集哈希不同：先认出各自蜜柑编号，S2 才能拿 S2 封面
-                ep = fetch_episode_meta(str(row["episode_hash"]), params)
+                ep = fetch_episode_meta(str(row["episode_hash"]), pparams)
                 if ep.get("mikan_id"):
                     row["mikan_id"] = int(ep["mikan_id"])
                 if ep.get("poster"):
                     row["poster"] = ep["poster"]
-            if int(row.get("mikan_id") or 0):
-                # 蜜柑正规路子：编号查公开接口补封面/年份/总集数/星期，
-                # 专属 RSS 挂上，编号贯穿到订阅检查；封面以编号为准覆盖通用图
-                meta = fetch_mikan_meta(int(row["mikan_id"]), params)
+            if int(row.get("mikan_id") or 0) and not row.get("poster"):
+                meta = fetch_mikan_meta(int(row["mikan_id"]), pparams)
                 if meta:
                     row["poster"] = meta.get("poster") or row["poster"] or ""
                     row["year"] = row.get("year") or meta.get("year") or ""
                     row["total_eps"] = meta.get("total_eps") or row.get("total_eps") or 0
                     row["air_weekday"] = meta.get("weekday") or row.get("air_weekday") or 0
+            if int(row.get("mikan_id") or 0):
                 feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(row['mikan_id'])}"
                 row["feeds"] = list(dict.fromkeys((row.get("feeds") or []) + [feed]))
                 row["feed_url"] = row.get("feed_url") or feed
             if not row.get("poster"):
-                meta = fetch_poster_meta(row["title"],
-                                         {**params, "_fetch_deadline": poster_deadline},
-                                         cache=cache,
+                meta = fetch_poster_meta(row["title"], pparams, cache=cache,
                                          mikan_id=int(row.get("mikan_id") or 0),
                                          episode_hash=str(row.get("episode_hash") or ""),
                                          season=int(row.get("season") or 1))
@@ -4336,6 +4361,18 @@ def handle_page_action(action, payload, context):
                 row["year"] = row.get("year") or meta.get("year") or ""
                 if meta.get("mikan_id"):
                     row["mikan_id"] = int(meta["mikan_id"])
+            return row
+
+        head = detail["results"][:6]
+        if head:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=len(head))
+            try:
+                list(pool.map(enrich, head,
+                              timeout=max(0.1, poster_deadline - time.time())))
+            except Exception:
+                pass
+            pool.shutdown(wait=False)
         for row in detail["results"]:
             row["subscribed"] = any(
                 (int(row.get("mikan_id") or 0) and int(x.get("mikan_id") or 0) == int(row["mikan_id"]))
@@ -4374,7 +4411,7 @@ def handle_page_action(action, payload, context):
                                      "fill_speed", "wash_enabled")
                                     if k in payload}
             if state["global_pick"].get("fill_speed") not in FILL_SPEEDS:
-                state["global_pick"]["fill_speed"] = "normal"
+                state["global_pick"]["fill_speed"] = "fast"
             state["global_pick"]["wash_enabled"] = bool(state["global_pick"].get("wash_enabled", True))
             state["global_pick"]["allow_collection"] = bool(state["global_pick"].get("allow_collection", False))
             add_event(state, "settings", "全局选择已保存。" + rules_summary(state, params))
