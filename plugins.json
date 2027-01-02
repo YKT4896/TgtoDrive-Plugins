@@ -2,24 +2,6 @@
  "schema_version": 1,
  "plugins": [
   {
-   "id": "media-rescue",
-   "name": "整理增强",
-   "version": "0.1.0",
-   "description": "用 TTD 已配置的 TMDB 补全 115 影片名称。默认手动检测、原地改名。手动处理成功后可开启定时任务。",
-   "author": "一颗糖",
-   "category": "影视整理",
-   "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/media-rescue",
-   "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/media-rescue-v0.1.0/media-rescue-v0.1.0.zip",
-   "sha256": "303b8ceb8a89b510153943c0defbbdd29acb7e2e8a23a8bc69a48478894232fe",
-   "size": 35113,
-   "python_requires": ">=3.13",
-   "requirements": [
-    "p115client>=0.0.9.0.2"
-   ],
-   "status": "active",
-   "notice": "仅支持 115。默认手动、仅改名，页面内确认执行，支持自定义命名模板与撤销改名；手动成功一次后可开启自动处理。真实网盘尚未实测。"
-  },
-  {
    "id": "mikan-rss",
    "name": "自动追番",
    "version": "0.4.18",
