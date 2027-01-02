@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.14 —— TgtoDrive 插件。
+"""自动追番 0.4.15 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.14"
+VERSION = "0.4.15"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -187,6 +187,7 @@ def default_state():
         "transfer_queue": [],
         "transfer_window": {},
         "search_cache": {},
+        "poster_neg_purge_0415": True,
         "last_transfer_sub": "",
     }
 
@@ -262,6 +263,17 @@ def _migrate_legacy(raw):
             state["transfer_window"] = {}
         if not isinstance(state.get("search_cache"), dict):
             state["search_cache"] = {}
+        # 0.4.15：0.4.14 补图 2 秒封顶超时会把「没海报」写进 6 小时
+        # 负缓存、搜索缓存也存了无海报结果，海报被毒化一直不回来。
+        # 升级后一次性清掉负缓存与搜索缓存（正缓存保留），重新补图。
+        if not raw.get("poster_neg_purge_0415"):
+            state["poster_cache"] = {k: v for k, v in state["poster_cache"].items()
+                                     if isinstance(v, dict) and v.get("poster")}
+            state["search_cache"] = {}
+            for sub in state["subscriptions"]:
+                if not normalize_poster_url(sub.get("poster")):
+                    sub["poster_tried_at"] = 0
+            state["poster_neg_purge_0415"] = True
         if len(state["search_cache"]) > 50:
             for k in sorted(state["search_cache"],
                             key=lambda k: (state["search_cache"][k] or {}).get("ts") or 0)[:-50]:
@@ -1774,7 +1786,10 @@ def search_sites(keyword, state, params, fetcher=None):
     cache_key = normalize_title(keyword)
     cache = state.setdefault("search_cache", {})
     hit = cache.get(cache_key) or {}
-    if hit.get("results") and _now() - int(hit.get("ts") or 0) < SEARCH_CACHE_TTL:
+    # 缓存只认带海报的结果（0.4.15）：无海报的旧缓存当没缓存，
+    # 重新搜+补图，不把占位字毒化 10 分钟
+    if (hit.get("results") and _now() - int(hit.get("ts") or 0) < SEARCH_CACHE_TTL
+            and normalize_poster_url((hit["results"][0] or {}).get("poster"))):
         return (copy.deepcopy(hit["results"]), [], bool(sites),
                 "刚搜过，直接用10分钟内的结果")
     deadline = time.time() + 5
@@ -1851,8 +1866,8 @@ def search_sites(keyword, state, params, fetcher=None):
         if tried:
             trail.append(f"换核心词在{'、'.join(dict.fromkeys(tried))}找到")
     results = dedupe_search_results(all_rows)[:20]
-    if results:
-        cache[cache_key] = {"ts": _now(), "results": copy.deepcopy(results)}
+    # 不在这里写搜索缓存：此时还没补海报，存了就是无海报毒缓存。
+    # 调用方补完海报后只存带海报的结果（0.4.15）。
     return results, errors, bool(sites), "；".join(trail) or "各站都没找到"
 
 
@@ -4006,7 +4021,10 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
     key = f"mikan:{mikan_id}" if mikan_id else f"{normalize_title(title)}#s{season}"
     cached = _poster_cache_get(cache, key)
     if cached is not None:
-        return cached
+        # 负缓存不能挡住新线索：这次带了单集哈希/编号就重新认，
+        # 否则一次超时毒化 6 小时（0.4.14 海报消失根因之一）
+        if cached.get("poster") or not (episode_hash or mikan_id):
+            return cached
     fetcher = fetcher or make_fetcher(params, timeout=3)
     meta = {}
     if mikan_id:
@@ -4018,6 +4036,7 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
             meta = fetch_mikan_meta(mikan_id, params, fetcher) or ep
         elif ep.get("poster"):
             meta = ep
+    fetch_failed = False
     if not meta.get("poster") and title:
         poster, year, weekday = "", "", 0
         _cn = "一二三四五六七八九十"
@@ -4028,6 +4047,7 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
             try:
                 data = json.loads(fetcher(url))
             except Exception:
+                fetch_failed = True
                 continue
             best, best_score, best_year, best_wd = "", 0.0, "", 0
             for item in (data.get("list") or []):
@@ -4053,10 +4073,106 @@ def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episo
     meta.setdefault("mikan_id", mikan_id)
     meta.setdefault("source", "")
     meta["poster"] = normalize_poster_url(meta.get("poster"))
-    _poster_cache_put(cache, key, meta)
-    if mikan_id and key != f"mikan:{mikan_id}":
-        _poster_cache_put(cache, f"mikan:{mikan_id}", meta)
+    # 没找到海报时，只有「真查完了确实没有」才写负缓存；超时/网络
+    # 失败不写，否则一次抖动锁 6 小时没海报（0.4.15 修）
+    deadline = float(params.get("_fetch_deadline") or 0)
+    timed_out = bool(deadline and time.time() > deadline - 0.5)
+    if meta["poster"] or not (fetch_failed or timed_out):
+        _poster_cache_put(cache, key, meta)
+        if mikan_id and key != f"mikan:{mikan_id}":
+            _poster_cache_put(cache, f"mikan:{mikan_id}", meta)
     return meta
+
+
+
+def enrich_search_posters(results, state, params, budget=6.0):
+    """给搜索结果前几张补分季海报，出卡必须带图（0.4.15）。
+
+    0.4.14 回归根因：补图总封顶 2 秒，NAS 经代理时单集页→编号→
+    封面串行链跑不完就放弃出占位字，还把没海报写进负缓存/搜索
+    缓存毒化后续。现在：海报正缓存先秒填；每行只走一遍
+    单集页→蜜柑编号封面→Bangumi 分季兜底（不重复请求）；
+    多行并发，总预算默认 6 秒（页面动作 15 秒内，搜索已占的
+    时间由调用方扣掉）；补到的海报写正缓存，下次秒出。
+    """
+    cache = state.setdefault("poster_cache", {})
+    head = list(results or [])[:6]
+    if not head:
+        return results
+    deadline = time.time() + max(0.5, budget)
+    pparams = {**params, "_fetch_deadline": deadline}
+
+    def prefill(row):
+        row["poster"] = normalize_poster_url(row.get("poster"))
+        if row["poster"]:
+            return True
+        season = int(row.get("season") or 1)
+        for key in (f"mikan:{int(row['mikan_id'])}" if int(row.get("mikan_id") or 0) else "",
+                    f"{normalize_title(row.get('title'))}#s{season}"):
+            if not key:
+                continue
+            hit = _poster_cache_get(cache, key)
+            if hit and hit.get("poster"):
+                row["poster"] = hit["poster"]
+                row["year"] = row.get("year") or hit.get("year") or ""
+                if hit.get("mikan_id") and not int(row.get("mikan_id") or 0):
+                    row["mikan_id"] = int(hit["mikan_id"])
+                return True
+        return False
+
+    def enrich(row):
+        if prefill(row):
+            pass
+        else:
+            if not int(row.get("mikan_id") or 0) and row.get("episode_hash"):
+                ep = fetch_episode_meta(str(row["episode_hash"]), pparams)
+                if ep.get("mikan_id"):
+                    row["mikan_id"] = int(ep["mikan_id"])
+                if ep.get("poster"):
+                    row["poster"] = ep["poster"]
+            if int(row.get("mikan_id") or 0) and not row.get("poster"):
+                meta = fetch_mikan_meta(int(row["mikan_id"]), pparams)
+                if meta:
+                    row["poster"] = meta.get("poster") or ""
+                    row["year"] = row.get("year") or meta.get("year") or ""
+                    row["total_eps"] = meta.get("total_eps") or row.get("total_eps") or 0
+                    row["air_weekday"] = meta.get("weekday") or row.get("air_weekday") or 0
+            if not row.get("poster"):
+                # Bangumi 分季兜底：不再重复打单集页/编号接口
+                meta = fetch_poster_meta(row["title"], pparams, cache=cache,
+                                         season=int(row.get("season") or 1))
+                row["poster"] = meta.get("poster") or ""
+                row["year"] = row.get("year") or meta.get("year") or ""
+        if int(row.get("mikan_id") or 0):
+            feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(row['mikan_id'])}"
+            row["feeds"] = list(dict.fromkeys((row.get("feeds") or []) + [feed]))
+            row["feed_url"] = row.get("feed_url") or feed
+        if row.get("poster"):
+            meta = {"poster": row["poster"], "year": row.get("year") or "",
+                    "weekday": int(row.get("air_weekday") or 0),
+                    "total_eps": int(row.get("total_eps") or 0),
+                    "mikan_id": int(row.get("mikan_id") or 0), "source": "mikan"}
+            _poster_cache_put(cache, f"{normalize_title(row.get('title'))}#s{int(row.get('season') or 1)}", meta)
+            if int(row.get("mikan_id") or 0):
+                _poster_cache_put(cache, f"mikan:{int(row['mikan_id'])}", meta)
+        return row
+
+    todo = [r for r in head if not prefill(r)]
+    # prefill 已填好的也要补 feeds/正缓存一致性，走一遍 enrich 的尾巴
+    done = [r for r in head if r.get("poster")]
+    for row in done:
+        enrich(row)
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        pool = ThreadPoolExecutor(max_workers=len(todo))
+        futures = [pool.submit(enrich, row) for row in todo]
+        try:
+            for fut in as_completed(futures, timeout=max(0.1, deadline - time.time())):
+                fut.result()
+        except Exception:
+            pass
+        pool.shutdown(wait=False)
+    return results
 
 
 def backfill_mikan_id(sub, params, fetcher=None):
@@ -4125,7 +4241,10 @@ def ensure_posters(state, params, fetcher=None, limit=3):
         meta = fetch_poster_meta(sub.get("title") or sub.get("keyword"), params,
                                  fetcher, cache, mikan_id=int(sub.get("mikan_id") or 0),
                                  season=int(sub.get("season") or 1))
-        sub["poster_tried_at"] = _now()
+        # 超时没查完不记 tried_at，下轮心跳接着补，不锁 6 小时
+        _dl = float(params.get("_fetch_deadline") or 0)
+        if meta.get("poster") or not (_dl and time.time() > _dl - 0.5):
+            sub["poster_tried_at"] = _now()
         if meta.get("mikan_id") and not sub.get("mikan_id"):
             sub["mikan_id"] = int(meta["mikan_id"])
         if meta.get("weekday") and not sub.get("air_weekday"):
@@ -4208,6 +4327,7 @@ def handle_page_action(action, payload, context):
         cache = state.setdefault("poster_cache", {})
         cache.pop(f"mikan:{sub.get('mikan_id')}", None)
         cache.pop(normalize_title(sub["title"]), None)
+        cache.pop(f"{normalize_title(sub['title'])}#s{int(sub.get('season') or 1)}", None)
         if not int(sub.get("mikan_id") or 0):
             backfill_mikan_id(sub, params)
         if not normalize_poster_url(sub.get("poster")):
@@ -4302,6 +4422,7 @@ def handle_page_action(action, payload, context):
         return dashboard(state, params)
     if action == "search_anime":
         keyword = payload.get("keyword", "")
+        search_started = time.time()
         params = {**params, "_fetch_deadline": time.time() + 6}
         site_results, site_errors, has_sites, trail = search_sites(keyword, state, params)
         if site_results:
@@ -4327,52 +4448,21 @@ def handle_page_action(action, payload, context):
                               "④手动加 RSS 备用。")
             if not detail.get("suggestions"):
                 detail["suggestions"] = search_variants(keyword)[1:5]
-        cache = state.setdefault("poster_cache", {})
-        # 海报并发补（0.4.14）：前6张同时认编号/拿封面，总封顶1.5秒，
-        # 补不完先出卡不阻塞；每季哈希不同，S2拿S2封面不变。
-        poster_deadline = time.time() + 2
-        pparams = {**params, "_fetch_deadline": poster_deadline}
-
-        def enrich(row):
-            row["poster"] = normalize_poster_url(row.get("poster"))
-            if not int(row.get("mikan_id") or 0) and row.get("episode_hash"):
-                ep = fetch_episode_meta(str(row["episode_hash"]), pparams)
-                if ep.get("mikan_id"):
-                    row["mikan_id"] = int(ep["mikan_id"])
-                if ep.get("poster"):
-                    row["poster"] = ep["poster"]
-            if int(row.get("mikan_id") or 0) and not row.get("poster"):
-                meta = fetch_mikan_meta(int(row["mikan_id"]), pparams)
-                if meta:
-                    row["poster"] = meta.get("poster") or row["poster"] or ""
-                    row["year"] = row.get("year") or meta.get("year") or ""
-                    row["total_eps"] = meta.get("total_eps") or row.get("total_eps") or 0
-                    row["air_weekday"] = meta.get("weekday") or row.get("air_weekday") or 0
-            if int(row.get("mikan_id") or 0):
-                feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(row['mikan_id'])}"
-                row["feeds"] = list(dict.fromkeys((row.get("feeds") or []) + [feed]))
-                row["feed_url"] = row.get("feed_url") or feed
-            if not row.get("poster"):
-                meta = fetch_poster_meta(row["title"], pparams, cache=cache,
-                                         mikan_id=int(row.get("mikan_id") or 0),
-                                         episode_hash=str(row.get("episode_hash") or ""),
-                                         season=int(row.get("season") or 1))
-                row["poster"] = meta.get("poster") or ""
-                row["year"] = row.get("year") or meta.get("year") or ""
-                if meta.get("mikan_id"):
-                    row["mikan_id"] = int(meta["mikan_id"])
-            return row
-
-        head = detail["results"][:6]
-        if head:
-            from concurrent.futures import ThreadPoolExecutor
-            pool = ThreadPoolExecutor(max_workers=len(head))
-            try:
-                list(pool.map(enrich, head,
-                              timeout=max(0.1, poster_deadline - time.time())))
-            except Exception:
-                pass
-            pool.shutdown(wait=False)
+        # 海报必须带图出卡（0.4.15）：预算扣掉搜索已用时间，
+        # 总量约 12 秒内（页面动作上限 15 秒），不再 2 秒放弃占位字
+        budget = max(3.0, min(7.0, 12.0 - (time.time() - search_started)))
+        enrich_search_posters(detail["results"], state, params, budget=budget)
+        # 搜索缓存只存带海报的结果：前两张没补到图就不缓存，
+        # 下次重新搜+补，不把无海报结果毒化 10 分钟
+        if detail.get("source") == "site" and detail["results"]:
+            import copy as _copy
+            head = detail["results"][:2]
+            scache = state.setdefault("search_cache", {})
+            if all(normalize_poster_url(r.get("poster")) for r in head):
+                scache[normalize_title(keyword)] = {
+                    "ts": _now(), "results": _copy.deepcopy(detail["results"])}
+            else:
+                scache.pop(normalize_title(keyword), None)
         for row in detail["results"]:
             row["subscribed"] = any(
                 (int(row.get("mikan_id") or 0) and int(x.get("mikan_id") or 0) == int(row["mikan_id"]))
