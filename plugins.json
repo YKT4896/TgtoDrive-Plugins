@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "description": "订阅番剧：先搜你的资源站找新集，查不到再用 RSS 备用。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.0/mikan-rss-v0.4.0.zip",
-      "sha256": "9f3730bb42499d0d61b0f3312dda1306559cc823d668c38d00a243e2449a23e4",
-      "size": 47125,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.1/mikan-rss-v0.4.1.zip",
+      "sha256": "22971392e2909032565b114105ad094ee703b92166b68fb3b48a4562172397e0",
+      "size": 54304,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.4.0 界面布局对齐追更订阅体验：深色横幅、海报墙卡片、筛选行搜索图标、点海报看单部记录、记录分组、设置分组卡与悬浮保存条、已完结批量取消。海报只走蜜柑/Bangumi，不碰 TMDB。"
+      "notice": "0.4.1 海报修复+可靠性增强：海报按蜜柑编号直达、图链转 https、走 TTD 全局代理、裂图自动修、失败 6 小时重试；检查前核库存、转存防重账本与回执核对、资源站添加试搜验证。海报只走蜜柑/Bangumi。"
     }
   ]
 }

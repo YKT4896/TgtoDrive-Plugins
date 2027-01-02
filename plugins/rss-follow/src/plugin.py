@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.0 —— TgtoDrive 插件。
+"""自动追番 0.4.1 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -34,6 +34,34 @@ POSTER_HOSTS = ("mikanani.me", "mikanime.tv", "lain.bgm.tv")
 def poster_allowed(url):
     host = urllib.parse.urlparse(str(url or "")).netloc.lower()
     return any(host == h or host.endswith("." + h) for h in POSTER_HOSTS)
+
+
+def normalize_poster_url(url):
+    """海报地址入库前统一：放行域名转 https 并校验路径，其余返回空。
+
+    Bangumi 旧接口返回 http://lain.bgm.tv/...，TTD 页面只放行 https，
+    原样存会裂图。相对路径由调用方先拼域名。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlparse(text)
+    host = parsed.netloc.lower()
+    if parsed.scheme not in ("http", "https"):
+        return ""
+    if not any(host == h or host.endswith("." + h) for h in POSTER_HOSTS):
+        return ""
+    path = parsed.path or ""
+    if len(path) < 5 or not re.search(r"\.(?:jpe?g|png|webp)$", path, re.I):
+        return ""
+    return urllib.parse.urlunparse(("https", host, path, "", parsed.query, ""))
+
+
+def mikan_id_from_url(url):
+    """从蜜柑链接认番剧编号：/Home/Bangumi/4060、bangumiId=4060 等。"""
+    text = str(url or "")
+    m = re.search(r"(?:bangumiId=|/Home/Bangumi/|/api/v1/bangumi/|\"bangumiId\"\s*:\s*)(\d{1,8})", text)
+    return int(m.group(1)) if m else 0
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -131,6 +159,8 @@ def default_state():
         "rss_monitors": [],
         "global_storage": {"provider": "115", "folder_id": "", "folder_path": ""},
         "poster_cache": {},
+        "transfer_ledger": {},
+        "inventory_cache": {},
         "global_pick": {},
         "seen_links": [],
         "jobs": [],
@@ -152,6 +182,10 @@ def _migrate_legacy(raw):
         state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
         if not isinstance(state.get("poster_cache"), dict):
             state["poster_cache"] = {}
+        if not isinstance(state.get("transfer_ledger"), dict):
+            state["transfer_ledger"] = {}
+        if not isinstance(state.get("inventory_cache"), dict):
+            state["inventory_cache"] = {}
         return state
     legacy = []
     for key in ("subscriptions", "shows", "follows", "items"):
@@ -170,6 +204,7 @@ def _migrate_legacy(raw):
             "season": item.get("season") or 1,
             "total_eps": item.get("total_eps") or item.get("total") or 0,
             "poster": item.get("poster") or item.get("cover") or "",
+            "mikan_id": item.get("mikan_id") or item.get("bangumi_id") or 0,
             "feed_url": item.get("feed_url") or item.get("rss") or item.get("url") or "",
             "keyword": item.get("keyword") or title,
             "enabled": item.get("enabled", True),
@@ -356,8 +391,12 @@ def new_subscription(data):
         "aliases": [_clean_text(a) for a in (data.get("aliases") or []) if _clean_text(a)][:8],
         "season": max(1, int(data.get("season") or 1)),
         "total_eps": max(0, int(data.get("total_eps") or 0)),
-        "poster": _clean_text(data.get("poster"), 500),
+        "poster": normalize_poster_url(data.get("poster")),
         "poster_tried_at": int(data.get("poster_tried_at") or 0),
+        "mikan_id": int(data.get("mikan_id") or 0) if str(data.get("mikan_id") or "").isdigit() else 0,
+        "poster_source": _clean_text(data.get("poster_source"), 20),
+        "poster_fix_count": int(data.get("poster_fix_count") or 0),
+        "poster_fix_at": int(data.get("poster_fix_at") or 0),
         "pick": data.get("pick") if isinstance(data.get("pick"), dict) else {},
         "source": data.get("source") if data.get("source") in ("rss", "site") else "rss",
         "feed_url": ([_clean_text(f, 1000) for f in (data.get("feeds") or []) if _clean_text(f, 1000)]
@@ -481,6 +520,12 @@ def parse_feed(xml_text):
                 url = child.get("url") or ""
                 if url:
                     fields.setdefault("torrent", url)
+                    if (child.get("type") or "").startswith("image/"):
+                        fields.setdefault("poster", url)
+            elif ctag in ("thumbnail", "content", "image"):
+                url = child.get("url") or (child.text or "").strip()
+                if url:
+                    fields.setdefault("poster", url)
         title = fields.get("title", "")
         if not title:
             continue
@@ -488,11 +533,23 @@ def parse_feed(xml_text):
         links = extract_links(blob)
         if fields.get("link") and link_kind(fields["link"]) != "other":
             links.insert(0, fields["link"])
+        poster = fields.get("poster") or ""
+        if not poster:
+            m = re.search(r"https?://(?:mikanani\.me|mikanime\.tv|lain\.bgm\.tv)/[^\s\"<>]+\.(?:jpe?g|png|webp)",
+                          blob, re.I)
+            poster = m.group(0) if m else ""
+        ep_hash = ""
+        hm = re.search(r"/Home/Episode/([A-Za-z0-9]+)", blob)
+        if hm:
+            ep_hash = hm.group(1)
         items.append({
             "title": title,
             "link": fields.get("link", ""),
             "links": list(dict.fromkeys(links)),
             "published": fields.get("pubdate") or fields.get("published") or fields.get("updated") or "",
+            "poster": normalize_poster_url(poster),
+            "mikan_id": mikan_id_from_url(blob),
+            "episode_hash": ep_hash,
         })
     return items
 
@@ -697,6 +754,80 @@ def http_get(url, proxy="", timeout=10):
         return resp.read().decode("utf-8", "replace")
 
 
+_PROXY_CACHE = {"proxy": None, "ts": 0, "working": None}
+
+
+def _proxy_from_payload(data, depth=0):
+    """从 TTD 全局代理接口的各种返回形状里认代理地址（认不出返回空）。"""
+    if depth > 3 or not isinstance(data, dict):
+        return ""
+    if data.get("enabled") is False or data.get("proxy_enabled") is False:
+        return ""
+    for key in ("proxy", "proxy_url", "http_proxy", "https_proxy", "url", "address"):
+        val = str(data.get(key) or "").strip()
+        if val.startswith(("http://", "https://", "socks")):
+            return val
+    host = str(data.get("host") or "").strip()
+    port = str(data.get("port") or "").strip()
+    if host and port.isdigit():
+        scheme = str(data.get("scheme") or data.get("type") or "http").strip().lower()
+        return f"{scheme}://{host}:{port}"
+    for key in ("settings", "data", "proxy_settings", "config"):
+        got = _proxy_from_payload(data.get(key), depth + 1)
+        if got:
+            return got
+    return ""
+
+
+def ttd_global_proxy(params):
+    """读 TTD 全局代理（/api/proxy_settings），缓存 10 分钟，失败不抛错。"""
+    now = _now()
+    if _PROXY_CACHE["proxy"] is not None and now - _PROXY_CACHE["ts"] < 600:
+        return _PROXY_CACHE["proxy"]
+    proxy = ""
+    try:
+        if str(params.get("token") or "").strip():
+            proxy = _proxy_from_payload(ttd_call(params, "/api/proxy_settings", timeout=3))
+    except Exception:
+        proxy = ""
+    _PROXY_CACHE.update(proxy=proxy, ts=now)
+    return proxy
+
+
+def proxy_candidates(params):
+    """代理顺序：插件手填 → TTD 全局代理 → 容器环境代理 → 直连。"""
+    cands = []
+    def add(v):
+        v = str(v or "").strip()
+        if v not in cands:
+            cands.append(v)
+    add(params.get("proxy"))
+    add(ttd_global_proxy(params))
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        add(os.getenv(key))
+    add("")
+    working = _PROXY_CACHE.get("working")
+    if working in cands:  # 上次成功的排前面，少等超时
+        cands.remove(working)
+        cands.insert(0, working)
+    return [c for c in cands if c] + [""]
+
+
+def make_fetcher(params, timeout=5):
+    """按代理顺序逐个试，任一成功记住，下次直达。"""
+    def fetch(url):
+        last = None
+        for proxy in proxy_candidates(params):
+            try:
+                body = http_get(url, proxy=proxy, timeout=timeout)
+                _PROXY_CACHE["working"] = proxy
+                return body
+            except Exception as exc:
+                last = exc
+        raise last or RuntimeError("请求失败")
+    return fetch
+
+
 def ttd_base_token(params):
     port = str(params.get("api_port") or "").strip()
     base = f"http://127.0.0.1:{int(port)}" if port.isdigit() else (
@@ -896,11 +1027,20 @@ def parse_site_html(html_text, base_url, keyword):
                     continue
                 season, ep = parse_episode(title)
                 k = normalize_title(name) + f"#{season or 1}"
+                cover = item.get("coverUrl") or item.get("cover") or item.get("poster") or ""
+                if cover and cover.startswith("/"):
+                    cover = "https://mikanani.me" + cover
                 row = rows.setdefault(k, {"title": name, "season": season or 1, "latest_ep": 0,
                                           "feed_url": "", "feeds": [], "keyword": name,
                                           "samples": [], "score": _relevance(keyword, name),
-                                          "poster": "", "year": "",
+                                          "poster": normalize_poster_url(cover), "year": "",
+                                          "mikan_id": int(item.get("bangumiId") or item.get("bangumi_id")
+                                                          or mikan_id_from_url(item.get("episodeUrl") or "") or 0),
                                           "detail_url": item.get("episodeUrl") or "", "_items": []})
+                if not row.get("poster") and cover:
+                    row["poster"] = normalize_poster_url(cover)
+                if not row.get("mikan_id"):
+                    row["mikan_id"] = int(item.get("bangumiId") or 0)
                 row["latest_ep"] = max(row["latest_ep"], ep or 0)
                 if item.get("hash"):
                     row["_items"].append({"title": title,
@@ -975,7 +1115,7 @@ def parse_site_html(html_text, base_url, keyword):
 
 def search_one_site(site, keyword, params, fetcher=None, deadline=None):
     """在一个资源站里搜番名。返回 (结果列表, 命中的搜索模式或空, 错误或空)。"""
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=3))
+    fetcher = fetcher or make_fetcher(params, timeout=3)
     last_err = ""
     for url in site_search_urls(site, keyword)[:6]:
         if deadline and time.time() > deadline:
@@ -998,7 +1138,11 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
                 row = rows.setdefault(k, {"title": name, "season": season or 1, "latest_ep": 0,
                                           "feed_url": url, "feeds": [url], "keyword": name,
                                           "samples": [], "score": _relevance(keyword, name),
-                                          "poster": "", "year": "", "detail_url": ""})
+                                          "poster": item.get("poster") or "",
+                                          "mikan_id": item.get("mikan_id") or 0,
+                                          "year": "", "detail_url": ""})
+                row["poster"] = row.get("poster") or item.get("poster") or ""
+                row["mikan_id"] = row.get("mikan_id") or item.get("mikan_id") or 0
                 row["latest_ep"] = max(row["latest_ep"], ep or 0)
                 row.setdefault("_items", []).append(item)
                 if len(row["samples"]) < 3:
@@ -1055,7 +1199,7 @@ def search_sites(keyword, state, params, fetcher=None):
 
 def site_items_for_sub(sub, state, params, fetcher=None):
     """检查时先搜资源站找这部番的资源条目（含可转存链接）。"""
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=5))
+    fetcher = fetcher or make_fetcher(params, timeout=5)
     keyword = sub.get("keyword") or sub["title"]
     items, errors = [], []
     deadline = time.time() + 60
@@ -1088,6 +1232,165 @@ def site_items_for_sub(sub, state, params, fetcher=None):
     return items, errors
 
 
+
+# ---------------------------------------------------------------- 库存核对与防重账本
+# 吸收老版机制：先核 TTD 的 Emby 库存再找资源；转存留账本防重复。
+# 接口异常一律回退现有逻辑，不报错、不阻塞检查。
+
+INVENTORY_PATHS = ("/api/media/inventory", "/api/media/inventory/items",
+                   "/api/media/inventory/shows")
+INVENTORY_TTL = 6 * 3600
+
+
+def _inventory_rows(data, out=None, depth=0):
+    out = [] if out is None else out
+    if depth > 4:
+        return out
+    if isinstance(data, list):
+        for item in data:
+            _inventory_rows(item, out, depth + 1)
+    elif isinstance(data, dict):
+        title = _clean_text(data.get("title") or data.get("name") or data.get("show_title"))
+        eps_raw = data.get("episodes") or data.get("owned_eps") or data.get("episode_numbers")
+        if title and isinstance(eps_raw, list):
+            eps = []
+            for e in eps_raw:
+                if isinstance(e, dict):
+                    v = e.get("ep") or e.get("episode") or e.get("episode_number") or e.get("index")
+                else:
+                    v = e
+                if str(v or "").isdigit() and int(v) > 0:
+                    eps.append(int(v))
+            season = data.get("season") or data.get("season_number") or 0
+            out.append({"title": title,
+                        "season": int(season) if str(season).isdigit() else 0,
+                        "eps": sorted(set(eps))})
+        for key in ("items", "shows", "data", "inventory", "results", "list"):
+            if key in data:
+                _inventory_rows(data[key], out, depth + 1)
+    return out
+
+
+def fetch_inventory(state, params, caller=None):
+    """读 TTD Emby 库存（缓存 6 小时，含失败负缓存）；异常返回空列表回退。"""
+    cache = state.setdefault("inventory_cache", {}) if isinstance(state, dict) else {}
+    if cache.get("ts") and _now() - int(cache["ts"]) < INVENTORY_TTL:
+        return cache.get("items") or []
+    items = []
+    if str(params.get("token") or "").strip() or caller:
+        for path in INVENTORY_PATHS:
+            try:
+                data = caller(params, path) if caller else ttd_call(params, path, timeout=5)
+            except Exception:
+                continue
+            items = _inventory_rows(data)
+            if items:
+                break
+    cache.update(ts=_now(), items=items)
+    return items
+
+
+def inventory_eps_for(sub, inventory):
+    names = {normalize_title(sub.get("title")), normalize_title(sub.get("keyword"))}
+    names |= {normalize_title(a) for a in sub.get("aliases") or []}
+    names.discard("")
+    eps = set()
+    for row in inventory or []:
+        if normalize_title(row.get("title")) not in names:
+            continue
+        if row.get("season") and int(row["season"]) != int(sub.get("season") or 1):
+            continue
+        eps |= set(row.get("eps") or [])
+    return sorted(eps)
+
+
+def apply_inventory(state, sub, params, inventory=None):
+    """把库存已有集数合并进订阅（只加不减）；返回新增集数。"""
+    if inventory is None:
+        inventory = params.get("_inventory")
+    if inventory is None:
+        inventory = fetch_inventory(state, params)
+    eps = inventory_eps_for(sub, inventory)
+    before = set(sub.get("owned_eps") or [])
+    merged = sorted(before | set(eps))
+    if merged != sorted(before):
+        sub["owned_eps"] = merged
+        add_event(state, "check",
+                  f"《{sub['title']}》库存核对：网盘里已有 {len(merged)} 集，不重复下载", sub["id"])
+    return len(set(merged) - before)
+
+
+def _receipt_summary(result):
+    if not isinstance(result, dict):
+        return {}
+    keep = {}
+    for key in ("submitted_count", "task_id", "id", "status", "provider",
+                "folder_id", "target_folder_id", "folder_path"):
+        if result.get(key) not in (None, ""):
+            keep[key] = str(result[key])[:200]
+    return keep
+
+
+def ledger_record(state, digest, status, sub_id="", ep=0, title="", storage=None, receipt=None):
+    ledger = state.setdefault("transfer_ledger", {})
+    entry = ledger.get(digest) or {}
+    entry.update(status=status, sub_id=sub_id, ep=int(ep or 0),
+                 title=_clean_text(title, 200), ts=_now(),
+                 provider=(storage or {}).get("provider") or entry.get("provider") or "",
+                 folder_id=str((storage or {}).get("folder_id") or entry.get("folder_id") or ""),
+                 receipt=receipt if receipt is not None else entry.get("receipt") or {})
+    ledger[digest] = entry
+    if len(ledger) > 5000:
+        for k in sorted(ledger, key=lambda k: ledger[k].get("ts") or 0)[:len(ledger) - 5000]:
+            del ledger[k]
+    return entry
+
+
+def ledger_blocks(state, digest):
+    """账本里已提交/已确认/结果不明的链接不再重发。"""
+    entry = (state.get("transfer_ledger") or {}).get(digest) or {}
+    return entry.get("status") in ("submitted", "confirmed", "unknown")
+
+
+def _ambiguous_error(exc):
+    text = str(exc).lower()
+    return any(w in text for w in ("timeout", "timed out", "超时", "connection",
+                                   "连接", "502", "503", "504", "eof", "reset"))
+
+
+def verify_receipt(params, receipt, caller=None):
+    """结果不明时先查 TTD 任务状态：返回 confirmed/failed/None（查不到）。"""
+    task_id = (receipt or {}).get("task_id") or (receipt or {}).get("id") or ""
+    if not task_id:
+        return None
+    for path in (f"/api/media/resources/tasks/{task_id}",
+                 f"/api/media/tasks/{task_id}"):
+        try:
+            data = caller(params, path) if caller else ttd_call(params, path, timeout=5)
+        except Exception:
+            continue
+        status = str((data or {}).get("status") or "").lower() if isinstance(data, dict) else ""
+        if status in ("done", "success", "completed", "finished", "ok"):
+            return "confirmed"
+        if status in ("failed", "error", "cancelled", "canceled"):
+            return "failed"
+        if status:
+            return None
+    return None
+
+
+def trial_site(site, params, fetcher=None):
+    """资源站保存前试搜验证：能搜/能解析才算通过，失败给大白话原因。"""
+    rows, pattern, err = search_one_site(site, "芙莉莲", params, fetcher,
+                                         deadline=time.time() + 8)
+    if rows:
+        return {"ok": True, "pattern": pattern,
+                "note": f"试搜通过：能搜到内容（第一部《{rows[0]['title']}》）"}
+    return {"ok": False, "pattern": "",
+            "note": "试搜没搜到内容" + (f"（{err}）" if err else "")
+                    + "，已先保存；检查时搜不到会走 RSS 备用，也可以编辑网址再试"}
+
+
 # ---------------------------------------------------------------- 检查引擎
 
 def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
@@ -1096,7 +1399,7 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
     phase="site" 只查资源站；phase="rss" 只查 RSS（这部番挂的多个 RSS
     + 蜜柑备用 + 设置附加 RSS）；phase="all" 两者都查。串行、单源失败隔离。
     """
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=5))
+    fetcher = fetcher or make_fetcher(params, timeout=5)
     keyword = sub.get("keyword") or sub["title"]
     items, errors = [], []
     if phase in ("all", "site") and state is not None:
@@ -1146,6 +1449,10 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     """检查一部番：找新集/缺集 -> 去重 -> 转存（或只报告）。返回本轮摘要。"""
     submitter = submitter or submit_transfer
     params = effective_params(state, params, sub)
+    try:
+        apply_inventory(state, sub, params)
+    except Exception:
+        pass  # 库存接口异常回退已收集数逻辑，不阻塞检查
     # 资源站为主：先查资源站，有新集就用；没有/失败再查 RSS 备用
     items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
                                 state=state, phase="site")
@@ -1178,18 +1485,24 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         item = candidates[ep]
         link = item["links"][0]
         digest = link_hash(link)
-        if digest in seen:
+        if digest in seen or ledger_blocks(state, digest):
             skipped.append(ep)
             continue
         if dry_run:
             done.append(ep)
             continue
+        ledger_record(state, digest, "submitted", sub["id"], ep, item["title"], storage)
         try:
-            submitter(params, item["title"], link, storage)
+            result = submitter(params, item["title"], link, storage)
         except Exception as exc:
+            ledger_record(state, digest,
+                          "unknown" if _ambiguous_error(exc) else "failed",
+                          sub["id"], ep, item["title"], storage)
             failed.append({"ep": ep, "error": _clean_text(exc, 200)})
             _queue_retry(state, sub, ep, item, storage, str(exc))
             continue
+        ledger_record(state, digest, "confirmed", sub["id"], ep, item["title"],
+                      storage, receipt=_receipt_summary(result))
         seen.add(digest)
         rng = item.get("_range")
         add_eps = list(range(rng[0], rng[1] + 1)) if rng else [ep]
@@ -1203,12 +1516,20 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
             more_digest = link_hash(more["links"][0])
             if more_digest in seen:
                 continue
+            if ledger_blocks(state, more_digest):
+                continue
+            ledger_record(state, more_digest, "submitted", sub["id"], ep, more["title"], storage)
             try:
-                submitter(params, more["title"], more["links"][0], storage)
+                result = submitter(params, more["title"], more["links"][0], storage)
             except Exception as exc:
+                ledger_record(state, more_digest,
+                              "unknown" if _ambiguous_error(exc) else "failed",
+                              sub["id"], ep, more["title"], storage)
                 failed.append({"ep": ep, "error": _clean_text(exc, 200)})
                 _queue_retry(state, sub, ep, more, storage, str(exc))
                 continue
+            ledger_record(state, more_digest, "confirmed", sub["id"], ep, more["title"],
+                          storage, receipt=_receipt_summary(result))
             seen.add(more_digest)
             add_event(state, "transfer",
                       f"《{sub['title']}》第 {ep} 集另一个版本也已转存（{pick_reason(more)}）", sub["id"])
@@ -1253,9 +1574,34 @@ def run_retries(state, params, submitter=None, force=False):
         if not sub and not job.get("rss_id"):
             job["status"] = "failed"
             continue
+        digest = link_hash(job["link"])
+        entry = (state.get("transfer_ledger") or {}).get(digest) or {}
+        if entry.get("status") == "unknown":
+            verdict = verify_receipt(params, entry.get("receipt"))
+            if verdict == "confirmed":
+                ledger_record(state, digest, "confirmed", job.get("sub_id") or "",
+                              job.get("ep") or 0, job["title"], job["storage"],
+                              receipt=entry.get("receipt"))
+                job["status"] = "done"
+                if sub and job["ep"] not in sub["owned_eps"]:
+                    sub["owned_eps"] = sorted(sub["owned_eps"] + [job["ep"]])
+                done += 1
+                continue
+            if verdict != "failed":
+                job["next_at"] = _now() + 6 * 3600  # 查不清先不重发，6 小时后再核
+                job["error"] = "上次转存结果不明，已先查询不重复提交"
+                continue
+            ledger_record(state, digest, "failed", job.get("sub_id") or "",
+                          job.get("ep") or 0, job["title"], job["storage"])
+        ledger_record(state, digest, "submitted", job.get("sub_id") or "",
+                      job.get("ep") or 0, job["title"], job["storage"])
         try:
-            submitter(params, job["title"], job["link"], job["storage"])
+            result = submitter(params, job["title"], job["link"], job["storage"])
         except Exception as exc:
+            ledger_record(state, digest,
+                          "unknown" if _ambiguous_error(exc) else "failed",
+                          job.get("sub_id") or "", job.get("ep") or 0,
+                          job["title"], job["storage"])
             job["attempts"] += 1
             job["error"] = _clean_text(exc, 200)
             job["next_at"] = _now() + retry_delay(job["attempts"])
@@ -1267,6 +1613,9 @@ def run_retries(state, params, submitter=None, force=False):
                     add_event(state, "error", f"RSS监控重试多次仍失败：{job['title'][:60]}")
             failed += 1
             continue
+        ledger_record(state, digest, "confirmed", job.get("sub_id") or "",
+                      job.get("ep") or 0, job["title"], job["storage"],
+                      receipt=_receipt_summary(result))
         job["status"] = "done"
         if sub:
             if job["ep"] not in sub["owned_eps"]:
@@ -1307,7 +1656,7 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
     首次检查默认只把现有条目记为已见、不转存（transfer_existing 开才转）。
     """
     submitter = submitter or submit_transfer
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or "")))
+    fetcher = fetcher or make_fetcher(params, timeout=10)
     result = {"rss_id": monitor["id"], "name": monitor["name"],
               "transferred": [], "failed": [], "recorded": 0, "error": ""}
     try:
@@ -1337,15 +1686,21 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
         if dry_run:
             result["transferred"].append(item["title"])
             continue
-        if digest in global_seen:
+        if digest in global_seen or ledger_blocks(state, digest):
             seen.add(digest)
             continue
+        ledger_record(state, digest, "submitted", "", 0, item["title"], storage)
         try:
-            submitter(params, item["title"], link, storage)
+            receipt_result = submitter(params, item["title"], link, storage)
         except Exception as exc:
+            ledger_record(state, digest,
+                          "unknown" if _ambiguous_error(exc) else "failed",
+                          "", 0, item["title"], storage)
             result["failed"].append({"title": item["title"], "error": _clean_text(exc, 200)})
             _queue_retry_rss(state, monitor, item, storage, str(exc))
             continue
+        ledger_record(state, digest, "confirmed", "", 0, item["title"],
+                      storage, receipt=_receipt_summary(receipt_result))
         seen.add(digest)
         global_seen.add(digest)
         result["transferred"].append(item["title"])
@@ -1365,6 +1720,11 @@ def check_rss_monitor(state, monitor, params, fetcher=None, submitter=None, dry_
 
 
 def check_all(state, params, fetcher=None, submitter=None, only_id=""):
+    if "_inventory" not in params:
+        try:
+            params = {**params, "_inventory": fetch_inventory(state, params)}
+        except Exception:
+            params = {**params, "_inventory": []}
     results = []
     for sub in state["subscriptions"]:
         if only_id and sub["id"] != only_id:
@@ -1526,7 +1886,7 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
     keyword = _clean_text(keyword)
     if not keyword:
         return {"results": [], "suggestions": [], "tried": []}
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=5))
+    fetcher = fetcher or make_fetcher(params, timeout=5)
     variants = search_variants(keyword)
     found, tried = {}, []
     for variant in variants[:max_requests]:
@@ -1551,9 +1911,15 @@ def search_anime_detail(keyword, params, fetcher=None, max_requests=4):
                     # 订阅源用登记名搜，保证后续检查只收这部番；
                     # 关键词同理，避免「魔力」这类宽词误收别的番。
                     "feed_url": MIKAN_TEMPLATE.format(keyword=urllib.parse.quote(name)),
-                    "keyword": name, "samples": [], "score": score, "poster": "", "year": "",
+                    "keyword": name, "samples": [], "score": score,
+                    "poster": item.get("poster") or "", "year": "",
+                    "mikan_id": item.get("mikan_id") or 0,
+                    "episode_hash": item.get("episode_hash") or "",
                     "source": "RSS备用（蜜柑）", "feeds": [],
                 }
+            row["poster"] = row.get("poster") or item.get("poster") or ""
+            row["mikan_id"] = row.get("mikan_id") or item.get("mikan_id") or 0
+            row["episode_hash"] = row.get("episode_hash") or item.get("episode_hash") or ""
             row["score"] = max(row["score"], score)
             feed = MIKAN_TEMPLATE.format(keyword=urllib.parse.quote(variant))
             if feed not in row["feeds"]:
@@ -1577,75 +1943,224 @@ def fetch_poster(title, params, fetcher=None, cache=None):
     return fetch_poster_meta(title, params, fetcher, cache)["poster"]
 
 
-def fetch_poster_meta(title, params, fetcher=None, cache=None):
-    """按番名找海报（Bangumi 封面，lain.bgm.tv 已在 image_origins 放行）。
+POSTER_NEG_TTL = 6 * 3600      # 查不到 6 小时后重试，不再锁 7 天
+POSTER_POS_TTL = 7 * 86400     # 查到缓存 7 天
+_WEEKDAYS = {"星期一": 1, "星期二": 2, "星期三": 3, "星期四": 4,
+             "星期五": 5, "星期六": 6, "星期日": 7, "星期天": 7}
 
-    带缓存（含查不到的负缓存，7 天内不重复查）；失败返回空串不抛错。
+
+def fetch_mikan_meta(mikan_id, params, fetcher=None):
+    """按蜜柑编号直达封面（老版机制）：公开接口返回 coverUrl/星期/总集数。"""
+    mikan_id = int(mikan_id or 0)
+    if not mikan_id:
+        return {}
+    fetcher = fetcher or make_fetcher(params, timeout=5)
+    try:
+        data = json.loads(fetcher(f"https://mikanani.me/api/v1/bangumi/{mikan_id}"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    cover = str(data.get("coverUrl") or "")
+    if cover.startswith("/"):
+        cover = "https://mikanani.me" + cover
+    total = data.get("totalEpisode") or data.get("total_episode") or 0
+    return {
+        "poster": normalize_poster_url(cover),
+        "year": str(data.get("startDate") or "")[:4],
+        "weekday": _WEEKDAYS.get(str(data.get("dayOfWeek") or ""), 0),
+        "total_eps": int(total) if str(total).isdigit() else 0,
+        "title": _clean_text(data.get("title")),
+        "mikan_id": mikan_id,
+        "source": "mikan",
+    }
+
+
+def fetch_episode_meta(episode_hash, params, fetcher=None):
+    """拿磁链哈希开蜜柑单集公开页，认编号和封面（老版机制）。"""
+    episode_hash = re.sub(r"[^A-Za-z0-9]", "", str(episode_hash or ""))
+    if not episode_hash:
+        return {}
+    fetcher = fetcher or make_fetcher(params, timeout=5)
+    try:
+        body = fetcher(f"https://mikanani.me/Home/Episode/{episode_hash}")
+    except Exception:
+        return {}
+    meta = {"mikan_id": mikan_id_from_url(body), "poster": "", "source": "mikan"}
+    m = re.search(r'"coverUrl"\s*:\s*"([^"]+)"', body)
+    if m:
+        cover = m.group(1).replace("\\/", "/")
+        if cover.startswith("/"):
+            cover = "https://mikanani.me" + cover
+        meta["poster"] = normalize_poster_url(cover)
+    if not meta["poster"]:
+        m = re.search(r"https?://(?:mikanani\.me|mikanime\.tv)/images/[^\"\s<>]+\.(?:jpe?g|png|webp)",
+                      body, re.I)
+        meta["poster"] = normalize_poster_url(m.group(0)) if m else ""
+    return meta if (meta["mikan_id"] or meta["poster"]) else {}
+
+
+def _poster_cache_get(cache, key):
+    if cache is None or key not in cache:
+        return None
+    entry = cache[key] or {}
+    ttl = POSTER_POS_TTL if entry.get("poster") else POSTER_NEG_TTL
+    if _now() - int(entry.get("ts") or 0) < ttl:
+        return {"poster": normalize_poster_url(entry.get("poster")),
+                "year": entry.get("year") or "",
+                "weekday": int(entry.get("weekday") or 0),
+                "total_eps": int(entry.get("total_eps") or 0),
+                "mikan_id": int(entry.get("mikan_id") or 0),
+                "source": entry.get("source") or ""}
+    return None
+
+
+def _poster_cache_put(cache, key, meta):
+    if cache is not None:
+        cache[key] = {"poster": meta.get("poster") or "", "year": meta.get("year") or "",
+                      "weekday": int(meta.get("weekday") or 0),
+                      "total_eps": int(meta.get("total_eps") or 0),
+                      "mikan_id": int(meta.get("mikan_id") or 0),
+                      "source": meta.get("source") or "", "ts": _now()}
+
+
+def fetch_poster_meta(title, params, fetcher=None, cache=None, mikan_id=0, episode_hash=""):
+    """找海报：蜜柑编号直达优先，单集页识别其次，Bangumi 按名兜底。
+
+    海报只走蜜柑/Bangumi，不走其他资料站；图链统一转 https 校验域名；
+    查不到负缓存 6 小时。失败返回空海报不抛错。
     """
     title = _clean_text(title)
-    if not title:
-        return {"poster": "", "year": "", "weekday": 0}
-    key = normalize_title(title)
-    if cache is not None and key in cache:
-        entry = cache[key] or {}
-        if _now() - int(entry.get("ts") or 0) < 7 * 86400:
-            return {"poster": entry.get("poster") or "", "year": entry.get("year") or "",
-                    "weekday": int(entry.get("weekday") or 0)}
-    fetcher = fetcher or (lambda url: http_get(url, proxy=str(params.get("proxy") or ""), timeout=3))
-    poster, year, weekday = "", "", 0
-    for kw in search_variants(title)[:2]:
-        url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
-               + "?type=2&responseGroup=small&max_results=5")
-        try:
-            data = json.loads(fetcher(url))
-        except Exception:
-            continue
-        best, best_score, best_year, best_wd = "", 0.0, "", 0
-        for item in (data.get("list") or []):
-            names = [item.get("name_cn") or "", item.get("name") or ""]
-            score = max(_relevance(title, n) for n in names if n) if any(names) else 0
-            images = item.get("images") or {}
-            img = images.get("large") or images.get("common") or images.get("medium") or ""
-            if img and poster_allowed(img) and score > best_score:
-                best, best_score = img, score
-                best_year = str(item.get("air_date") or "")[:4]
-                best_wd = int(item.get("air_weekday") or 0)
-        if best and best_score >= 0.3:
-            poster, year, weekday = best, best_year, best_wd
-            break
-    if cache is not None:
-        cache[key] = {"poster": poster, "year": year, "weekday": weekday, "ts": _now()}
-    return {"poster": poster, "year": year, "weekday": weekday}
+    mikan_id = int(mikan_id or 0)
+    if not title and not mikan_id and not episode_hash:
+        return {"poster": "", "year": "", "weekday": 0, "mikan_id": 0, "source": ""}
+    key = f"mikan:{mikan_id}" if mikan_id else normalize_title(title)
+    cached = _poster_cache_get(cache, key)
+    if cached is not None:
+        return cached
+    fetcher = fetcher or make_fetcher(params, timeout=3)
+    meta = {}
+    if mikan_id:
+        meta = fetch_mikan_meta(mikan_id, params, fetcher)
+    if not meta.get("poster") and episode_hash:
+        ep = fetch_episode_meta(episode_hash, params, fetcher)
+        if ep.get("mikan_id") and not mikan_id:
+            mikan_id = ep["mikan_id"]
+            meta = fetch_mikan_meta(mikan_id, params, fetcher) or ep
+        elif ep.get("poster"):
+            meta = ep
+    if not meta.get("poster") and title:
+        poster, year, weekday = "", "", 0
+        for kw in search_variants(title)[:2]:
+            url = ("https://api.bgm.tv/search/subject/" + urllib.parse.quote(kw)
+                   + "?type=2&responseGroup=small&max_results=5")
+            try:
+                data = json.loads(fetcher(url))
+            except Exception:
+                continue
+            best, best_score, best_year, best_wd = "", 0.0, "", 0
+            for item in (data.get("list") or []):
+                names = [item.get("name_cn") or "", item.get("name") or ""]
+                score = max(_relevance(title, n) for n in names if n) if any(names) else 0
+                images = item.get("images") or {}
+                img = normalize_poster_url(images.get("large") or images.get("common")
+                                           or images.get("medium") or "")
+                if img and score > best_score:
+                    best, best_score = img, score
+                    best_year = str(item.get("air_date") or "")[:4]
+                    best_wd = int(item.get("air_weekday") or 0)
+            if best and best_score >= 0.3:
+                poster, year, weekday = best, best_year, best_wd
+                break
+        meta = {"poster": poster, "year": year, "weekday": weekday,
+                "mikan_id": mikan_id, "source": "bangumi" if poster else ""}
+    meta.setdefault("mikan_id", mikan_id)
+    meta.setdefault("source", "")
+    meta["poster"] = normalize_poster_url(meta.get("poster"))
+    _poster_cache_put(cache, key, meta)
+    if mikan_id and key != f"mikan:{mikan_id}":
+        _poster_cache_put(cache, f"mikan:{mikan_id}", meta)
+    return meta
+
+
+def backfill_mikan_id(sub, params, fetcher=None):
+    """给已有订阅后台补蜜柑编号：订阅源链接 → 蜜柑搜索唯一匹配；不确定不乱猜。"""
+    if int(sub.get("mikan_id") or 0):
+        return int(sub["mikan_id"])
+    for feed in list(sub.get("feeds") or []) + [sub.get("feed_url") or ""]:
+        mid = mikan_id_from_url(feed)
+        if mid:
+            sub["mikan_id"] = mid
+            return mid
+    fetcher = fetcher or make_fetcher(params, timeout=5)
+    try:
+        detail = search_anime_detail(sub.get("title") or sub.get("keyword"), params, fetcher)
+    except Exception:
+        return 0
+    rows = [r for r in detail["results"] if r.get("mikan_id") or r.get("episode_hash")]
+    if not rows:
+        return 0
+    top = rows[0]
+    # 唯一高相关才认：第一名分数够高且与第二名拉开差距，或标题归一化一致
+    exact = normalize_title(top["title"]) == normalize_title(sub.get("title"))
+    second = rows[1]["score"] if len(rows) > 1 else 0
+    if exact or (top["score"] >= 0.5 and top["score"] - second >= 0.2):
+        if top.get("mikan_id"):
+            sub["mikan_id"] = int(top["mikan_id"])
+        if top.get("poster") and not normalize_poster_url(sub.get("poster")):
+            sub["poster"] = normalize_poster_url(top["poster"])
+            sub["poster_source"] = "mikan"
+        return int(sub.get("mikan_id") or 0)
+    return 0
 
 
 def ensure_posters(state, params, fetcher=None, limit=3):
-    """给没海报的已订阅番自动补海报（打开页面时调用，串行限速）。
+    """打开页面时自动修/补海报：http 转 https、补编号、按编号拿封面。
 
-    每轮最多补 limit 部；查过没找到的 7 天内不重复查。返回补齐数量。
+    每轮最多真查 limit 部；查过没找到 6 小时内不重复查；
+    结果落盘由调用方 save。返回有变化的数量。
     """
     cache = state.setdefault("poster_cache", {})
-    done = 0
+    changed = 0
+    checked = 0
     for sub in state.get("subscriptions") or []:
-        if done >= limit:
-            break
-        if sub.get("poster") and poster_allowed(sub["poster"]):
+        raw = sub.get("poster") or ""
+        fixed = normalize_poster_url(raw)
+        if raw and fixed and fixed != raw:
+            sub["poster"] = fixed  # 旧 http 图自动修正，不用重新查
+            changed += 1
             continue
-        if sub.get("poster"):
-            sub["poster"] = ""  # 图床不在放行名单，显示必裂，换 Bangumi 封面
+        if fixed:
+            continue
+        if raw and not fixed:
+            sub["poster"] = ""  # 非放行图床，换蜜柑/Bangumi 封面
             sub["poster_tried_at"] = 0
-        if _now() - int(sub.get("poster_tried_at") or 0) < 7 * 86400 and sub.get("poster_tried_at"):
+        if checked >= limit:
             continue
-        meta = fetch_poster_meta(sub.get("title") or sub.get("keyword"), params, fetcher, cache)
+        if sub.get("poster_tried_at") and _now() - int(sub["poster_tried_at"]) < POSTER_NEG_TTL:
+            continue
+        checked += 1
+        if not int(sub.get("mikan_id") or 0):
+            backfill_mikan_id(sub, params, fetcher)
+            if normalize_poster_url(sub.get("poster")):
+                sub["poster_tried_at"] = _now()
+                changed += 1
+                continue
+        meta = fetch_poster_meta(sub.get("title") or sub.get("keyword"), params,
+                                 fetcher, cache, mikan_id=int(sub.get("mikan_id") or 0))
         sub["poster_tried_at"] = _now()
+        if meta.get("mikan_id") and not sub.get("mikan_id"):
+            sub["mikan_id"] = int(meta["mikan_id"])
         if meta.get("weekday") and not sub.get("air_weekday"):
             sub["air_weekday"] = meta["weekday"]
-        if meta["poster"]:
+        if meta.get("total_eps") and not sub.get("total_eps"):
+            sub["total_eps"] = int(meta["total_eps"])
+        if meta.get("poster"):
             sub["poster"] = meta["poster"]
-            done += 1
-    return done
+            sub["poster_source"] = meta.get("source") or ""
+            changed += 1
+    return changed
 
-
-# ---------------------------------------------------------------- 入口与页面动作
 
 def dashboard(state, params):
     subs = [sub_view(state, s, params) for s in state["subscriptions"]]
@@ -1691,9 +2206,41 @@ def handle_page_action(action, payload, context):
     payload = payload or {}
     state = load_state(context)
     if action == "dashboard":
-        if ensure_posters(state, params):
+        before = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
+                  for x in state["subscriptions"]}
+        ensure_posters(state, params)
+        after = {x["id"]: (x.get("poster"), x.get("poster_tried_at"), x.get("mikan_id"))
+                 for x in state["subscriptions"]}
+        if before != after:
             save_state(state, context)
         return dashboard(state, params)
+    if action == "poster_fix":
+        sub = _find_sub(state, payload.get("id"))
+        now = _now()
+        if now - int(sub.get("poster_fix_at") or 0) > 86400:
+            sub["poster_fix_count"] = 0
+        if int(sub.get("poster_fix_count") or 0) >= 3:
+            return {**dashboard(state, params), "note": "海报已重试多次，先用占位图，明天会自动再试"}
+        sub["poster_fix_count"] = int(sub.get("poster_fix_count") or 0) + 1
+        sub["poster_fix_at"] = now
+        sub["poster"] = ""
+        sub["poster_tried_at"] = 0
+        cache = state.setdefault("poster_cache", {})
+        cache.pop(f"mikan:{sub.get('mikan_id')}", None)
+        cache.pop(normalize_title(sub["title"]), None)
+        if not int(sub.get("mikan_id") or 0):
+            backfill_mikan_id(sub, params)
+        if not normalize_poster_url(sub.get("poster")):
+            meta = fetch_poster_meta(sub["title"], params, cache=cache,
+                                     mikan_id=int(sub.get("mikan_id") or 0))
+            sub["poster"] = meta.get("poster") or ""
+            sub["poster_source"] = meta.get("source") or ""
+            if meta.get("mikan_id"):
+                sub["mikan_id"] = int(meta["mikan_id"])
+        sub["poster_tried_at"] = now
+        save_state(state, context)
+        return {**dashboard(state, params),
+                "note": "海报已修复" if sub["poster"] else "暂时没找到海报，6 小时后会自动重试"}
     if action == "add_sub":
         sub = new_subscription(payload)
         if not sub["title"]:
@@ -1701,14 +2248,22 @@ def handle_page_action(action, payload, context):
         if any(normalize_title(s["title"]) == normalize_title(sub["title"])
                and s["season"] == sub["season"] for s in state["subscriptions"]):
             raise ValueError("这部番已经在订阅了")
-        if sub["poster"] and not poster_allowed(sub["poster"]):
-            sub["poster"] = ""
-        if not sub["poster"]:
-            meta = fetch_poster_meta(sub["title"], params,
-                                     cache=state.setdefault("poster_cache", {}))
-            sub["poster"] = meta["poster"]
-            sub["air_weekday"] = sub.get("air_weekday") or meta.get("weekday") or 0
-            sub["poster_tried_at"] = _now()
+        if not sub["poster"] or not sub.get("mikan_id"):
+            if not sub.get("mikan_id"):
+                backfill_mikan_id(sub, params)
+            if not sub["poster"]:
+                meta = fetch_poster_meta(sub["title"], params,
+                                         cache=state.setdefault("poster_cache", {}),
+                                         mikan_id=int(sub.get("mikan_id") or 0),
+                                         episode_hash=str(payload.get("episode_hash") or ""))
+                sub["poster"] = meta.get("poster") or ""
+                sub["poster_source"] = meta.get("source") or sub.get("poster_source") or ""
+                if meta.get("mikan_id"):
+                    sub["mikan_id"] = int(meta["mikan_id"])
+                sub["air_weekday"] = sub.get("air_weekday") or meta.get("weekday") or 0
+                if meta.get("total_eps") and not sub["total_eps"]:
+                    sub["total_eps"] = int(meta["total_eps"])
+                sub["poster_tried_at"] = _now()
         state["subscriptions"].append(sub)
         add_event(state, "add", f"已订阅《{sub['title']}》", sub["id"])
         save_state(state, context)
@@ -1758,12 +2313,15 @@ def handle_page_action(action, payload, context):
                 detail["note"] += "（" + "；".join(site_errors[:2]) + "）"
         cache = state.setdefault("poster_cache", {})
         for row in detail["results"][:6]:
-            if row.get("poster") and not poster_allowed(row["poster"]):
-                row["poster"] = ""  # 资源站图床不在放行名单，换 Bangumi 封面
+            row["poster"] = normalize_poster_url(row.get("poster"))
             if not row.get("poster"):
-                meta = fetch_poster_meta(row["title"], params, cache=cache)
-                row["poster"] = meta["poster"]
-                row["year"] = row.get("year") or meta["year"]
+                meta = fetch_poster_meta(row["title"], params, cache=cache,
+                                         mikan_id=int(row.get("mikan_id") or 0),
+                                         episode_hash=str(row.get("episode_hash") or ""))
+                row["poster"] = meta.get("poster") or ""
+                row["year"] = row.get("year") or meta.get("year") or ""
+                if meta.get("mikan_id"):
+                    row["mikan_id"] = int(meta["mikan_id"])
         save_state(state, context)
         return detail
     if action == "site_test":
@@ -1834,10 +2392,18 @@ def handle_page_action(action, payload, context):
         if any(normalize_title(x["name"]) == normalize_title(site["name"])
                for x in sites_view(state)):
             raise ValueError("已经有同名的资源站了")
+        note = ""
+        if payload.get("trial"):
+            trial = trial_site(site, params)
+            if trial["pattern"]:
+                site["search_pattern"] = trial["pattern"]
+            site["last_status"] = "ok" if trial["ok"] else "empty"
+            site["last_check"] = _now()
+            note = trial["note"]
         state["sites"] = normalize_sites(state.get("sites")) + [site]
-        add_event(state, "site", f"已添加资源站「{site['name']}」")
+        add_event(state, "site", f"已添加资源站「{site['name']}」" + (f"（{note}）" if note else ""))
         save_state(state, context)
-        return dashboard(state, params)
+        return {**dashboard(state, params), "note": note}
     if action == "site_edit":
         site_id = str(payload.get("id") or "")
         if site_id == MIKAN_SITE_ID:
@@ -1886,10 +2452,19 @@ def handle_page_action(action, payload, context):
         new_sites, skipped = parse_site_lines(payload.get("text", ""), existing)
         if not new_sites and not skipped:
             raise ValueError("请粘贴资源站，一行一个")
+        notes = []
+        if payload.get("trial"):
+            for site in new_sites[:3]:  # 最多试搜前 3 个，避免批量导入等太久
+                trial = trial_site(site, params)
+                if trial["pattern"]:
+                    site["search_pattern"] = trial["pattern"]
+                site["last_status"] = "ok" if trial["ok"] else "empty"
+                site["last_check"] = _now()
+                notes.append(f"「{site['name']}」{trial['note']}")
         state["sites"] = normalize_sites(state.get("sites")) + new_sites
         add_event(state, "site", f"批量导入资源站 {len(new_sites)} 个，跳过 {skipped} 个（重复或格式不对）")
         save_state(state, context)
-        return {**dashboard(state, params),
+        return {**dashboard(state, params), "note": "；".join(notes),
                 "import_result": {"added": len(new_sites), "skipped": skipped}}
     if action == "rss_add":
         monitor = new_rss_monitor(payload)

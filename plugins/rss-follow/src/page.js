@@ -26,12 +26,27 @@ function fmtTime(ts) {
   if (!ts) return "还没检查过";
   return new Date(ts * 1000).toLocaleString("zh-CN", {hour12: false});
 }
-function posterHtml(url, title, cls) {
+const posterFixing = new Set();
+function posterHtml(url, title, cls, subId) {
   const first = esc(String(title || "番").trim().slice(0, 1) || "番");
   return url
-    ? `<img class="${cls}" src="${esc(url)}" alt="" loading="lazy" onerror="this.outerHTML='<div class=\'${cls} zf-poster-empty\'>${first}</div>'">`
+    ? `<img class="${cls}" src="${esc(url)}" alt="" loading="lazy" data-poster-fix="${esc(subId || "")}" data-poster-cls="${cls}" data-poster-first="${first}">`
     : `<div class="${cls} zf-poster-empty">${first}</div>`;
 }
+root.addEventListener("error", async (ev) => {
+  const img = ev.target;
+  if (!img || img.tagName !== "IMG" || !img.dataset || img.dataset.posterFix === undefined) return;
+  const cls = img.dataset.posterCls || "zf-poster";
+  const first = img.dataset.posterFirst || "番";
+  const subId = img.dataset.posterFix;
+  img.outerHTML = `<div class="${cls} zf-poster-empty">${first}</div>`;
+  if (!subId || posterFixing.has(subId)) return;
+  posterFixing.add(subId);
+  try {
+    const d = await TTD.call("poster_fix", {id: subId});
+    if (d && d.subscriptions) render(d);
+  } catch (e) { /* 修图失败保留占位，后端 6 小时后重试 */ }
+}, true);
 function storageText(s) {
   const st = s.storage_resolved || {};
   const label = {115: "115", guangya: "光鸭", 123: "123"}[st.provider] || st.provider || "115";
@@ -129,7 +144,7 @@ function render(data) {
       return `<article class="zf-card" data-card="${s.id}">
         ${filter === "finished" ? `<input type="checkbox" class="zf-card-check" data-batch="${s.id}" ${batch[s.id] ? "checked" : ""} aria-label="勾选批量取消">` : ""}
         <button type="button" class="zf-card-poster" data-poster="${s.id}" title="点海报看这部的追更记录">
-          ${posterHtml(s.poster, s.title, "zf-poster")}
+          ${posterHtml(s.poster, s.title, "zf-poster", s.id)}
           <span class="zf-badge ${badgeClass(s, p)}">${esc(s.status)}</span>
         </button>
         <div class="zf-card-body">
@@ -392,7 +407,7 @@ function subForm(sub) {
       <div class="zf-field"><label>季数偏移（一般填 0）</label><input id="f-season-offset" type="number" value="${s.season_offset || 0}">
         <p class="zf-hint">资源写第 2 季、其实算第 1 季，就填 -1。</p></div>
     </div>
-    <input type="hidden" id="f-poster" value="${esc(s.poster || "")}">
+    <input type="hidden" id="f-poster" value="${esc(s.poster || "")}"><input type="hidden" id="f-mikan-id" value="${s.mikan_id || 0}">
   </details>
   <div class="zf-row"><button class="zf-btn zf-primary zf-big" id="f-save">保存，开始追番</button></div>`;
 }
@@ -403,7 +418,7 @@ function readSubForm() {
     total_eps: Number($("#f-total").value || 0),
     feed_url: $("#f-feed").value.trim(),
     keyword: $("#f-keyword").value.trim(),
-    poster: $("#f-poster") ? $("#f-poster").value.trim() : "",
+    poster: $("#f-poster") ? $("#f-poster").value.trim() : "", mikan_id: $("#f-mikan-id") ? Number($("#f-mikan-id").value || 0) : 0,
     feeds: $("#f-feeds") ? $("#f-feeds").value.split("\n").map((x) => x.trim()).filter(Boolean) : [],
     owned_eps: $("#f-owned") ? $("#f-owned").value.split(/[,，\s]+/).map(Number).filter((n) => n > 0) : [],
     pick: $("#f-pick-mode") && $("#f-pick-mode").value ? {pick_mode: $("#f-pick-mode").value} : {},
@@ -518,7 +533,7 @@ function openAdd() {
         feed_url: selected.feed_url || "",
         feeds: selected.feeds || [],
         keyword: selected.keyword || selected.title,
-        poster: selected.poster || "",
+        poster: selected.poster || "", mikan_id: selected.mikan_id || 0, episode_hash: selected.episode_hash || "",
         storage: {},
         pick: {},
       }));
@@ -640,21 +655,21 @@ function openSites() {
     };
   });
   $("#site-save").onclick = async () => {
-    const payload = {template: $("#site-template").value.trim()};
+    const payload = {template: $("#site-template").value.trim(), trial: true};
     try {
       const data = editingId
         ? await call("site_edit", {id: editingId, ...payload})
         : await call("site_add", payload);
-      rerender(data, editingId ? "资源站已保存" : "资源站已添加，检查时会自动一起查");
+      rerender(data, editingId ? "资源站已保存" : ("资源站已添加" + (data.note ? "。" + data.note : "，检查时会自动一起查")));
     } catch (e) { notice("保存失败：" + (e.message || e)); }
   };
   $("#site-import-go").onclick = async () => {
     const text = $("#site-import").value;
     if (!text.trim()) { notice("先粘贴网址，一行一个"); return; }
     try {
-      const data = await call("site_import", {text});
+      const data = await call("site_import", {text, trial: true});
       const r = data.import_result || {};
-      rerender(data, `添加完成：新增 ${r.added || 0} 个，跳过 ${r.skipped || 0} 个（重复或网址不对）`);
+      rerender(data, `添加完成：新增 ${r.added || 0} 个，跳过 ${r.skipped || 0} 个（重复或网址不对）` + (data.note ? "。" + data.note : ""));
     } catch (e) { notice("导入失败：" + (e.message || e)); }
   };
 }

@@ -279,7 +279,8 @@
       "settings_view",
       "global_pick",
       "site_test",
-      "archive_sub"
+      "archive_sub",
+      "poster_fix"
     ],
     "icon": "📺",
     "image_origins": [
@@ -389,5 +390,5 @@
     ],
     "width": "wide"
   },
-  "version": "0.4.0"
+  "version": "0.4.1"
 }
