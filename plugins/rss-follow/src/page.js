@@ -154,6 +154,7 @@ function render(data) {
           ${gapText ? `<div class="zf-line" style="color:#b91c1c;font-weight:700">${gapText}</div>` : ""}
           ${s.next_ep_text ? `<div class="zf-line">下一集 ${esc(s.next_ep_text)}</div>` : ""}
           <div class="zf-storage">${esc(storageText(s))}</div>
+          ${s.last_check_summary ? `<div class="zf-storage">上次检查：${esc(s.last_check_summary)}</div>` : ""}
           ${s.last_error ? `<div class="zf-error">上次出错：${esc(s.last_error)}</div>` : ""}
           <div class="zf-card-btns">
             <button class="zf-btn" data-act="check" data-id="${s.id}">立即检查</button>
@@ -238,7 +239,7 @@ function renderRecords(data) {
         const transfers = g.items.filter((e) => e.kind === "transfer").length;
         const errors = g.items.filter((e) => e.kind === "error").length;
         const sum = [transfers ? `转存 ${transfers} 条` : "", errors ? `出错 ${errors} 条` : "",
-          !transfers && !errors ? "无新集" : ""].filter(Boolean).join(" · ");
+          !transfers && !errors ? "没转存（原因看下面）" : ""].filter(Boolean).join(" · ");
         const open = expanded[gi] !== false && gi === 0 ? true : !!expanded[gi];
         return `<div class="zf-rec">
           <div class="zf-rec-head" data-rec="${gi}"><b>${esc(g.title)}</b><time>${esc(g.day)}</time>
@@ -584,7 +585,7 @@ async function openStorage() {
 function openSites() {
   const sites = (DATA && DATA.sites) || [];
   openModal("资源站设置", `
-    <p class="zf-hint">这里是找新集的网站。检查时已启用的站都会一起查。平时不用管，蜜柑已经内置好了；想加别的站，在下面粘贴网址就行。</p>
+    <p class="zf-hint">这里是找新集的网站。蜜柑、动漫花园等常用站已经内置，检查时已启用的站都会一起查，再加上每部番自己的 RSS。平时不用管；想加别的站，在下面粘贴网址就行。</p>
     <div id="site-list">${sites.map((x) => `
       <div class="zf-site">
         <div class="zf-site-main">

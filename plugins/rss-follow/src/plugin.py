@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动追番 0.4.1 —— TgtoDrive 插件。
+"""自动追番 0.4.2 —— TgtoDrive 插件。
 
 订阅番剧：RSS（蜜柑等）与番剧资源站双来源；卡片看进度/缺口，
 有新集自动转存到用户点选的网盘存放目录。不做改名入库。
@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 PLUGIN_ID = "mikan-rss"
 STATE_FILE = "zhuifan_state.json"
 PROVIDERS = ("115", "guangya", "123")
@@ -26,6 +26,14 @@ MAX_TIMELINE = 300
 MAX_RETRIES = 5
 MIKAN_SITE_ID = "mikan"
 MIKAN_TEMPLATE = "https://mikanani.me/RSS/Search?searchstr={keyword}"
+BUILTIN_SITES = (
+    {"id": MIKAN_SITE_ID, "name": "蜜柑计划", "template": MIKAN_TEMPLATE},
+    {"id": "dmhy", "name": "动漫花园", "template": "https://share.dmhy.org/topics/rss/rss.xml?keyword={keyword}"},
+    {"id": "acgnx", "name": "ACG.RIP 镜像站", "template": "https://share.acgnx.se/rss.xml?keyword={keyword}"},
+    {"id": "nyaa", "name": "Nyaa", "template": "https://nyaa.si/?page=rss&q={keyword}"},
+    {"id": "acgrip", "name": "ACG.RIP", "template": "https://acg.rip/.xml?term={keyword}"},
+)
+BUILTIN_SITE_IDS = {x["id"] for x in BUILTIN_SITES}
 # 海报只用 TTD 页面放行的域名（与老版插件一致：蜜柑 + Bangumi 封面）。
 # 资源站自己的图床不在放行名单里，显示会裂图，一律换 Bangumi 封面兜底。
 POSTER_HOSTS = ("mikanani.me", "mikanime.tv", "lain.bgm.tv")
@@ -141,6 +149,8 @@ def link_kind(link):
         return "share123"
     if "guangya" in text:
         return "shareguangya"
+    if text.startswith(("http://", "https://")) and ".torrent" in text:
+        return "torrent"
     return "other"
 
 
@@ -156,6 +166,7 @@ def default_state():
         "subscriptions": [],
         "sites": [],
         "mikan_enabled": True,
+        "builtin_sites_enabled": {},
         "rss_monitors": [],
         "global_storage": {"provider": "115", "folder_id": "", "folder_path": ""},
         "poster_cache": {},
@@ -179,6 +190,10 @@ def _migrate_legacy(raw):
         state.update({k: raw[k] for k in state if k in raw})
         state["sites"] = normalize_sites(state.get("sites"))
         state["mikan_enabled"] = bool(state.get("mikan_enabled", True))
+        if not isinstance(state.get("builtin_sites_enabled"), dict):
+            state["builtin_sites_enabled"] = {}
+        if "mikan" not in state["builtin_sites_enabled"]:
+            state["builtin_sites_enabled"]["mikan"] = state["mikan_enabled"]
         state["rss_monitors"] = normalize_rss_monitors(state.get("rss_monitors"))
         if not isinstance(state.get("poster_cache"), dict):
             state["poster_cache"] = {}
@@ -266,10 +281,29 @@ def normalize_sites(raw):
 
 
 def sites_view(state):
-    """内置蜜柑预设 + 用户自定义资源站。"""
-    builtin = {"id": MIKAN_SITE_ID, "name": "蜜柑计划", "template": MIKAN_TEMPLATE,
-               "enabled": bool(state.get("mikan_enabled", True)), "builtin": True}
-    return [builtin] + normalize_sites(state.get("sites"))
+    """内置常用番剧资源站 + 用户自定义资源站（内置可停用、不可删）。"""
+    toggles = state.get("builtin_sites_enabled") if isinstance(state.get("builtin_sites_enabled"), dict) else {}
+    builtins = []
+    for site in BUILTIN_SITES:
+        enabled = toggles.get(site["id"], state.get("mikan_enabled", True) if site["id"] == MIKAN_SITE_ID else True)
+        builtins.append({**site, "enabled": bool(enabled), "builtin": True,
+                         "search_pattern": "", "last_status": "", "last_error": "", "last_check": 0})
+    return builtins + normalize_sites(state.get("sites"))
+
+
+def enabled_sites(state):
+    """检查/搜索真正要查的站；用户重复添加的内置站域名不重复查。"""
+    result, builtin_hosts = [], set()
+    for site in sites_view(state):
+        if not site.get("enabled", True):
+            continue
+        host = urllib.parse.urlparse(site.get("template") or "").netloc.lower()
+        if site.get("builtin"):
+            builtin_hosts.add(host)
+            result.append(site)
+        elif host not in builtin_hosts:
+            result.append(site)
+    return result
 
 
 def new_site(data):
@@ -424,6 +458,7 @@ def new_subscription(data):
         "created_at": int(data.get("created_at") or _now()),
         "last_check": int(data.get("last_check") or 0),
         "last_error": _clean_text(data.get("last_error"), 300),
+        "last_check_summary": _clean_text(data.get("last_check_summary"), 500),
     }
 
 
@@ -514,7 +549,7 @@ def parse_feed(xml_text):
                 fields.setdefault("link", href.strip())
                 if child.get("type") == "application/x-bittorrent" and href:
                     fields.setdefault("torrent", href.strip())
-            elif ctag in ("title", "description", "summary", "pubdate", "published", "updated", "guid"):
+            elif ctag in ("title", "description", "summary", "pubdate", "published", "updated", "guid", "infohash"):
                 fields[ctag] = (child.text or "").strip()
             elif ctag == "enclosure":
                 url = child.get("url") or ""
@@ -531,8 +566,21 @@ def parse_feed(xml_text):
             continue
         blob = " ".join(fields.values())
         links = extract_links(blob)
-        if fields.get("link") and link_kind(fields["link"]) != "other":
+        # 蜜柑/Nyaa 等 RSS 常用种子文件或 infoHash 表示资源，不一定直接给磁链。
+        # 40 位十六进制/32 位 Base32 就是 BT 哈希，可还原成磁链交给 TTD 转存；
+        # 只有 .torrent 地址时也保留，TTD 预览能识别就转存。
+        hash_candidates = [fields.get("infohash") or ""]
+        hash_candidates += re.findall(r"(?:/Home/Episode/|/Download/\d+/)([A-Za-z0-9]{32,40})(?:\.torrent)?", blob)
+        for digest in hash_candidates:
+            if re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Za-z2-7]{32}", digest or ""):
+                links.insert(0, "magnet:?xt=urn:btih:" + digest)
+                break
+        if fields.get("torrent") and link_kind(fields["torrent"]) == "torrent":
+            links.append(fields["torrent"])
+        if fields.get("link") and link_kind(fields["link"]) not in ("other", "torrent"):
             links.insert(0, fields["link"])
+        elif fields.get("link") and link_kind(fields["link"]) == "torrent":
+            links.append(fields["link"])
         poster = fields.get("poster") or ""
         if not poster:
             m = re.search(r"https?://(?:mikanani\.me|mikanime\.tv|lain\.bgm\.tv)/[^\s\"<>]+\.(?:jpe?g|png|webp)",
@@ -968,8 +1016,12 @@ _SEARCH_PATTERNS = (
     "/search/{keyword}",
 )
 _KNOWN_HOSTS = {
-    "dmhy.org": "https://share.dmhy.org/topics/list?keyword={keyword}",
-    "mikanani.me": "https://mikanani.me/Home/Search?searchstr={keyword}",
+    "dmhy.org": "https://share.dmhy.org/topics/rss/rss.xml?keyword={keyword}",
+    "mikanani.me": "https://mikanani.me/RSS/Search?searchstr={keyword}",
+    "mikanime.tv": "https://mikanani.me/RSS/Search?searchstr={keyword}",
+    "acgnx.se": "https://share.acgnx.se/rss.xml?keyword={keyword}",
+    "nyaa.si": "https://nyaa.si/?page=rss&q={keyword}",
+    "acg.rip": "https://acg.rip/.xml?term={keyword}",
 }
 _NAV_WORDS = ("首页", "登录", "注册", "排行榜", "分类", "关于", "帮助", "广告", "下一页", "上一页")
 
@@ -1097,6 +1149,8 @@ def parse_site_html(html_text, base_url, keyword):
             "feed_url": "", "feeds": [], "keyword": name, "samples": [title[:120]],
             "score": score, "poster": poster, "year": year.group(1) if year else "",
             "detail_url": detail,
+            "_items": [{"title": title, "link": detail, "links": extract_links(title),
+                        "detail_url": detail, "published": ""}],
         })
     results.sort(key=lambda r: (-r["score"], -r["latest_ep"]))
     # 同一部番多条合并：保留海报/最高集数
@@ -1108,6 +1162,7 @@ def parse_site_html(html_text, base_url, keyword):
             old["latest_ep"] = max(old["latest_ep"], r["latest_ep"])
             old["poster"] = old["poster"] or r["poster"]
             old["samples"] = (old["samples"] + r["samples"])[:3]
+            old["_items"] = (old.get("_items") or []) + (r.get("_items") or [])
         else:
             merged[k] = r
     return list(merged.values())[:20]
@@ -1162,11 +1217,13 @@ def search_one_site(site, keyword, params, fetcher=None, deadline=None):
 
 
 def search_sites(keyword, state, params, fetcher=None):
-    """优先搜全部已添加资源站（自定义站），合并海报卡片并标来源。"""
+    """搜全部启用资源站（内置常用站+自定义站），合并海报卡片并标来源。"""
     deadline = time.time() + 12
     merged, errors = {}, []
-    custom = [s for s in normalize_sites(state.get("sites")) if s.get("enabled", True)]
-    for site in custom:
+    custom = enabled_sites(state)
+    for index, site in enumerate(custom):
+        if index:
+            time.sleep(0.3)  # 串行限速，不连打资源站
         rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
         if pattern and site.get("search_pattern") != pattern:
             for saved in state.get("sites") or []:
@@ -1187,6 +1244,7 @@ def search_sites(keyword, state, params, fetcher=None):
                 old["latest_ep"] = max(old["latest_ep"], row["latest_ep"])
                 old["poster"] = old["poster"] or row["poster"]
                 old["feeds"] = list(dict.fromkeys(old["feeds"] + row["feeds"]))
+                old["mikan_id"] = old.get("mikan_id") or row.get("mikan_id") or 0
                 if row["source"] not in old["source"]:
                     old["source"] += "、" + row["source"]
             else:
@@ -1197,40 +1255,57 @@ def search_sites(keyword, state, params, fetcher=None):
     return results, errors, bool(custom)
 
 
-def site_items_for_sub(sub, state, params, fetcher=None):
-    """检查时先搜资源站找这部番的资源条目（含可转存链接）。"""
+def site_items_for_sub(sub, state, params, fetcher=None, stats=None):
+    """检查时搜全部启用资源站找这部番的资源条目（含可转存链接）。"""
     fetcher = fetcher or make_fetcher(params, timeout=5)
     keyword = sub.get("keyword") or sub["title"]
     items, errors = [], []
-    deadline = time.time() + 60
-    for site in [s for s in normalize_sites(state.get("sites")) if s.get("enabled", True)]:
+    deadline = time.time() + 25
+    sites = enabled_sites(state)
+    if stats is not None:
+        stats.setdefault("sources", []).extend(site["name"] for site in sites)
+    for index, site in enumerate(sites):
+        if index:
+            time.sleep(0.3)  # 串行限速
+        if time.time() > deadline:
+            errors.append(f"资源站「{site['name']}」本轮没来得及查，下轮继续")
+            continue
         rows, pattern, err = search_one_site(site, keyword, params, fetcher, deadline)
         if err and not rows:
             errors.append(f"资源站「{site['name']}」搜索失败：{err}")
             continue
+        raw_items = []
         for row in rows:
-            if row.get("_items"):
-                for item in row["_items"]:
-                    if item.get("links"):
-                        items.append({**item, "source": f"资源站「{site['name']}」"})
-                continue
-            links = extract_links(" ".join(row.get("samples") or []))
-            detail = row.get("detail_url") or ""
-            if not links and detail:
+            raw_items.extend(row.get("_items") or [])
+        # HTML 站只打开最符合全局选择的详情页，避免为同一集连打几十个页面；
+        # RSS 站条目本身带磁链，不额外请求。
+        detail_items = [x for x in raw_items if not x.get("links") and x.get("detail_url")]
+        if detail_items:
+            ranked = sorted(detail_items,
+                            key=lambda x: -(score_release(x["title"], effective_params(state, params, sub), sub) or -999))
+            chosen, per_ep = [], {}
+            for item in ranked:
+                ep, _ = logical_episode(sub, item["title"], effective_params(state, params, sub))
+                if ep is None or per_ep.get(ep, 0) >= 1:
+                    continue
+                per_ep[ep] = 1
+                chosen.append(item)
+                if len(chosen) >= 24:
+                    break
+            for item in chosen:
+                if time.time() > deadline:
+                    break
                 try:
-                    body = fetcher(detail)
-                    links = extract_links(body)
-                    if not links:
-                        errors.append(f"资源站「{site['name']}」详情页没提取到可转存链接")
+                    links = extract_links(fetcher(item["detail_url"]))
                 except Exception as exc:
                     errors.append(f"资源站「{site['name']}」详情页读取失败：{_clean_text(exc, 80)}")
-            for sample in row.get("samples") or [row["title"]]:
+                    continue
                 if links:
-                    items.append({"title": sample, "link": links[0],
-                                  "links": list(dict.fromkeys(links)),
-                                  "published": "", "source": f"资源站「{site['name']}」"})
+                    item["links"] = list(dict.fromkeys(links))
+                time.sleep(0.3)
+        for item in raw_items:
+            items.append({**item, "source": f"资源站「{site['name']}」"})
     return items, errors
-
 
 
 # ---------------------------------------------------------------- 库存核对与防重账本
@@ -1393,7 +1468,7 @@ def trial_site(site, params, fetcher=None):
 
 # ---------------------------------------------------------------- 检查引擎
 
-def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
+def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all", stats=None):
     """拉这部番的资源：资源站是主来源，RSS 是备用。
 
     phase="site" 只查资源站；phase="rss" 只查 RSS（这部番挂的多个 RSS
@@ -1403,7 +1478,7 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
     keyword = sub.get("keyword") or sub["title"]
     items, errors = [], []
     if phase in ("all", "site") and state is not None:
-        site_items, site_errors = site_items_for_sub(sub, state, params, fetcher)
+        site_items, site_errors = site_items_for_sub(sub, state, params, fetcher, stats=stats)
         items.extend(site_items)
         errors.extend(site_errors)
     if phase in ("all", "rss"):
@@ -1411,18 +1486,30 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
         feeds = list(sub.get("feeds") or [])
         if sub.get("feed_url") and sub["feed_url"] not in feeds:
             feeds.append(sub["feed_url"])
+        # 已认出蜜柑编号时自动补这部番的专属 RSS，不用用户再手动添加。
+        if int(sub.get("mikan_id") or 0):
+            mikan_feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(sub['mikan_id'])}"
+            if mikan_feed not in feeds:
+                feeds.append(mikan_feed)
+                sub["feeds"] = list(dict.fromkeys(feeds))[:20]
         for i, feed in enumerate(feeds):
             sources.append((f"RSS备用{'' if len(feeds) == 1 else i + 1}", feed))
-        for site in sites or []:
-            if site.get("id") == MIKAN_SITE_ID and site.get("enabled", True):
-                sources.append(("RSS备用（蜜柑）", site_url(site, keyword)))
+        # 蜜柑搜索 RSS 已在资源站阶段查过；这里只补专属 RSS，避免重复请求。
+        if not int(sub.get("mikan_id") or 0):
+            for site in sites or []:
+                if site.get("id") == MIKAN_SITE_ID and site.get("enabled", True):
+                    sources.append(("RSS备用（蜜柑）", site_url(site, keyword)))
         for line in str(params.get("feeds") or "").splitlines():
             line = line.strip()
             if line:
                 sources.append(("RSS备用（附加）",
                                 line.replace("{keyword}", urllib.parse.quote(keyword))))
+        if stats is not None:
+            stats.setdefault("sources", []).extend(label for label, _ in sources)
         seen_urls = set()
-        for label, url in sources:
+        for source_index, (label, url) in enumerate(sources):
+            if source_index:
+                time.sleep(0.3)  # 串行限速
             if url in seen_urls:
                 continue
             seen_urls.add(url)
@@ -1445,6 +1532,62 @@ def fetch_items(sub, params, fetcher=None, sites=None, state=None, phase="all"):
     return deduped, errors
 
 
+def check_diagnostics(sub, items, params, candidates, sources):
+    """把本轮为什么转/没转说清，供卡片和追更记录直接展示。"""
+    owned = set(sub.get("owned_eps") or [])
+    counts = {"raw": len(items), "matched": 0, "no_link": 0, "title_mismatch": 0,
+              "episode_unknown": 0, "owned": 0, "filtered": 0}
+    for item in items:
+        if not title_matches(sub, item.get("title") or ""):
+            counts["title_mismatch"] += 1
+            continue
+        counts["matched"] += 1
+        if not item.get("links"):
+            counts["no_link"] += 1
+            continue
+        ep, _ = logical_episode(sub, item["title"], params)
+        if ep is None:
+            # 合集在默认规则下会被排除，单独说明，不误报成认不出集数。
+            if re.search(r"[\[【]\s*\d{1,4}\s*[-~]\s*\d{1,4}", item["title"]) or "合集" in item["title"]:
+                counts["filtered"] += 1
+            else:
+                counts["episode_unknown"] += 1
+            continue
+        if ep in owned:
+            counts["owned"] += 1
+            continue
+        if score_release(item["title"], params, sub) is None:
+            counts["filtered"] += 1
+    source_text = "、".join(dict.fromkeys(sources or [])) or "没有可用来源"
+    reasons = []
+    if counts["filtered"]:
+        reasons.append(f"{counts['filtered']} 条被全局选择排除（合集/排除词等）")
+    if counts["owned"]:
+        reasons.append(f"{counts['owned']} 条已经收过")
+    if counts["no_link"]:
+        reasons.append(f"{counts['no_link']} 条没有可转存链接")
+    if counts["episode_unknown"]:
+        reasons.append(f"{counts['episode_unknown']} 条认不出集数或不是本季")
+    if counts["title_mismatch"]:
+        reasons.append(f"{counts['title_mismatch']} 条不是这部番")
+    if not counts["raw"]:
+        conclusion = "所有来源都没找到资源，可能还没开播或站里暂时没收录"
+    elif candidates:
+        conclusion = "找到可转存集数：" + "、".join(str(x) for x in sorted(candidates))
+    elif counts["matched"] and counts["owned"] and not counts["filtered"] and not counts["no_link"]:
+        conclusion = "找到的都已经收过了"
+    elif counts["matched"]:
+        conclusion = "找到相关资源，但没有符合当前全局选择的单集"
+    else:
+        conclusion = "来源有返回，但没有匹配这部番的资源"
+    summary = (f"查了 {len(set(sources or []))} 个来源（{source_text}），找到 {counts['raw']} 条，"
+               f"其中这部番 {counts['matched']} 条；{conclusion}")
+    if reasons:
+        summary += "；" + "，".join(reasons)
+    return {"sources": list(dict.fromkeys(sources or [])), "counts": counts,
+            "candidate_eps": sorted(candidates), "summary": summary}
+
+
 def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run=False):
     """检查一部番：找新集/缺集 -> 去重 -> 转存（或只报告）。返回本轮摘要。"""
     submitter = submitter or submit_transfer
@@ -1453,20 +1596,20 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
         apply_inventory(state, sub, params)
     except Exception:
         pass  # 库存接口异常回退已收集数逻辑，不阻塞检查
-    # 资源站为主：先查资源站，有新集就用；没有/失败再查 RSS 备用
+    # 资源站为主、RSS 备用，但每轮都查全：内置站+自定义站+这部番挂的全部 RSS。
+    stats = {"sources": []}
     items, errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
-                                state=state, phase="site")
+                                state=state, phase="site", stats=stats)
+    rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
+                                        state=state, phase="rss", stats=stats)
+    errors.extend(rss_errors)
+    seen_keys = {link_hash(i["links"][0]) if i.get("links") else normalize_title(i["title"])
+                 for i in items}
+    items = items + [i for i in rss_items
+                     if (link_hash(i["links"][0]) if i.get("links")
+                         else normalize_title(i["title"])) not in seen_keys]
     candidates = pick_candidates(sub, items, params)
-    if not wanted_episodes(sub, candidates, params):
-        rss_items, rss_errors = fetch_items(sub, params, fetcher, sites=sites_view(state),
-                                            state=state, phase="rss")
-        errors.extend(rss_errors)
-        seen_keys = {link_hash(i["links"][0]) if i.get("links") else normalize_title(i["title"])
-                     for i in items}
-        items = items + [i for i in rss_items
-                         if (link_hash(i["links"][0]) if i.get("links")
-                             else normalize_title(i["title"])) not in seen_keys]
-        candidates = pick_candidates(sub, items, params)
+    diagnostics = check_diagnostics(sub, items, params, candidates, stats.get("sources"))
     for err in errors:
         add_event(state, "error", f"《{sub['title']}》{err}", sub["id"])
     if params.get("pick_mode") == "all":
@@ -1536,12 +1679,20 @@ def check_subscription(state, sub, params, fetcher=None, submitter=None, dry_run
     state["seen_links"] = sorted(seen)[-5000:]
     sub["last_check"] = _now()
     sub["last_error"] = "；".join(errors)[:300]
+    outcome = (f"本轮转存 {len(done)} 集" if done else "本轮没转存")
+    if skipped:
+        outcome += f"，{len(skipped)} 集以前提交过已跳过"
+    if failed:
+        outcome += f"，{len(failed)} 集转存失败已排队重试"
+    sub["last_check_summary"] = diagnostics["summary"] + "；" + outcome
+    add_event(state, "check", f"《{sub['title']}》检查完成：{sub['last_check_summary']}", sub["id"])
     if check_finished(sub, params):
         sub["finished"] = True
         sub["enabled"] = False
         add_event(state, "finished", f"《{sub['title']}》已收齐，自动停追", sub["id"])
     return {"sub_id": sub["id"], "title": sub["title"], "found": sorted(candidates),
-            "transferred": done, "failed": failed, "skipped": skipped, "errors": errors}
+            "transferred": done, "failed": failed, "skipped": skipped, "errors": errors,
+            "diagnostics": diagnostics, "summary": sub["last_check_summary"]}
 
 
 def _queue_retry(state, sub, ep, item, storage, error):
@@ -1751,6 +1902,9 @@ def check_all(state, params, fetcher=None, submitter=None, only_id=""):
     moved = sum(len(r["transferred"]) for r in results)
     rss_moved = sum(len(r["transferred"]) for r in rss_results)
     state["last_result"] = f"检查 {len(results)} 部，转存 {moved} 集" + (f"；RSS监控转存 {rss_moved} 条" if rss_results else "")
+    if results and not moved:
+        state["last_result"] += "（" + "；".join(
+            f"《{r['title']}》{r.get('summary') or '没找到可转存的新集'}" for r in results[:3]) + "）"
     add_event(state, "check", state["last_result"])
     return {"results": results, "rss_results": rss_results, "retries": retries, "summary": state["last_result"]}
 
@@ -2264,6 +2418,10 @@ def handle_page_action(action, payload, context):
                 if meta.get("total_eps") and not sub["total_eps"]:
                     sub["total_eps"] = int(meta["total_eps"])
                 sub["poster_tried_at"] = _now()
+        if int(sub.get("mikan_id") or 0):
+            feed = f"https://mikanani.me/RSS/Bangumi?bangumiId={int(sub['mikan_id'])}"
+            sub["feeds"] = list(dict.fromkeys((sub.get("feeds") or []) + [feed]))[:20]
+            sub["feed_url"] = sub.get("feed_url") or feed
         state["subscriptions"].append(sub)
         add_event(state, "add", f"已订阅《{sub['title']}》", sub["id"])
         save_state(state, context)
@@ -2303,12 +2461,12 @@ def handle_page_action(action, payload, context):
         site_results, site_errors, has_sites = search_sites(keyword, state, params)
         if site_results:
             detail = {"results": site_results, "suggestions": [], "tried": [],
-                      "source": "site", "note": "已先查你的资源站"}
+                      "source": "site", "note": "已查全部启用资源站（内置常用站+你添加的站）"}
         else:
             detail = search_anime_detail(keyword, params)
             detail["source"] = "rss"
-            detail["note"] = ("资源站没查到，已用 RSS 备用搜索" if has_sites
-                              else "还没添加资源站，先用 RSS 备用搜索；添加资源站后会优先查资源站")
+            detail["note"] = ("全部资源站没查到，已用 RSS 备用搜索" if has_sites
+                              else "资源站都停用了，先用 RSS 备用搜索")
             if site_errors:
                 detail["note"] += "（" + "；".join(site_errors[:2]) + "）"
         cache = state.setdefault("poster_cache", {})
@@ -2329,8 +2487,10 @@ def handle_page_action(action, payload, context):
         if not site:
             raise ValueError("没找到这个资源站")
         if site.get("builtin"):
-            detail = search_anime_detail("芙莉莲", params)
-            return {"note": f"蜜柑备用搜索可用，试搜「芙莉莲」找到 {len(detail['results'])} 部"}
+            rows, pattern, err = search_one_site(site, "芙莉莲", params)
+            if rows:
+                return {"note": f"{site['name']}可用，试搜「芙莉莲」找到 {len(rows)} 部，第一部《{rows[0]['title']}》"}
+            return {"note": f"{site['name']}这次没搜到" + (f"（{err}）" if err else "")}
         rows, pattern, err = search_one_site(site, "芙莉莲", params)
         if pattern:
             for saved in state.get("sites") or []:
@@ -2406,8 +2566,8 @@ def handle_page_action(action, payload, context):
         return {**dashboard(state, params), "note": note}
     if action == "site_edit":
         site_id = str(payload.get("id") or "")
-        if site_id == MIKAN_SITE_ID:
-            raise ValueError("蜜柑计划是内置资源站，只能启用/停用")
+        if site_id in BUILTIN_SITE_IDS:
+            raise ValueError("这是内置资源站，只能启用/停用")
         sites = normalize_sites(state.get("sites"))
         target = next((x for x in sites if x["id"] == site_id), None)
         if not target:
@@ -2422,8 +2582,8 @@ def handle_page_action(action, payload, context):
         return dashboard(state, params)
     if action == "site_delete":
         site_id = str(payload.get("id") or "")
-        if site_id == MIKAN_SITE_ID:
-            raise ValueError("蜜柑计划是内置资源站，不能删除，可以停用")
+        if site_id in BUILTIN_SITE_IDS:
+            raise ValueError("这是内置资源站，不能删除，可以停用")
         sites = normalize_sites(state.get("sites"))
         target = next((x for x in sites if x["id"] == site_id), None)
         if not target:
@@ -2434,9 +2594,13 @@ def handle_page_action(action, payload, context):
         return dashboard(state, params)
     if action == "site_toggle":
         site_id = str(payload.get("id") or "")
-        if site_id == MIKAN_SITE_ID:
-            state["mikan_enabled"] = not bool(state.get("mikan_enabled", True))
-            add_event(state, "site", f"蜜柑计划已{'启用' if state['mikan_enabled'] else '停用'}")
+        if site_id in BUILTIN_SITE_IDS:
+            site = next(x for x in sites_view(state) if x["id"] == site_id)
+            toggles = state.setdefault("builtin_sites_enabled", {})
+            toggles[site_id] = not bool(site.get("enabled", True))
+            if site_id == MIKAN_SITE_ID:
+                state["mikan_enabled"] = toggles[site_id]
+            add_event(state, "site", f"{site['name']}已{'启用' if toggles[site_id] else '停用'}")
         else:
             sites = normalize_sites(state.get("sites"))
             target = next((x for x in sites if x["id"] == site_id), None)

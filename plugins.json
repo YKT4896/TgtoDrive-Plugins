@@ -22,20 +22,20 @@
     {
       "id": "mikan-rss",
       "name": "自动追番",
-      "version": "0.4.1",
-      "description": "订阅番剧：先搜你的资源站找新集，查不到再用 RSS 备用。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
+      "version": "0.4.2",
+      "description": "订阅番剧：内置蜜柑、动漫花园等常用资源站，与全部 RSS 一起找新集。海报卡片点选订阅，自动转存到你选的网盘目录。不改名入库。",
       "author": "一颗糖",
       "category": "番剧订阅",
       "homepage": "https://github.com/YKT4896/TgtoDrive-Plugins/tree/main/plugins/rss-follow",
-      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.1/mikan-rss-v0.4.1.zip",
-      "sha256": "22971392e2909032565b114105ad094ee703b92166b68fb3b48a4562172397e0",
-      "size": 54304,
+      "download_url": "https://github.com/YKT4896/TgtoDrive-Plugins/releases/download/rss-follow-v0.4.2/mikan-rss-v0.4.2.zip",
+      "sha256": "ef4e386893caef0d5f840d8c28905d8bc934e97a0aa3aa2d56ccac82d42b1084",
+      "size": 57085,
       "python_requires": ">=3.13",
       "requirements": [
         "p115client>=0.0.9.0.2"
       ],
       "status": "active",
-      "notice": "0.4.1 海报修复+可靠性增强：海报按蜜柑编号直达、图链转 https、走 TTD 全局代理、裂图自动修、失败 6 小时重试；检查前核库存、转存防重账本与回执核对、资源站添加试搜验证。海报只走蜜柑/Bangumi。"
+      "notice": "0.4.2 修复追更转存 0 集：蜜柑/Nyaa RSS 的种子哈希正确还原磁链；内置蜜柑、动漫花园、ACG.RIP 镜像站、Nyaa、ACG.RIP 并全部参与检查；自动补蜜柑专属 RSS；卡片与记录写清查了几个来源、找到多少条和没转存原因。"
     }
   ]
 }
